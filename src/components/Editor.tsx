@@ -1,655 +1,428 @@
-import { useRef, useEffect, useCallback, memo, useState } from 'react'
-import { useEditorTabSwap } from '../hooks/useEditorTabSwap'
-import { useCreateBlockNote } from '@blocknote/react'
-import '@blocknote/mantine/style.css'
-import 'katex/dist/katex.min.css'
-import { uploadImageFile } from '../hooks/useImageDrop'
-import { DEFAULT_AI_AGENT, type AiAgentId } from '../lib/aiAgents'
-import { translate, type AppLocale } from '../lib/i18n'
-import { RUNTIME_STYLE_NONCE } from '../lib/runtimeStyleNonce'
-import type { VaultEntry, GitCommit, NoteLayout, NoteStatus } from '../types'
-import type { NoteListItem } from '../utils/ai-context'
-import type { FrontmatterValue } from './Inspector'
-import { ResizeHandle } from './ResizeHandle'
-import { useDiffMode, type CommitDiffRequest } from '../hooks/useDiffMode'
-import { useEditorFocus } from '../hooks/useEditorFocus'
-import { useDragRegion } from '../hooks/useDragRegion'
-import { formatShortcutDisplay } from '../hooks/appCommandCatalog'
-import { EditorRightPanel } from './EditorRightPanel'
-import { EditorContent } from './EditorContent'
-import { FilePreview } from './FilePreview'
-import { schema } from './editorSchema'
-import type { RawEditorFindRequest } from './RawEditorFindBar'
 import {
-  applyPendingRawExitContent,
-  resolvePendingRawExitContent,
-  resolveRawModeContent,
-} from './editorRawModeSync'
-import { useRawModeWithFlush } from './useRawModeWithFlush'
-import { createArrowLigaturesExtension } from './arrowLigaturesExtension'
-import { createMathInputExtension } from './mathInputExtension'
-import { useFilenameAutolinkGuard } from './useFilenameAutolinkGuard'
-import './Editor.css'
-import './EditorTheme.css'
+	memo,
+	type ReactNode,
+	useCallback,
+	useEffect,
+	useRef,
+	useState,
+} from "react";
+import "@blocknote/mantine/style.css";
+import "katex/dist/katex.min.css";
+import type { RemoteBindings } from "../../packages/collab-client/src/remoteVaultBackend";
+import type { FrontmatterOpOptions } from "../hooks/frontmatterOps";
+import type { CommitDiffRequest } from "../hooks/useDiffMode";
+import type { ImageImportError } from "../hooks/useImageDrop";
+import {
+	type AiAgentId,
+	type AiAgentReadiness,
+	DEFAULT_AI_AGENT,
+} from "../lib/aiAgents";
+import type { AiTarget } from "../lib/aiTargets";
+import { type AppLocale, translate } from "../lib/i18n";
+import type { PlatformCapabilities } from "../lib/platformCapabilities";
+import { trackEvent } from "../lib/telemetry";
+import type { VaultBackend } from "../lib/vaultBackend/types";
+import type {
+	GitCommit,
+	NoteStatus,
+	NoteWidthMode,
+	VaultEntry,
+	WorkspaceIdentity,
+} from "../types";
+import type { NoteListItem } from "../utils/ai-context";
+import type { NotePdfExportSource } from "../utils/notePdfExport";
+import type { RichEditorBlockTypeDefinition } from "../utils/richEditorBlockTypes";
+import {
+	type CollabEditorBinding,
+	collabEditorKey,
+	useCollabEditorBinding,
+} from "./collabEditorBinding";
+import { EditorLayout } from "./EditorLayout";
+import { useRegisterEditorContentFlushes } from "./editorContentFlushRegistration";
+import type { FrontmatterValue } from "./Inspector";
+import type { RawEditorFindRequest } from "./RawEditorFindBar";
+import { RichEditorFindHost } from "./RichEditorFindHost";
+import {
+	shouldKeepFindInEditorMode,
+	shouldSwitchFindToRaw,
+} from "./richEditorFind";
+import { useEditorPdfExport } from "./useEditorPdfExport";
+import {
+	type ImageImportErrorHandler,
+	type Tab,
+	useEditorSetup,
+} from "./useEditorSetup";
+import { useRightPanelExclusion } from "./useRightPanelExclusion";
+import { useTurnCurrentBlockIntoCommand } from "./useTurnCurrentBlockIntoCommand";
+import "./Editor.css";
+import "./EditorTheme.css";
 
-interface Tab {
-  entry: VaultEntry
-  content: string
+export interface EditorProps {
+	tabs: Tab[];
+	activeTabPath: string | null;
+	isVaultLoading?: boolean;
+	entries: VaultEntry[];
+	onNavigateWikilink: (target: string) => void;
+	onUnsupportedAiPaste?: (message: string) => void;
+	onLoadDiff?: (path: string) => Promise<string>;
+	onLoadDiffAtCommit?: (path: string, commitHash: string) => Promise<string>;
+	pendingCommitDiffRequest?: CommitDiffRequest | null;
+	onPendingCommitDiffHandled?: (requestId: number) => void;
+	getNoteStatus?: (path: string) => NoteStatus;
+	onCreateNote?: () => void;
+	inspectorCollapsed: boolean;
+	onToggleInspector: () => void;
+	inspectorWidth: number;
+	defaultAiAgent?: AiAgentId;
+	defaultAiTarget?: AiTarget;
+	defaultAiAgentReadiness?: AiAgentReadiness;
+	defaultAiAgentReady?: boolean;
+	onInspectorResize: (delta: number) => void;
+	inspectorEntry: VaultEntry | null;
+	inspectorContent: string | null;
+	gitHistory: GitCommit[];
+	onUpdateFrontmatter?: (
+		path: string,
+		key: string,
+		value: FrontmatterValue,
+		options?: FrontmatterOpOptions,
+	) => Promise<void>;
+	onDeleteProperty?: (
+		path: string,
+		key: string,
+		options?: FrontmatterOpOptions,
+	) => Promise<void>;
+	onAddProperty?: (
+		path: string,
+		key: string,
+		value: FrontmatterValue,
+		options?: FrontmatterOpOptions,
+	) => Promise<void>;
+	onCreateMissingType?: (
+		path: string,
+		missingType: string,
+		nextTypeName: string,
+	) => Promise<boolean | undefined>;
+	onCreateAndOpenNote?: (title: string) => Promise<boolean>;
+	onChangeWorkspace?: (
+		entry: VaultEntry,
+		workspace: WorkspaceIdentity,
+	) => Promise<void> | void;
+	onInitializeProperties?: (path: string) => void;
+	showAIChat?: boolean;
+	onToggleAIChat?: () => void;
+	aiWorkspaceSurface?: ReactNode;
+	vaultPath?: string;
+	vaultPaths?: string[];
+	noteList?: NoteListItem[];
+	noteListFilter?: { type: string | null; query: string };
+	onToggleFavorite?: (path: string) => void;
+	onToggleOrganized?: (path: string) => void;
+	onEnterNeighborhood?: (entry: VaultEntry) => void;
+	onRevealFile?: (path: string) => void;
+	onCopyFilePath?: (path: string) => void;
+	onCopyDeepLink?: (entry: VaultEntry) => void;
+	onCopyGitUrl?: (entry: VaultEntry) => void;
+	onOpenExternalFile?: (path: string) => void;
+	onDeleteNote?: (path: string) => void;
+	onArchiveNote?: (path: string) => void;
+	onUnarchiveNote?: (path: string) => void;
+	onContentChange?: (path: string, content: string) => void;
+	onSave?: () => void;
+	/** Called when the user explicitly renames the filename from the breadcrumb. */
+	onRenameFilename?: (path: string, newFilenameStem: string) => void;
+	noteWidth?: NoteWidthMode;
+	onToggleNoteWidth?: () => void;
+	canGoBack?: boolean;
+	canGoForward?: boolean;
+	onGoBack?: () => void;
+	onGoForward?: () => void;
+	leftPanelsCollapsed?: boolean;
+	/** Mutable ref that Editor registers its raw-mode toggle into, for command palette access. */
+	rawToggleRef?: React.MutableRefObject<() => void>;
+	/** Mutable ref that Editor registers editor find commands into, for shortcuts and menus. */
+	findInNoteRef?: React.MutableRefObject<
+		((options?: { replace?: boolean }) => void) | null
+	>;
+	/** Mutable ref that Editor registers its diff-mode toggle into, for command palette access. */
+	diffToggleRef?: React.MutableRefObject<() => void>;
+	/** Mutable ref that Editor registers its table-of-contents toggle into, for app shortcuts and menus. */
+	tableOfContentsToggleRef?: React.MutableRefObject<() => void>;
+	/** Mutable ref that Editor registers the PDF export command into, for command palette and native menu access. */
+	pdfExportRef?: React.MutableRefObject<
+		((source?: NotePdfExportSource) => void) | null
+	>;
+	/** Mutable ref that Editor registers focused-block type changes into, for command palette access. */
+	turnCurrentBlockIntoRef?: React.MutableRefObject<
+		((target: RichEditorBlockTypeDefinition) => void) | null
+	>;
+	/** Emits short user-visible messages for editor actions. */
+	onToast?: (message: string | null) => void;
+	onFileCreated?: (relativePath: string) => void;
+	onFileModified?: (relativePath: string) => void;
+	onVaultChanged?: () => void;
+	workspaces?: WorkspaceIdentity[];
+	/** Whether the active note has a merge conflict. */
+	isConflicted?: boolean;
+	/** Resolve conflict by keeping the local version. */
+	onKeepMine?: (path: string) => void;
+	/** Resolve conflict by keeping the remote version. */
+	onKeepTheirs?: (path: string) => void;
+	/** Registers a hook that flushes pending rich-editor changes into app state before external actions. */
+	flushPendingEditorContentRef?: React.MutableRefObject<
+		((path: string) => void) | null
+	>;
+	/** Registers a hook that flushes the raw editor buffer into app state before external actions. */
+	flushPendingRawContentRef?: React.MutableRefObject<
+		((path: string) => void) | null
+	>;
+	/** Platform capabilities (desktop shows all features, web hides desktop-only features) */
+	platformCapabilities?: PlatformCapabilities;
+	/** VaultBackend for opening collaborative documents (web only) */
+	vaultBackend?: VaultBackend<RemoteBindings> | null;
+	locale?: AppLocale;
 }
 
-interface EditorProps {
-  tabs: Tab[]
-  activeTabPath: string | null
-  entries: VaultEntry[]
-  onNavigateWikilink: (target: string) => void
-  onUnsupportedAiPaste?: (message: string) => void
-  onLoadDiff?: (path: string) => Promise<string>
-  onLoadDiffAtCommit?: (path: string, commitHash: string) => Promise<string>
-  pendingCommitDiffRequest?: CommitDiffRequest | null
-  onPendingCommitDiffHandled?: (requestId: number) => void
-  getNoteStatus?: (path: string) => NoteStatus
-  onCreateNote?: () => void
-  inspectorCollapsed: boolean
-  onToggleInspector: () => void
-  inspectorWidth: number
-  defaultAiAgent?: AiAgentId
-  defaultAiAgentReady?: boolean
-  onInspectorResize: (delta: number) => void
-  inspectorEntry: VaultEntry | null
-  inspectorContent: string | null
-  gitHistory: GitCommit[]
-  onUpdateFrontmatter?: (path: string, key: string, value: FrontmatterValue) => Promise<void>
-  onDeleteProperty?: (path: string, key: string) => Promise<void>
-  onAddProperty?: (path: string, key: string, value: FrontmatterValue) => Promise<void>
-  onCreateMissingType?: (path: string, missingType: string, nextTypeName: string) => Promise<boolean | void>
-  onCreateAndOpenNote?: (title: string) => Promise<boolean>
-  onInitializeProperties?: (path: string) => void
-  showAIChat?: boolean
-  onToggleAIChat?: () => void
-  vaultPath?: string
-  noteList?: NoteListItem[]
-  noteListFilter?: { type: string | null; query: string }
-  onToggleFavorite?: (path: string) => void
-  onToggleOrganized?: (path: string) => void
-  onRevealFile?: (path: string) => void
-  onCopyFilePath?: (path: string) => void
-  onOpenExternalFile?: (path: string) => void
-  onDeleteNote?: (path: string) => void
-  onArchiveNote?: (path: string) => void
-  onUnarchiveNote?: (path: string) => void
-  onContentChange?: (path: string, content: string) => void
-  onSave?: () => void
-  /** Called when the user explicitly renames the filename from the breadcrumb. */
-  onRenameFilename?: (path: string, newFilenameStem: string) => void
-  noteLayout?: NoteLayout
-  onToggleNoteLayout?: () => void
-  canGoBack?: boolean
-  canGoForward?: boolean
-  onGoBack?: () => void
-  onGoForward?: () => void
-  leftPanelsCollapsed?: boolean
-  /** Mutable ref that Editor registers its raw-mode toggle into, for command palette access. */
-  rawToggleRef?: React.MutableRefObject<() => void>
-  /** Mutable ref that Editor registers editor find commands into, for shortcuts and menus. */
-  findInNoteRef?: React.MutableRefObject<((options?: { replace?: boolean }) => void) | null>
-  /** Mutable ref that Editor registers its diff-mode toggle into, for command palette access. */
-  diffToggleRef?: React.MutableRefObject<() => void>
-  onFileCreated?: (relativePath: string) => void
-  onFileModified?: (relativePath: string) => void
-  onVaultChanged?: () => void
-  /** Whether the active note has a merge conflict. */
-  isConflicted?: boolean
-  /** Resolve conflict by keeping the local version. */
-  onKeepMine?: (path: string) => void
-  /** Resolve conflict by keeping the remote version. */
-  onKeepTheirs?: (path: string) => void
-  /** Registers a hook that flushes the raw editor buffer into app state before external actions. */
-  flushPendingRawContentRef?: React.MutableRefObject<((path: string) => void) | null>
-  locale?: AppLocale
-}
-
-function useEditorModeExclusion({
-  diffMode, rawMode, handleToggleDiff, handleToggleRaw, rawToggleRef, diffToggleRef,
-}: {
-  diffMode: boolean
-  rawMode: boolean
-  handleToggleDiff: () => void | Promise<void>
-  handleToggleRaw: () => void
-  rawToggleRef?: React.MutableRefObject<() => void>
-  diffToggleRef?: React.MutableRefObject<() => void>
-}) {
-  const handleToggleDiffExclusive = useCallback(async () => {
-    if (!diffMode && rawMode) handleToggleRaw()
-    await handleToggleDiff()
-  }, [diffMode, rawMode, handleToggleDiff, handleToggleRaw])
-
-  const handleToggleRawExclusive = useCallback(() => {
-    if (!rawMode && diffMode) handleToggleDiff()
-    handleToggleRaw()
-  }, [rawMode, diffMode, handleToggleDiff, handleToggleRaw])
-
-  useEffect(() => {
-    if (rawToggleRef) rawToggleRef.current = handleToggleRawExclusive
-  }, [rawToggleRef, handleToggleRawExclusive])
-
-  useEffect(() => {
-    if (diffToggleRef) diffToggleRef.current = handleToggleDiffExclusive
-  }, [diffToggleRef, handleToggleDiffExclusive])
-
-  return { handleToggleDiffExclusive, handleToggleRawExclusive }
-}
-
-function EditorEmptyState({ locale = 'en' }: { locale?: AppLocale }) {
-  const breadcrumbBarHeight = 52
-  const { onMouseDown } = useDragRegion()
-  const quickOpenShortcut = formatShortcutDisplay({ display: '⌘P / ⌘O' })
-  const newNoteShortcut = formatShortcutDisplay({ display: '⌘N' })
-
-  return (
-    <div className="flex flex-1 flex-col overflow-hidden">
-      <div
-        aria-hidden="true"
-        data-tauri-drag-region
-        data-testid="editor-empty-state-drag-region"
-        className="shrink-0"
-        onMouseDown={onMouseDown}
-        style={{ height: breadcrumbBarHeight }}
-      />
-      <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center text-muted-foreground">
-        <p className="m-0 text-[15px]">{translate(locale, 'editor.empty.selectNote')}</p>
-        <span className="text-xs text-muted-foreground">{translate(locale, 'editor.empty.shortcuts', { quickOpen: quickOpenShortcut, newNote: newNoteShortcut })}</span>
-      </div>
-    </div>
-  )
-}
-
-interface EditorSetupParams {
-  tabs: Tab[]
-  activeTabPath: string | null
-  vaultPath?: string
-  onContentChange?: (path: string, content: string) => void
-  onLoadDiff?: (path: string) => Promise<string>
-  onLoadDiffAtCommit?: (path: string, commitHash: string) => Promise<string>
-  pendingCommitDiffRequest?: CommitDiffRequest | null
-  onPendingCommitDiffHandled?: (requestId: number) => void
-  getNoteStatus?: (path: string) => NoteStatus
-  rawToggleRef?: React.MutableRefObject<() => void>
-  diffToggleRef?: React.MutableRefObject<() => void>
-}
-
-function useEditorSetup({
-  tabs, activeTabPath, vaultPath, onContentChange,
-  onLoadDiff, onLoadDiffAtCommit, pendingCommitDiffRequest, onPendingCommitDiffHandled, getNoteStatus,
-  rawToggleRef, diffToggleRef,
-}: EditorSetupParams) {
-  const vaultPathRef = useRef(vaultPath)
-  useEffect(() => { vaultPathRef.current = vaultPath }, [vaultPath])
-
-  const editor = useCreateBlockNote({
-    schema,
-    uploadFile: (file: File) => uploadImageFile(file, vaultPathRef.current),
-    _tiptapOptions: { injectNonce: RUNTIME_STYLE_NONCE },
-    extensions: [createArrowLigaturesExtension(), createMathInputExtension()],
-  })
-  useFilenameAutolinkGuard(editor)
-  const activeTab = tabs.find((t) => t.entry.path === activeTabPath) ?? null
-  const {
-    rawMode,
-    handleToggleRaw,
-    rawLatestContentRef,
-    pendingRawExitContent,
-    setPendingRawExitContent,
-    rawModeContentOverride,
-  } = useRawModeWithFlush(
-    editor,
-    activeTabPath,
-    activeTab?.content ?? null,
-    onContentChange,
-    vaultPath,
-  )
-  const tabsForEditorSwap = applyPendingRawExitContent(tabs, pendingRawExitContent)
-  const rawModeContent = resolveRawModeContent({ activeTab, rawModeContentOverride })
-
-  useEffect(() => {
-    setPendingRawExitContent((current) => resolvePendingRawExitContent({
-      activeTabPath,
-      tabs,
-      pendingRawExitContent: current,
-    }))
-  }, [activeTabPath, setPendingRawExitContent, tabs])
-
-  const { handleEditorChange, editorMountedRef } = useEditorTabSwap({
-    tabs: tabsForEditorSwap, activeTabPath, editor, onContentChange, rawMode, vaultPath,
-  })
-  useEditorFocus(editor, editorMountedRef)
-
-  const { diffMode, diffContent, diffLoading, handleToggleDiff, handleViewCommitDiff } = useDiffMode({
-    activeTabPath,
-    onLoadDiff,
-    onLoadDiffAtCommit,
-    pendingCommitDiffRequest,
-    onPendingCommitDiffHandled,
-  })
-
-  const { handleToggleDiffExclusive, handleToggleRawExclusive } = useEditorModeExclusion({
-    diffMode, rawMode, handleToggleDiff, handleToggleRaw, rawToggleRef, diffToggleRef,
-  })
-
-  const isLoadingNewTab = activeTabPath !== null && !activeTab
-  const activeStatus = activeTab ? getNoteStatus?.(activeTab.entry.path) ?? 'clean' : 'clean'
-  const showDiffToggle = !!(activeTab && (diffMode || activeStatus === 'modified'))
-
-  return {
-    editor, activeTab, rawLatestContentRef, rawModeContent,
-    rawMode, diffMode, diffContent, diffLoading,
-    handleToggleDiffExclusive, handleToggleRawExclusive,
-    handleEditorChange, handleViewCommitDiff,
-    isLoadingNewTab, activeStatus, showDiffToggle,
-  }
-}
-
-function useRegisterRawContentFlush({
-  activeTab,
-  rawLatestContentRef,
-  rawMode,
-  onContentChange,
-  flushPendingRawContentRef,
-}: {
-  activeTab: Tab | null
-  rawLatestContentRef: React.MutableRefObject<string | null>
-  rawMode: boolean
-  onContentChange?: (path: string, content: string) => void
-  flushPendingRawContentRef?: React.MutableRefObject<((path: string) => void) | null>
-}) {
-  const flushPendingRawContent = useCallback((path: string) => {
-    if (!rawMode || !activeTab || activeTab.entry.path !== path) return
-
-    const latestContent = rawLatestContentRef.current
-    if (latestContent === null || latestContent === activeTab.content) return
-
-    onContentChange?.(path, latestContent)
-  }, [activeTab, onContentChange, rawLatestContentRef, rawMode])
-
-  useEffect(() => {
-    if (!flushPendingRawContentRef) return
-
-    flushPendingRawContentRef.current = flushPendingRawContent
-    return () => {
-      if (flushPendingRawContentRef.current === flushPendingRawContent) {
-        flushPendingRawContentRef.current = null
-      }
-    }
-  }, [flushPendingRawContent, flushPendingRawContentRef])
+function imageImportErrorMessage(
+	error: ImageImportError,
+	locale: AppLocale | undefined,
+): string {
+	if (error.kind === "remote-download") {
+		return translate(
+			locale ?? "en",
+			"editor.imageImport.remoteDownloadFailed",
+			{
+				failedCount: error.failedCount,
+				totalCount: error.totalCount,
+			},
+		);
+	}
+	return translate(locale ?? "en", "editor.imageImport.unsupportedHeic", {
+		filename: error.fileName,
+	});
 }
 
 function useEditorFindCommand({
-  activeTab,
-  findInNoteRef,
-  handleToggleRawExclusive,
-  rawMode,
+	activeTab,
+	findInNoteRef,
+	handleToggleRawExclusive,
+	rawMode,
+	isDesktop,
 }: {
-  activeTab: Tab | null
-  findInNoteRef?: EditorProps['findInNoteRef']
-  handleToggleRawExclusive: () => void
-  rawMode: boolean
+	activeTab: Tab | null;
+	findInNoteRef?: EditorProps["findInNoteRef"];
+	handleToggleRawExclusive: () => void;
+	rawMode: boolean;
+	isDesktop: boolean;
 }): RawEditorFindRequest | null {
-  const [findRequest, setFindRequest] = useState<RawEditorFindRequest | null>(null)
-  const handleFindInNote = useCallback((options: { replace?: boolean } = {}) => {
-    if (!activeTab || activeTab.entry.fileKind === 'binary') return
-    if (!rawMode) handleToggleRawExclusive()
+	const [findRequest, setFindRequest] = useState<RawEditorFindRequest | null>(
+		null,
+	);
+	const requestIdRef = useRef(0);
+	const handleFindInNote = useCallback(
+		(options: { replace?: boolean } = {}) => {
+			if (!activeTab || activeTab.entry.fileKind === "binary") return;
+			if (shouldSwitchFindToRaw(isDesktop, rawMode)) handleToggleRawExclusive();
+			const request = {
+				id: requestIdRef.current + 1,
+				path: activeTab.entry.path,
+				replace: options.replace === true,
+			};
+			requestIdRef.current = request.id;
+			trackNoteFindUsed(request, rawMode);
+			if (shouldKeepFindInEditorMode(isDesktop, rawMode)) {
+				window.dispatchEvent(
+					new CustomEvent("laputa:rich-editor-find-request", {
+						detail: request,
+					}),
+				);
+			}
+			setFindRequest(request);
+		},
+		[activeTab, handleToggleRawExclusive, isDesktop, rawMode],
+	);
 
-    setFindRequest((current) => ({
-      id: (current?.id ?? 0) + 1,
-      path: activeTab.entry.path,
-      replace: options.replace === true,
-    }))
-  }, [activeTab, handleToggleRawExclusive, rawMode])
+	useEffect(() => {
+		if (!findInNoteRef) return;
 
-  useEffect(() => {
-    if (!findInNoteRef) return
+		findInNoteRef.current = handleFindInNote;
+		return () => {
+			if (findInNoteRef.current === handleFindInNote) {
+				findInNoteRef.current = null;
+			}
+		};
+	}, [findInNoteRef, handleFindInNote]);
 
-    findInNoteRef.current = handleFindInNote
-    return () => {
-      if (findInNoteRef.current === handleFindInNote) {
-        findInNoteRef.current = null
-      }
-    }
-  }, [findInNoteRef, handleFindInNote])
-
-  return findRequest
+	return findRequest;
 }
 
-function EditorLayout({
-  tabs,
-  activeTab,
-  isLoadingNewTab,
-  entries,
-  editor,
-  diffMode,
-  diffContent,
-  diffLoading,
-  handleToggleDiffExclusive,
-  rawMode,
-  handleToggleRawExclusive,
-  onContentChange,
-  onSave,
-  activeStatus,
-  showDiffToggle,
-  showAIChat,
-  onToggleAIChat,
-  inspectorCollapsed,
-  onToggleInspector,
-  onNavigateWikilink,
-  handleEditorChange,
-  onToggleFavorite,
-  onToggleOrganized,
-  onRevealFile,
-  onCopyFilePath,
-  onOpenExternalFile,
-  onDeleteNote,
-  onArchiveNote,
-  onUnarchiveNote,
-  vaultPath,
-  rawModeContent,
-  findRequest,
-  rawLatestContentRef,
-  onRenameFilename,
-  noteLayout,
-  onToggleNoteLayout,
-  isConflicted,
-  onKeepMine,
-  onKeepTheirs,
-  onInspectorResize,
-  inspectorWidth,
-  defaultAiAgent,
-  defaultAiAgentReady,
-  inspectorEntry,
-  inspectorContent,
-  gitHistory,
-  noteList,
-  noteListFilter,
-  handleViewCommitDiff,
-  onUpdateFrontmatter,
-  onDeleteProperty,
-  onAddProperty,
-  onCreateMissingType,
-  onCreateAndOpenNote,
-  onInitializeProperties,
-  onFileCreated,
-  onFileModified,
-  onVaultChanged,
-  onUnsupportedAiPaste,
-  locale,
-}: {
-  tabs: Tab[]
-  activeTab: Tab | null
-  isLoadingNewTab: boolean
-  entries: VaultEntry[]
-  editor: ReturnType<typeof useCreateBlockNote>
-  diffMode: boolean
-  diffContent: string | null
-  diffLoading: boolean
-  handleToggleDiffExclusive: () => void | Promise<void>
-  rawMode: boolean
-  handleToggleRawExclusive: () => void
-  onContentChange?: (path: string, content: string) => void
-  onSave?: () => void
-  activeStatus: NoteStatus
-  showDiffToggle: boolean
-  showAIChat?: boolean
-  onToggleAIChat?: () => void
-  inspectorCollapsed: boolean
-  onToggleInspector: () => void
-  onNavigateWikilink: (target: string) => void
-  handleEditorChange: () => void
-  onToggleFavorite?: (path: string) => void
-  onToggleOrganized?: (path: string) => void
-  onRevealFile?: (path: string) => void
-  onCopyFilePath?: (path: string) => void
-  onOpenExternalFile?: (path: string) => void
-  onDeleteNote?: (path: string) => void
-  onArchiveNote?: (path: string) => void
-  onUnarchiveNote?: (path: string) => void
-  vaultPath?: string
-  rawModeContent: string | null
-  findRequest?: RawEditorFindRequest | null
-  rawLatestContentRef: React.MutableRefObject<string | null>
-  onRenameFilename?: (path: string, newFilenameStem: string) => void
-  noteLayout?: NoteLayout
-  onToggleNoteLayout?: () => void
-  isConflicted?: boolean
-  onKeepMine?: (path: string) => void
-  onKeepTheirs?: (path: string) => void
-  onInspectorResize: (delta: number) => void
-  inspectorWidth: number
-  defaultAiAgent: AiAgentId
-  defaultAiAgentReady: boolean
-  inspectorEntry: VaultEntry | null
-  inspectorContent: string | null
-  gitHistory: GitCommit[]
-  noteList?: NoteListItem[]
-  noteListFilter?: { type: string | null; query: string }
-  handleViewCommitDiff: (commitHash: string) => Promise<void>
-  onUpdateFrontmatter?: (path: string, key: string, value: FrontmatterValue) => Promise<void>
-  onDeleteProperty?: (path: string, key: string) => Promise<void>
-  onAddProperty?: (path: string, key: string, value: FrontmatterValue) => Promise<void>
-  onCreateMissingType?: (path: string, missingType: string, nextTypeName: string) => Promise<boolean | void>
-  onCreateAndOpenNote?: (title: string) => Promise<boolean>
-  onInitializeProperties?: (path: string) => void
-  onFileCreated?: (relativePath: string) => void
-  onFileModified?: (relativePath: string) => void
-  onVaultChanged?: () => void
-  onUnsupportedAiPaste?: (message: string) => void
-  locale?: AppLocale
-}) {
-  const activeBinaryTab = activeTab?.entry.fileKind === 'binary' ? activeTab : null
+function trackNoteFindUsed(
+	request: RawEditorFindRequest,
+	rawMode: boolean,
+): void {
+	trackEvent("note_find_used", {
+		mode: rawMode ? "raw" : "rich",
+		replace: request.replace ? 1 : 0,
+	});
+}
 
-  return (
-    <div className="editor flex flex-col min-h-0 overflow-hidden bg-background text-foreground">
-      <div className="flex flex-1 min-h-0">
-        {tabs.length === 0
-          ? <EditorEmptyState locale={locale} />
-          : activeBinaryTab
-            ? (
-                <FilePreview
-                  entry={activeBinaryTab.entry}
-                  onCopyFilePath={onCopyFilePath}
-                  onOpenExternalFile={onOpenExternalFile}
-                  onRevealFile={onRevealFile}
-                />
-              )
-            : <EditorContent
-              activeTab={activeTab}
-              isLoadingNewTab={isLoadingNewTab}
-              entries={entries}
-              editor={editor}
-              diffMode={diffMode}
-              diffContent={diffContent}
-              diffLoading={diffLoading}
-              onToggleDiff={handleToggleDiffExclusive}
-              rawMode={rawMode}
-              onToggleRaw={handleToggleRawExclusive}
-              onRawContentChange={onContentChange}
-              onSave={onSave}
-              activeStatus={activeStatus}
-              showDiffToggle={showDiffToggle}
-              showAIChat={showAIChat}
-              onToggleAIChat={onToggleAIChat}
-              inspectorCollapsed={inspectorCollapsed}
-              onToggleInspector={onToggleInspector}
-              onNavigateWikilink={onNavigateWikilink}
-              onEditorChange={handleEditorChange}
-              onToggleFavorite={onToggleFavorite}
-              onToggleOrganized={onToggleOrganized}
-              onRevealFile={onRevealFile}
-              onCopyFilePath={onCopyFilePath}
-              onDeleteNote={onDeleteNote}
-              onArchiveNote={onArchiveNote}
-              onUnarchiveNote={onUnarchiveNote}
-              vaultPath={vaultPath}
-              rawModeContent={rawModeContent}
-              findRequest={findRequest}
-              rawLatestContentRef={rawLatestContentRef}
-              onRenameFilename={onRenameFilename}
-              noteLayout={noteLayout}
-              onToggleNoteLayout={onToggleNoteLayout}
-              isConflicted={isConflicted}
-              onKeepMine={onKeepMine}
-              onKeepTheirs={onKeepTheirs}
-              locale={locale}
-            />
-        }
-        {(showAIChat || !inspectorCollapsed) && <ResizeHandle onResize={onInspectorResize} />}
-        <EditorRightPanel
-          showAIChat={showAIChat}
-          inspectorCollapsed={inspectorCollapsed}
-          inspectorWidth={inspectorWidth}
-          defaultAiAgent={defaultAiAgent}
-          defaultAiAgentReady={defaultAiAgentReady}
-          onUnsupportedAiPaste={onUnsupportedAiPaste}
-          inspectorEntry={inspectorEntry}
-          inspectorContent={inspectorContent}
-          entries={entries}
-          gitHistory={gitHistory}
-          vaultPath={vaultPath ?? ''}
-          noteList={noteList}
-          noteListFilter={noteListFilter}
-          onToggleInspector={onToggleInspector}
-          onToggleAIChat={onToggleAIChat}
-          onNavigateWikilink={onNavigateWikilink}
-          onViewCommitDiff={handleViewCommitDiff}
-          onUpdateFrontmatter={onUpdateFrontmatter}
-          onDeleteProperty={onDeleteProperty}
-          onAddProperty={onAddProperty}
-          onCreateMissingType={onCreateMissingType}
-          onCreateAndOpenNote={onCreateAndOpenNote}
-          onInitializeProperties={onInitializeProperties}
-          onToggleRawEditor={handleToggleRawExclusive}
-          onOpenNote={onNavigateWikilink}
-          onFileCreated={onFileCreated}
-          onFileModified={onFileModified}
-          onVaultChanged={onVaultChanged}
-          locale={locale}
-        />
-      </div>
-    </div>
-  )
+type EditorRuntime = ReturnType<typeof useEditorSetup>;
+type EditorLayoutProps = Parameters<typeof EditorLayout>[0];
+
+function buildEditorLayoutProps(
+	props: EditorProps,
+	runtime: EditorRuntime,
+	findRequest: RawEditorFindRequest | null,
+): EditorLayoutProps {
+	return {
+		...props,
+		...runtime,
+		activeTabPath: props.activeTabPath,
+		defaultAiAgent: props.defaultAiAgent ?? DEFAULT_AI_AGENT,
+		defaultAiAgentReady: props.defaultAiAgentReady ?? true,
+		findRequest,
+	};
 }
 
 export const Editor = memo(function Editor(props: EditorProps) {
-  const {
-    tabs, activeTabPath, entries, onNavigateWikilink,
-    getNoteStatus,
-    inspectorCollapsed, onToggleInspector, inspectorWidth,
-    defaultAiAgent = DEFAULT_AI_AGENT, defaultAiAgentReady = true,
-    onUnsupportedAiPaste,
-    onInspectorResize,
-    inspectorEntry, inspectorContent, gitHistory,
-    onUpdateFrontmatter, onDeleteProperty, onAddProperty, onCreateMissingType, onCreateAndOpenNote, onInitializeProperties,
-    showAIChat, onToggleAIChat,
-    vaultPath, noteList, noteListFilter,
-    onToggleFavorite, onToggleOrganized, onRevealFile, onCopyFilePath, onOpenExternalFile,
-    onDeleteNote, onArchiveNote, onUnarchiveNote,
-    onContentChange, onSave, onRenameFilename,
-    noteLayout, onToggleNoteLayout,
-    onFileCreated, onFileModified, onVaultChanged,
-    isConflicted, onKeepMine, onKeepTheirs,
-    flushPendingRawContentRef, findInNoteRef,
-    locale,
-  } = props
+	const { locale, onToast, platformCapabilities } = props;
+	const handleImageImportError = useCallback(
+		(error: ImageImportError) => {
+			onToast?.(imageImportErrorMessage(error, locale));
+		},
+		[locale, onToast],
+	);
 
-  const {
-    editor, activeTab, rawLatestContentRef, rawModeContent,
-    rawMode, diffMode, diffContent, diffLoading,
-    handleToggleDiffExclusive, handleToggleRawExclusive,
-    handleEditorChange, handleViewCommitDiff,
-    isLoadingNewTab, activeStatus, showDiffToggle,
-  } = useEditorSetup({
-    tabs, activeTabPath, vaultPath, onContentChange,
-    onLoadDiff: props.onLoadDiff,
-    onLoadDiffAtCommit: props.onLoadDiffAtCommit,
-    pendingCommitDiffRequest: props.pendingCommitDiffRequest,
-    onPendingCommitDiffHandled: props.onPendingCommitDiffHandled,
-    getNoteStatus,
-    rawToggleRef: props.rawToggleRef, diffToggleRef: props.diffToggleRef,
-  })
-  const findRequest = useEditorFindCommand({
-    activeTab,
-    findInNoteRef,
-    handleToggleRawExclusive,
-    rawMode,
-  })
+	const collabBinding = useCollabEditorBinding(props);
 
-  useRegisterRawContentFlush({
-    activeTab,
-    rawLatestContentRef,
-    rawMode,
-    onContentChange,
-    flushPendingRawContentRef,
-  })
+	// When per-note editors are enabled (web), key the editor by active tab path
+	// so React creates a new editor instance for each note, and again once the
+	// note's live document is ready to bind.
+	// When disabled (desktop), use a stable key so the same editor is reused.
+	const editorKey = collabEditorKey(
+		platformCapabilities?.perNoteEditors,
+		props.activeTabPath,
+		collabBinding,
+	);
 
-  return (
-    <EditorLayout
-      tabs={tabs}
-      activeTab={activeTab}
-      isLoadingNewTab={isLoadingNewTab}
-      entries={entries}
-      editor={editor}
-      diffMode={diffMode}
-      diffContent={diffContent}
-      diffLoading={diffLoading}
-      handleToggleDiffExclusive={handleToggleDiffExclusive}
-      rawMode={rawMode}
-      handleToggleRawExclusive={handleToggleRawExclusive}
-      onContentChange={onContentChange}
-      onSave={onSave}
-      activeStatus={activeStatus}
-      showDiffToggle={showDiffToggle}
-      showAIChat={showAIChat}
-      onToggleAIChat={onToggleAIChat}
-      inspectorCollapsed={inspectorCollapsed}
-      onToggleInspector={onToggleInspector}
-      onNavigateWikilink={onNavigateWikilink}
-      handleEditorChange={handleEditorChange}
-      onToggleFavorite={onToggleFavorite}
-      onToggleOrganized={onToggleOrganized}
-      onRevealFile={onRevealFile}
-      onCopyFilePath={onCopyFilePath}
-      onOpenExternalFile={onOpenExternalFile}
-      onDeleteNote={onDeleteNote}
-      onArchiveNote={onArchiveNote}
-      onUnarchiveNote={onUnarchiveNote}
-      vaultPath={vaultPath}
-      rawModeContent={rawModeContent}
-      findRequest={findRequest}
-      rawLatestContentRef={rawLatestContentRef}
-      onRenameFilename={onRenameFilename}
-      noteLayout={noteLayout}
-      onToggleNoteLayout={onToggleNoteLayout}
-      isConflicted={isConflicted}
-      onKeepMine={onKeepMine}
-      onKeepTheirs={onKeepTheirs}
-      onInspectorResize={onInspectorResize}
-      inspectorWidth={inspectorWidth}
-      defaultAiAgent={defaultAiAgent}
-      defaultAiAgentReady={defaultAiAgentReady}
-      onUnsupportedAiPaste={onUnsupportedAiPaste}
-      inspectorEntry={inspectorEntry}
-      inspectorContent={inspectorContent}
-      gitHistory={gitHistory}
-      noteList={noteList}
-      noteListFilter={noteListFilter}
-      handleViewCommitDiff={handleViewCommitDiff}
-      onUpdateFrontmatter={onUpdateFrontmatter}
-      onDeleteProperty={onDeleteProperty}
-      onAddProperty={onAddProperty}
-      onCreateMissingType={onCreateMissingType}
-      onCreateAndOpenNote={onCreateAndOpenNote}
-      onInitializeProperties={onInitializeProperties}
-      onFileCreated={onFileCreated}
-      onFileModified={onFileModified}
-      onVaultChanged={onVaultChanged}
-      locale={locale}
-    />
-  )
-})
+	return (
+		<EditorInner
+			key={editorKey}
+			{...props}
+			collabBinding={collabBinding}
+			onImageImportError={handleImageImportError}
+		/>
+	);
+});
+
+function EditorInner(
+	props: EditorProps & {
+		collabBinding: CollabEditorBinding;
+		onImageImportError: ImageImportErrorHandler;
+	},
+) {
+	const { onImageImportError } = props;
+	const runtime = useEditorSetup({
+		tabs: props.tabs,
+		activeTabPath: props.activeTabPath,
+		vaultPath: props.vaultPath,
+		collabBinding: props.collabBinding,
+		onContentChange: props.onContentChange,
+		onLoadDiff: props.onLoadDiff,
+		onLoadDiffAtCommit: props.onLoadDiffAtCommit,
+		pendingCommitDiffRequest: props.pendingCommitDiffRequest,
+		onPendingCommitDiffHandled: props.onPendingCommitDiffHandled,
+		getNoteStatus: props.getNoteStatus,
+		rawToggleRef: props.rawToggleRef,
+		diffToggleRef: props.diffToggleRef,
+		onImageImportError,
+		locale: props.locale,
+	});
+	const { findRequest, pdfExport, rightPanel } = useEditorInnerCommands(
+		props,
+		runtime,
+	);
+	useEditorFlushRegistration(props, runtime);
+	useTableOfContentsToggleRegistration(props, rightPanel);
+
+	return (
+		<>
+			{pdfExport.dialog}
+			<EditorLayout
+				{...buildEditorLayoutProps(props, runtime, findRequest)}
+				onImageImportError={onImageImportError}
+				onToggleInspector={rightPanel.handleToggleInspectorPanel}
+				showAIChat={props.showAIChat}
+				onToggleAIChat={
+					props.onToggleAIChat ? rightPanel.handleToggleAIChatPanel : undefined
+				}
+				showTableOfContents={rightPanel.showTableOfContents}
+				onToggleTableOfContents={rightPanel.handleToggleTableOfContents}
+				onExportPdf={pdfExport.exportNoteAsPdf}
+			/>
+			<RichEditorFindHost
+				editor={runtime.editor}
+				locale={props.locale}
+				path={runtime.activeTab?.entry.path ?? null}
+				rawMode={runtime.rawMode}
+			/>
+		</>
+	);
+}
+
+function useEditorInnerCommands(props: EditorProps, runtime: EditorRuntime) {
+	const findRequest = useEditorFindCommand({
+		activeTab: runtime.activeTab,
+		findInNoteRef: props.findInNoteRef,
+		handleToggleRawExclusive: runtime.handleToggleRawExclusive,
+		rawMode: runtime.rawMode,
+		isDesktop: props.platformCapabilities?.perNoteEditors !== true,
+	});
+	useTurnCurrentBlockIntoCommand({
+		activeTab: runtime.activeTab,
+		diffMode: runtime.diffMode,
+		editor: runtime.editor,
+		rawMode: runtime.rawMode,
+		turnCurrentBlockIntoRef: props.turnCurrentBlockIntoRef,
+	});
+	const pdfExport = useEditorPdfExport({
+		activeTab: runtime.activeTab,
+		diffMode: runtime.diffMode,
+		handleToggleDiffExclusive: runtime.handleToggleDiffExclusive,
+		handleToggleRawExclusive: runtime.handleToggleRawExclusive,
+		locale: props.locale,
+		onToast: props.onToast,
+		pdfExportRef: props.pdfExportRef,
+		rawMode: runtime.rawMode,
+	});
+	const rightPanel = useRightPanelExclusion(props);
+	return { findRequest, pdfExport, rightPanel };
+}
+
+function useEditorFlushRegistration(
+	props: EditorProps,
+	runtime: EditorRuntime,
+): void {
+	useRegisterEditorContentFlushes({
+		activeTab: runtime.activeTab,
+		flushPendingEditorChange: runtime.flushPendingEditorChange,
+		flushPendingEditorContentRef: props.flushPendingEditorContentRef,
+		sheetFlushRef: runtime.sheetFlushRef,
+		rawLatestContentRef: runtime.rawLatestContentRef,
+		rawMode: runtime.rawMode,
+		onContentChange: runtime.rawContentChange,
+		flushPendingRawContentRef: props.flushPendingRawContentRef,
+	});
+}
+
+function useTableOfContentsToggleRegistration(
+	props: EditorProps,
+	rightPanel: ReturnType<typeof useRightPanelExclusion>,
+): void {
+	const { tableOfContentsToggleRef } = props;
+	useEffect(() => {
+		if (tableOfContentsToggleRef) {
+			tableOfContentsToggleRef.current = rightPanel.handleToggleTableOfContents;
+		}
+	}, [tableOfContentsToggleRef, rightPanel.handleToggleTableOfContents]);
+}

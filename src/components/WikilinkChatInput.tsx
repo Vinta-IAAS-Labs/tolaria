@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react'
 import type { VaultEntry } from '../types'
 import type { NoteReference } from '../utils/ai-context'
 import { InlineWikilinkInput } from './InlineWikilinkInput'
@@ -10,19 +11,26 @@ interface WikilinkChatInputProps {
   onUnsupportedPaste?: (message: string) => void
   disabled?: boolean
   placeholder?: string
+  placeholderClassName?: string
   inputRef?: React.RefObject<HTMLDivElement | null>
+  editorClassName?: string
+  editorStyle?: CSSProperties
 }
 
-export function WikilinkChatInput({
-  entries,
-  value,
-  onChange,
-  onSend,
-  onUnsupportedPaste,
-  disabled,
-  placeholder,
-  inputRef,
-}: WikilinkChatInputProps) {
+export function WikilinkChatInput(options: WikilinkChatInputProps) {
+  const {
+    entries,
+    value,
+    onChange,
+    onSend,
+    onUnsupportedPaste,
+    disabled,
+    placeholder,
+    placeholderClassName,
+    inputRef,
+    editorClassName,
+    editorStyle,
+  } = options
   return (
     <InlineWikilinkInput
       entries={entries}
@@ -32,7 +40,10 @@ export function WikilinkChatInput({
       onUnsupportedPaste={onUnsupportedPaste}
       disabled={disabled}
       placeholder={placeholder}
+      placeholderClassName={placeholderClassName}
       inputRef={inputRef}
+      editorClassName={editorClassName}
+      editorStyle={editorStyle}
     />
   )
 }

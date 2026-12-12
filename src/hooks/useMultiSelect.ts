@@ -11,6 +11,10 @@ export interface MultiSelectState {
   selectAll: () => void
 }
 
+function clearSelectedPaths(prev: Set<string>): Set<string> {
+  return prev.size === 0 ? prev : new Set()
+}
+
 export function useMultiSelect(visibleEntries: VaultEntry[], activePath: string | null = null): MultiSelectState {
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set())
   const lastClickedRef = useRef<string | null>(null)
@@ -42,14 +46,17 @@ export function useMultiSelect(visibleEntries: VaultEntry[], activePath: string 
     const end = Math.max(fromIdx, toIdx)
     setSelectedPaths((prev) => {
       const next = new Set(prev)
-      for (let i = start; i <= end; i++) next.add(paths[i])
+      for (let i = start; i <= end; i++) {
+        const path = paths.at(i)
+        if (path) next.add(path)
+      }
       return next
     })
     lastClickedRef.current = toPath
   }, [visibleEntries, activePath, toggle])
 
   const clear = useCallback(() => {
-    setSelectedPaths(new Set())
+    setSelectedPaths(clearSelectedPaths)
     lastClickedRef.current = null
   }, [])
 

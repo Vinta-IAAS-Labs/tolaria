@@ -18,6 +18,9 @@ interface TauriWindowInternals {
 }
 
 const NOTE_WINDOW_STORAGE_PREFIX = 'tolaria:note-window:'
+const AI_WORKSPACE_WINDOW_STORAGE_PREFIX = 'tolaria:ai-workspace-window:'
+const AI_WORKSPACE_WINDOW_LABEL = 'ai-workspace'
+const AI_WORKSPACE_WINDOW_STORAGE_KEY = `${AI_WORKSPACE_WINDOW_STORAGE_PREFIX}${AI_WORKSPACE_WINDOW_LABEL}`
 
 function getCurrentWindowLabel(): string | null {
   const internals = (window as Window & { __TAURI_INTERNALS__?: TauriWindowInternals }).__TAURI_INTERNALS__
@@ -76,10 +79,31 @@ export function rememberNoteWindowParams(label: string, params: NoteWindowParams
   }
 }
 
+export function rememberAiWorkspaceWindow(): void {
+  try {
+    localStorage.setItem(AI_WORKSPACE_WINDOW_STORAGE_KEY, 'true')
+  } catch {
+    // Best-effort fallback for Tauri windows that lose their initial URL params.
+  }
+}
+
 export function isNoteWindow(): boolean {
   const params = new URLSearchParams(window.location.search)
   if (params.get('window') === 'note') return true
   return getStoredNoteWindowParams(getCurrentWindowLabel()) !== null
+}
+
+export function isAiWorkspaceWindow(): boolean {
+  const params = new URLSearchParams(window.location.search)
+  if (params.get('window') === 'ai-workspace') return true
+
+  if (getCurrentWindowLabel() !== AI_WORKSPACE_WINDOW_LABEL) return false
+
+  try {
+    return localStorage.getItem(AI_WORKSPACE_WINDOW_STORAGE_KEY) === 'true'
+  } catch {
+    return false
+  }
 }
 
 export function getNoteWindowParams(): NoteWindowParams | null {
@@ -109,8 +133,22 @@ function stripKnownVaultPrefix({ notePath, vaultPath }: NoteWindowPathContext): 
   if (vaultName && normalizedPath.startsWith(`${vaultName}/`)) {
     return normalizedPath.slice(vaultName.length + 1)
   }
+  if (vaultName) {
+    const embeddedVaultPrefix = `/${vaultName}/`
+    const embeddedVaultIndex = normalizedPath.indexOf(embeddedVaultPrefix)
+    if (embeddedVaultIndex !== -1) {
+      return normalizedPath.slice(embeddedVaultIndex + embeddedVaultPrefix.length)
+    }
+  }
 
   return normalizedPath.replace(/^\/+/, '')
+}
+
+function getVaultRelativeCandidate(vaultName: string | undefined, relativePath: string): string | null {
+  if (!vaultName) return null
+  if (!relativePath) return null
+  if (relativePath.startsWith(`${vaultName}/`)) return null
+  return `${vaultName}/${relativePath}`
 }
 
 export function getNoteWindowPathCandidates({ notePath, vaultPath }: NoteWindowPathContext): string[] {
@@ -122,13 +160,22 @@ export function getNoteWindowPathCandidates({ notePath, vaultPath }: NoteWindowP
   if (normalizedVaultPath) {
     candidates.add(`${normalizedVaultPath}/${relativePath}`)
   }
+  if (relativePath !== normalizedPath) {
+    candidates.add(relativePath)
+  }
+  const vaultName = normalizedVaultPath.split('/').pop()
+  const vaultRelativeCandidate = getVaultRelativeCandidate(vaultName, relativePath)
+  if (vaultRelativeCandidate) candidates.add(vaultRelativeCandidate)
+  const withoutLeadingSlash = normalizedPath.replace(/^\/+/, '')
+  if (withoutLeadingSlash !== normalizedPath) {
+    candidates.add(withoutLeadingSlash)
+  }
 
   return [...candidates]
 }
 
 function pathsMatch(leftPath: string, rightPath: string): boolean {
-  if (leftPath === rightPath) return true
-  return leftPath.endsWith(`/${rightPath}`) || rightPath.endsWith(`/${leftPath}`)
+  return leftPath === rightPath
 }
 
 function variantsOverlap(left: Set<string>, right: Set<string>): boolean {

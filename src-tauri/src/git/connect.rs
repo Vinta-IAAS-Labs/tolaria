@@ -2,7 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Output;
 
-use super::git_command;
+use super::command::{
+    git_output, git_output_result, run_git, run_git_interactive, stderr_text, stdout_lines,
+    stdout_text,
+};
+use super::credentials::request_remote_credentials;
+use super::ensure_author_config;
+use super::remote_config::{configure_origin_remote, list_configured_remotes};
 
 const DEFAULT_REMOTE_NAME: &str = "origin";
 
@@ -16,17 +22,16 @@ enum ConnectStatus {
     Error,
 }
 
-impl ConnectStatus {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Connected => "connected",
-            Self::AlreadyConfigured => "already_configured",
-            Self::IncompatibleHistory => "incompatible_history",
-            Self::AuthError => "auth_error",
-            Self::NetworkError => "network_error",
-            Self::Error => "error",
-        }
-    }
+fn connect_status_label(status: ConnectStatus) -> String {
+    let label = match status {
+        ConnectStatus::Connected => "connected",
+        ConnectStatus::AlreadyConfigured => "already_configured",
+        ConnectStatus::IncompatibleHistory => "incompatible_history",
+        ConnectStatus::AuthError => "auth_error",
+        ConnectStatus::NetworkError => "network_error",
+        ConnectStatus::Error => "error",
+    };
+    label.to_string()
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -78,35 +83,63 @@ pub fn disconnect_all_remotes(vault_path: &str) -> Result<(), String> {
 pub fn git_add_remote(vault_path: &str, remote_url: &str) -> Result<GitAddRemoteResult, String> {
     let vault = Path::new(vault_path);
 
+    if let Some(result) = validate_remote_request(vault, remote_url)? {
+        return Ok(result);
+    }
+
+    ensure_author_config(vault)?;
+
+    let Some(connection) = connection_for_current_branch(vault)? else {
+        return Ok(missing_branch_result());
+    };
+
+    configure_and_connect(vault_path, vault, remote_url, &connection)
+}
+
+fn validate_remote_request(
+    vault: &Path,
+    remote_url: &str,
+) -> Result<Option<GitAddRemoteResult>, String> {
     if remote_url.trim().is_empty() {
-        return Ok(connect_result(
+        return Ok(Some(connect_result(
             ConnectStatus::Error,
             "Enter a repository URL before connecting a remote.",
-        ));
+        )));
     }
 
-    if !list_remotes(vault)?.is_empty() {
-        return Ok(connect_result(
+    Ok((!list_remotes(vault)?.is_empty()).then(|| {
+        connect_result(
             ConnectStatus::AlreadyConfigured,
             "This vault already has a remote configured.",
-        ));
-    }
+        )
+    }))
+}
 
-    let branch = current_branch(vault)?;
-    if branch.is_empty() {
-        return Ok(connect_result(
-            ConnectStatus::Error,
-            "Tolaria could not determine the current branch for this vault.",
-        ));
-    }
-    let connection = RemoteConnection::new(branch);
+fn connection_for_current_branch(vault: &Path) -> Result<Option<RemoteConnection>, String> {
+    Ok(match current_branch(vault)? {
+        branch if branch.is_empty() => None,
+        branch => Some(RemoteConnection::new(branch)),
+    })
+}
 
-    run_git(
-        vault,
-        &["remote", "add", DEFAULT_REMOTE_NAME, remote_url.trim()],
-    )?;
+fn missing_branch_result() -> GitAddRemoteResult {
+    connect_result(
+        ConnectStatus::Error,
+        "Tolaria could not determine the current branch for this vault.",
+    )
+}
 
-    let result = finish_remote_connection(vault, &connection);
+fn configure_and_connect(
+    vault_path: &str,
+    vault: &Path,
+    remote_url: &str,
+    connection: &RemoteConnection,
+) -> Result<GitAddRemoteResult, String> {
+    let trimmed_url = remote_url.trim();
+    configure_origin_remote(vault, trimmed_url)?;
+    request_remote_credentials(vault, trimmed_url);
+
+    let result = finish_remote_connection(vault, connection);
     if result.status != "connected" {
         let _ = disconnect_all_remotes(vault_path);
     }
@@ -168,13 +201,13 @@ fn finish_remote_connection(vault: &Path, connection: &RemoteConnection) -> GitA
 
 fn connect_result(status: ConnectStatus, message: impl Into<String>) -> GitAddRemoteResult {
     GitAddRemoteResult {
-        status: status.as_str().to_string(),
+        status: connect_status_label(status),
         message: message.into(),
     }
 }
 
 fn current_branch(vault: &Path) -> Result<String, String> {
-    let output = git_output(vault, &["branch", "--show-current"])?;
+    let output = git_output_result(vault, &["branch", "--show-current"])?;
 
     if output.status.success() {
         return Ok(stdout_text(&output));
@@ -184,42 +217,19 @@ fn current_branch(vault: &Path) -> Result<String, String> {
 }
 
 fn list_remotes(vault: &Path) -> Result<Vec<String>, String> {
-    let output = git_output(vault, &["remote"])?;
-
-    if !output.status.success() {
-        return Err(command_error("git remote", &output));
-    }
-
-    Ok(stdout_lines(&output))
+    list_configured_remotes(vault)
 }
 
 fn unset_upstream(vault: &Path) {
-    let _ = git_command()
-        .args(["branch", "--unset-upstream"])
-        .current_dir(vault)
-        .output();
-}
-
-fn run_git(vault: &Path, args: &[&str]) -> Result<(), String> {
-    let output = git_command()
-        .args(args)
-        .current_dir(vault)
-        .output()
-        .map_err(|e| format!("Failed to run git {}: {e}", args[0]))?;
-
-    if output.status.success() {
-        return Ok(());
-    }
-
-    Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    let _ = git_output(vault, &["branch", "--unset-upstream"]);
 }
 
 fn fetch_remote(vault: &Path) -> Result<(), String> {
-    run_git(vault, &["fetch", DEFAULT_REMOTE_NAME, "--prune"])
+    run_git_interactive(vault, &["fetch", DEFAULT_REMOTE_NAME, "--prune"])
 }
 
 fn list_remote_branches(vault: &Path) -> Result<Vec<String>, String> {
-    let output = git_output(
+    let output = git_output_result(
         vault,
         &[
             "for-each-ref",
@@ -239,17 +249,17 @@ fn list_remote_branches(vault: &Path) -> Result<Vec<String>, String> {
 }
 
 fn histories_share_base(vault: &Path, connection: &RemoteConnection) -> bool {
-    git_command()
-        .args(["merge-base", "HEAD", connection.remote_branch.as_str()])
-        .current_dir(vault)
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    git_output(
+        vault,
+        &["merge-base", "HEAD", connection.remote_branch.as_str()],
+    )
+    .map(|output| output.status.success())
+    .unwrap_or(false)
 }
 
 fn ahead_behind_counts(vault: &Path, connection: &RemoteConnection) -> Result<(u32, u32), String> {
     let revision_range = format!("HEAD...{}", connection.remote_branch);
-    let output = git_output(
+    let output = git_output_result(
         vault,
         &["rev-list", "--left-right", "--count", &revision_range],
     )?;
@@ -276,7 +286,7 @@ fn push_with_tracking(
     connection: &RemoteConnection,
     success_message: String,
 ) -> GitAddRemoteResult {
-    match run_git(
+    match run_git_interactive(
         vault,
         &[
             "push",
@@ -316,33 +326,8 @@ fn classify_connect_error(stderr: &str) -> GitAddRemoteResult {
     )
 }
 
-fn git_output(vault: &Path, args: &[&str]) -> Result<Output, String> {
-    git_command()
-        .args(args)
-        .current_dir(vault)
-        .output()
-        .map_err(|e| format!("Failed to run git {}: {e}", args[0]))
-}
-
 fn command_error(command: &str, output: &Output) -> String {
     format!("{command} failed: {}", stderr_text(output))
-}
-
-fn stderr_text(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).trim().to_string()
-}
-
-fn stdout_text(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-fn stdout_lines(output: &Output) -> Vec<String> {
-    stdout_text(output)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
 }
 
 fn is_auth_error(lower: &str) -> bool {
@@ -383,197 +368,5 @@ fn concise_git_detail(stderr: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::git::tests::setup_git_repo;
-    use crate::git::{git_commit, git_remote_status};
-    use std::fs;
-    use std::process::Command as StdCommand;
-    use tempfile::TempDir;
-
-    fn init_bare_remote(path: &Path) {
-        StdCommand::new("git")
-            .args(["init", "--bare", "--initial-branch=main"])
-            .current_dir(path)
-            .output()
-            .unwrap();
-    }
-
-    fn configure_author(path: &Path, email: &str, name: &str) {
-        StdCommand::new("git")
-            .args(["config", "user.email", email])
-            .current_dir(path)
-            .output()
-            .unwrap();
-        StdCommand::new("git")
-            .args(["config", "user.name", name])
-            .current_dir(path)
-            .output()
-            .unwrap();
-    }
-
-    fn seed_remote_history(bare_path: &Path) {
-        let working = TempDir::new().unwrap();
-
-        StdCommand::new("git")
-            .args(["clone", bare_path.to_str().unwrap(), "."])
-            .current_dir(working.path())
-            .output()
-            .unwrap();
-        configure_author(working.path(), "remote@test.com", "Remote User");
-        fs::write(working.path().join("remote.md"), "# Remote\n").unwrap();
-        StdCommand::new("git")
-            .args(["add", "."])
-            .current_dir(working.path())
-            .output()
-            .unwrap();
-        StdCommand::new("git")
-            .args(["commit", "-m", "Seed remote"])
-            .current_dir(working.path())
-            .output()
-            .unwrap();
-        StdCommand::new("git")
-            .args(["push", "origin", "main"])
-            .current_dir(working.path())
-            .output()
-            .unwrap();
-    }
-
-    fn create_local_commit(path: &Path, filename: &str, title: &str, message: &str) {
-        fs::write(path.join(filename), format!("# {title}\n")).unwrap();
-        git_commit(path.to_str().unwrap(), message).unwrap();
-    }
-
-    #[test]
-    fn disconnect_all_remotes_removes_every_remote() {
-        let dir = setup_git_repo();
-        let vault = dir.path();
-        let vault_path = vault.to_str().unwrap();
-
-        StdCommand::new("git")
-            .args(["remote", "add", "origin", "https://example.com/one.git"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
-        StdCommand::new("git")
-            .args(["remote", "add", "backup", "https://example.com/two.git"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
-
-        disconnect_all_remotes(vault_path).unwrap();
-
-        assert!(list_remotes(vault).unwrap().is_empty());
-    }
-
-    #[test]
-    fn git_add_remote_connects_an_empty_remote_and_pushes_local_history() {
-        let local = setup_git_repo();
-        configure_author(local.path(), "local@test.com", "Local User");
-        create_local_commit(local.path(), "note.md", "Local", "Initial local commit");
-
-        let bare = TempDir::new().unwrap();
-        init_bare_remote(bare.path());
-
-        let result = git_add_remote(
-            local.path().to_str().unwrap(),
-            bare.path().to_str().unwrap(),
-        )
-        .unwrap();
-
-        assert_eq!(result.status, "connected");
-        assert!(result.message.contains("tracking"));
-
-        let status = git_remote_status(local.path().to_str().unwrap()).unwrap();
-        assert!(status.has_remote);
-        assert_eq!((status.ahead, status.behind), (0, 0));
-    }
-
-    #[test]
-    fn git_add_remote_pushes_when_remote_is_the_local_branch_ancestor() {
-        let local = setup_git_repo();
-        configure_author(local.path(), "local@test.com", "Local User");
-        create_local_commit(local.path(), "note.md", "Base", "Base commit");
-
-        let bare = TempDir::new().unwrap();
-        StdCommand::new("git")
-            .args([
-                "clone",
-                "--bare",
-                local.path().to_str().unwrap(),
-                bare.path().to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-
-        create_local_commit(local.path(), "next.md", "Next", "Local follow-up");
-
-        let result = git_add_remote(
-            local.path().to_str().unwrap(),
-            bare.path().to_str().unwrap(),
-        )
-        .unwrap();
-
-        assert_eq!(result.status, "connected");
-
-        let status = git_remote_status(local.path().to_str().unwrap()).unwrap();
-        assert!(status.has_remote);
-        assert_eq!((status.ahead, status.behind), (0, 0));
-    }
-
-    #[test]
-    fn git_add_remote_rejects_unrelated_remote_history_and_cleans_up() {
-        let local = setup_git_repo();
-        configure_author(local.path(), "local@test.com", "Local User");
-        create_local_commit(local.path(), "note.md", "Local", "Local commit");
-
-        let bare = TempDir::new().unwrap();
-        init_bare_remote(bare.path());
-        seed_remote_history(bare.path());
-
-        let result = git_add_remote(
-            local.path().to_str().unwrap(),
-            bare.path().to_str().unwrap(),
-        )
-        .unwrap();
-
-        assert_eq!(result.status, "incompatible_history");
-        assert!(result.message.contains("unrelated history"));
-        assert!(list_remotes(local.path()).unwrap().is_empty());
-    }
-
-    #[test]
-    fn git_add_remote_reports_when_the_vault_is_already_remote_backed() {
-        let local = setup_git_repo();
-        let vault = local.path();
-
-        StdCommand::new("git")
-            .args(["remote", "add", "origin", "https://example.com/repo.git"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
-
-        let result =
-            git_add_remote(vault.to_str().unwrap(), "https://example.com/other.git").unwrap();
-
-        assert_eq!(result.status, "already_configured");
-    }
-
-    #[test]
-    fn classify_connect_error_maps_auth_failures() {
-        let result = classify_connect_error(
-            "fatal: unable to access 'https://github.com/org/repo.git/': The requested URL returned error: 403",
-        );
-
-        assert_eq!(result.status, "auth_error");
-    }
-
-    #[test]
-    fn classify_connect_error_maps_network_failures() {
-        let result = classify_connect_error(
-            "fatal: unable to access 'https://github.com/org/repo.git/': Could not resolve host: github.com",
-        );
-
-        assert_eq!(result.status, "network_error");
-    }
-}
+#[path = "connect_tests.rs"]
+mod tests;

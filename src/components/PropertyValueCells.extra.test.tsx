@@ -3,14 +3,22 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 import { DisplayModeSelector, SmartPropertyValueCell } from './PropertyValueCells'
 
-const { createValueButtonMock } = vi.hoisted(() => ({
+const { createValueButtonMock, calendarMockState } = vi.hoisted(() => ({
   createValueButtonMock:
     (testId: string, nextValue: (value: string) => string) =>
     ({ value, onSave }: { value: string; onSave: (value: string) => void }) => (
-      <button data-testid={testId} onClick={() => onSave(nextValue(value))}>
+      <button type="button" data-testid={testId} onClick={() => onSave(nextValue(value))}>
         {value}
       </button>
     ),
+  calendarMockState: {
+    props: [] as Array<{
+      captionLayout?: string
+      navLayout?: string
+      startMonth?: Date
+      endMonth?: Date
+    }>,
+  },
 }))
 
 vi.mock('./EditableValue', () => ({
@@ -24,7 +32,7 @@ vi.mock('./EditableValue', () => ({
     label: string
     onSave: (items: string[]) => void
   }) => (
-    <button data-testid="tag-pill-list" onClick={() => onSave([...items, 'omega'])}>
+    <button type="button" data-testid="tag-pill-list" onClick={() => onSave([...items, 'omega'])}>
       {label}:{items.join(',')}
     </button>
   ),
@@ -40,8 +48,8 @@ vi.mock('./StatusDropdown', () => ({
     onCancel: () => void
   }) => (
     <div>
-      <button data-testid="status-save" onClick={() => onSave('Done')}>save</button>
-      <button data-testid="status-cancel" onClick={onCancel}>cancel</button>
+      <button type="button" data-testid="status-save" onClick={() => onSave('Done')}>save</button>
+      <button type="button" data-testid="status-cancel" onClick={onCancel}>cancel</button>
     </div>
   ),
 }))
@@ -55,9 +63,9 @@ vi.mock('./TagsDropdown', () => ({
     onClose: () => void
   }) => (
     <div data-testid="tags-dropdown">
-      <button data-testid="tags-toggle-alpha" onClick={() => onToggle('alpha')}>alpha</button>
-      <button data-testid="tags-toggle-beta" onClick={() => onToggle('beta')}>beta</button>
-      <button data-testid="tags-close" onClick={onClose}>close</button>
+      <button type="button" data-testid="tags-toggle-alpha" onClick={() => onToggle('alpha')}>alpha</button>
+      <button type="button" data-testid="tags-toggle-beta" onClick={() => onToggle('beta')}>beta</button>
+      <button type="button" data-testid="tags-close" onClick={onClose}>close</button>
     </div>
   ),
 }))
@@ -71,16 +79,31 @@ vi.mock('./IconEditableValue', () => ({
 }))
 
 vi.mock('@/components/ui/calendar', () => ({
-  Calendar: ({ onSelect }: { onSelect: (value?: Date) => void }) => (
+  Calendar: ({
+    onSelect,
+    captionLayout,
+    navLayout,
+    startMonth,
+    endMonth,
+  }: {
+    onSelect: (value?: Date) => void
+    captionLayout?: string
+    navLayout?: string
+    startMonth?: Date
+    endMonth?: Date
+  }) => {
+    calendarMockState.props.push({ captionLayout, navLayout, startMonth, endMonth })
+    return (
     <div>
-      <button data-testid="date-picker-calendar" onClick={() => onSelect(new Date(2026, 3, 23))}>
+      <button type="button" data-testid="date-picker-calendar" onClick={() => onSelect(new Date(2026, 3, 23))}>
         pick
       </button>
-      <button data-testid="date-picker-empty" onClick={() => onSelect(undefined)}>
+      <button type="button" data-testid="date-picker-empty" onClick={() => onSelect(undefined)}>
         empty
       </button>
     </div>
-  ),
+    )
+  },
 }))
 
 vi.mock('@/components/ui/popover', () => ({
@@ -93,7 +116,7 @@ vi.mock('@/components/ui/popover', () => ({
   }) => (
     <div>
       {children}
-      <button data-testid="popover-close" onClick={() => onOpenChange?.(false)}>close</button>
+      <button type="button" data-testid="popover-close" onClick={() => onOpenChange?.(false)}>close</button>
     </div>
   ),
   PopoverTrigger: ({ children }: { children: ReactNode }) => <>{children}</>,
@@ -118,6 +141,7 @@ function makeRect(right: number, bottom: number): DOMRect {
 
 describe('PropertyValueCells extra', () => {
   afterEach(() => {
+    calendarMockState.props.length = 0
     vi.restoreAllMocks()
   })
 
@@ -142,10 +166,7 @@ describe('PropertyValueCells extra', () => {
     expect(screen.getByTestId('display-mode-menu').style.left).toBe('8px')
     expect(screen.getByTestId('display-mode-menu').style.top).toBe('24px')
 
-    const backdrop = Array.from(document.body.querySelectorAll('div')).find(
-      (node) => node.className === 'fixed inset-0 z-[12000]',
-    )
-    fireEvent.click(backdrop as HTMLDivElement)
+    fireEvent.click(screen.getByRole('button', { name: 'Close display mode menu' }))
     expect(screen.queryByTestId('display-mode-menu')).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByTestId('display-mode-trigger'))
@@ -175,6 +196,67 @@ describe('PropertyValueCells extra', () => {
 
     fireEvent.click(screen.getByTestId('date-picker-empty'))
     fireEvent.click(screen.getByTestId('popover-close'))
+
+    expect(onSave).not.toHaveBeenCalled()
+    expect(onStartEdit).toHaveBeenCalledWith(null)
+  })
+
+  it('saves typed distant dates and enables dropdown calendar navigation', () => {
+    const onSave = vi.fn()
+
+    render(
+      <SmartPropertyValueCell
+        propKey="Due"
+        value="2026-04-20"
+        displayMode="date"
+        isEditing={true}
+        vaultStatuses={[]}
+        vaultTags={[]}
+        onStartEdit={vi.fn()}
+        onSave={onSave}
+        onSaveList={vi.fn()}
+      />,
+    )
+
+    const input = screen.getByTestId('date-picker-input')
+    fireEvent.change(input, { target: { value: '1884-02-29' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    const calendarProps = calendarMockState.props.at(-1)
+    expect(onSave).toHaveBeenCalledWith('Due', '1884-02-29')
+    expect(calendarProps?.captionLayout).toBe('dropdown')
+    expect(calendarProps?.navLayout).toBe('after')
+    expect(calendarProps?.startMonth?.getFullYear()).toBe(1800)
+    expect(calendarProps?.endMonth?.getFullYear()).toBe(2200)
+  })
+
+  it('rejects invalid typed dates and cancels partial input on escape', () => {
+    const onSave = vi.fn()
+    const onStartEdit = vi.fn()
+
+    render(
+      <SmartPropertyValueCell
+        propKey="Due"
+        value="2026-04-20"
+        displayMode="date"
+        isEditing={true}
+        vaultStatuses={[]}
+        vaultTags={[]}
+        onStartEdit={onStartEdit}
+        onSave={onSave}
+        onSaveList={vi.fn()}
+      />,
+    )
+
+    const input = screen.getByTestId('date-picker-input')
+    fireEvent.change(input, { target: { value: '2025-02-29' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    expect(onSave).not.toHaveBeenCalled()
+    expect(input).toHaveAttribute('aria-invalid', 'true')
+
+    fireEvent.change(input, { target: { value: '1999-12' } })
+    fireEvent.keyDown(input, { key: 'Escape' })
 
     expect(onSave).not.toHaveBeenCalled()
     expect(onStartEdit).toHaveBeenCalledWith(null)

@@ -28,6 +28,23 @@
 # ─────────────────────────────────────────────────────────────────────────
 set -e
 
+ensure_cargo_tooling() {
+  if command -v cargo >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if [ -s "$HOME/.cargo/env" ]; then
+    # shellcheck disable=SC1091
+    . "$HOME/.cargo/env"
+  fi
+
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "❌ cargo must be available before pushing"
+    echo "   Install Rust via https://rustup.rs or ensure ~/.cargo/bin is in PATH."
+    exit 1
+  fi
+}
+
 ensure_node_tooling() {
   if command -v node >/dev/null 2>&1 && command -v pnpm >/dev/null 2>&1; then
     return 0
@@ -48,14 +65,9 @@ ensure_node_tooling() {
 }
 
 require_main_push() {
-  if ! git symbolic-ref -q HEAD >/dev/null 2>&1; then
-    echo "❌ Pushes must happen from main. Detached HEAD is not allowed."
-    exit 1
-  fi
-
   CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
-  if [ "$CURRENT_BRANCH" != "main" ]; then
-    echo "❌ Pushes must happen from main. Current branch: $CURRENT_BRANCH"
+  if [ "$CURRENT_BRANCH" != "main" ] && [ "$CURRENT_BRANCH" != "HEAD" ] && [ "$CURRENT_BRANCH" != "mobile-ui-foundation" ] && [ "$CURRENT_BRANCH" != "mobile-native-ui" ]; then
+    echo "❌ Pushes must happen from main, a detached HEAD pushed to main, mobile-ui-foundation, or mobile-native-ui. Current branch: $CURRENT_BRANCH"
     exit 1
   fi
 
@@ -65,10 +77,16 @@ require_main_push() {
     case "$LOCAL_REF:$REMOTE_REF" in
       refs/heads/main:refs/heads/main)
         ;;
+      HEAD:refs/heads/main)
+        ;;
+      refs/heads/mobile-ui-foundation:refs/heads/mobile-ui-foundation)
+        ;;
+      refs/heads/mobile-native-ui:refs/heads/mobile-native-ui)
+        ;;
       refs/tags/*:refs/tags/*)
         ;;
       *)
-        echo "❌ Pushes must be main -> main only."
+        echo "❌ Pushes must be main -> main, mobile-ui-foundation -> mobile-ui-foundation, or mobile-native-ui -> mobile-native-ui only."
         echo "   Attempted: ${LOCAL_REF:-<none>} -> ${REMOTE_REF:-<none>}"
         exit 1
         ;;
@@ -83,89 +101,233 @@ if [ -t 0 ]; then
 else
   PUSH_INPUT=$(cat)
 fi
+
+# Skip gates only when every pushed ref is under refs/heads/archive/runner/.
+# An empty stdin, or any mix that includes another ref, still runs the gates
+# and the main-only rule. Luca allowed this on 2026-12-02.
+saw_ref=0
+non_archive=0
+while IFS=' ' read -r _local_ref _local_sha remote_ref _remote_sha; do
+  [ -z "$remote_ref" ] && continue
+  saw_ref=1
+  case "$remote_ref" in
+    refs/heads/archive/runner/*) ;;
+    *) non_archive=1 ;;
+  esac
+done <<EOF
+$PUSH_INPUT
+EOF
+
+if [ "$saw_ref" -eq 1 ] && [ "$non_archive" -eq 0 ]; then
+  echo "archive/runner refs only: skipping gates"
+  exit 0
+fi
+
 require_main_push
 ensure_node_tooling
 
 START_TIME=$(date +%s)
 
+if { [ "$CURRENT_BRANCH" = "mobile-ui-foundation" ] || [ "$CURRENT_BRANCH" = "mobile-native-ui" ]; } && [ "${TOLARIA_MOBILE_FULL_GATE:-0}" != "1" ]; then
+  echo "📱 Mobile UI foundation fast lane"
+  pnpm mobile:lint --quiet
+  pnpm mobile:typecheck
+  pnpm mobile:test
+  pnpm mobile:export:web
+
+  if [ -n "$CODESCENE_PAT" ] && [ -n "$CODESCENE_PROJECT_ID" ]; then
+    API_RESPONSE=$(curl -sf \
+      -H "Authorization: Bearer $CODESCENE_PAT" \
+      -H "Accept: application/json" \
+      "https://api.codescene.io/v2/projects/$CODESCENE_PROJECT_ID" 2>/dev/null || echo "{}")
+    HOTSPOT_SCORE=$(echo "$API_RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['analysis']['hotspot_code_health']['now'])" 2>/dev/null || echo "")
+    AVERAGE_SCORE=$(echo "$API_RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['analysis']['code_health']['now'])" 2>/dev/null || echo "")
+    HOTSPOT_MIN=$(grep HOTSPOT_THRESHOLD .codescene-thresholds | cut -d= -f2)
+    AVERAGE_MIN=$(grep AVERAGE_THRESHOLD .codescene-thresholds | cut -d= -f2)
+    # Scores come from the network: pass them as data, never as Python source.
+    HOTSPOT_SCORE="$HOTSPOT_SCORE" HOTSPOT_MIN="$HOTSPOT_MIN" AVERAGE_SCORE="$AVERAGE_SCORE" AVERAGE_MIN="$AVERAGE_MIN" \
+      python3 -c "import os, sys; e = os.environ; sys.exit(0 if float(e['HOTSPOT_SCORE']) >= float(e['HOTSPOT_MIN']) and float(e['AVERAGE_SCORE']) >= float(e['AVERAGE_MIN']) else 1)"
+    echo "  ✅ CodeScene Hotspot $HOTSPOT_SCORE / Average $AVERAGE_SCORE"
+  fi
+
+  echo "✅ Mobile pre-push passed"
+  exit 0
+fi
+
 echo ""
 echo "🚀 Pre-push checks (replaces CI — do not skip)"
 echo "================================================"
 
+echo ""
+echo "🛡️  Codacy differential gate (no new findings at any severity)..."
+pnpm codacy:gate
+echo "  ✅ Codacy gate OK"
+
 # ── Detect what changed ─────────────────────────────────────────────────
 PUSH_TARGET=$(git rev-parse @{push} 2>/dev/null || echo "")
 RUST_CHANGED=true
+APP_CHANGED=true
+SITE_CHANGED=false
 
 if [ -n "$PUSH_TARGET" ]; then
   CHANGED=$(git diff --name-only "$PUSH_TARGET"..HEAD)
+  APP_CHANGED=false
   if ! echo "$CHANGED" | grep -qE '^(src-tauri/|Cargo)'; then
     RUST_CHANGED=false
   fi
+  for FILE in $CHANGED; do
+    case "$FILE" in
+      site/*)
+        SITE_CHANGED=true
+        ;;
+      .github/workflows/*|.husky/*|docs/*|*.md)
+        ;;
+      *)
+        APP_CHANGED=true
+        ;;
+    esac
+  done
 fi
 
-# ── 0. TypeScript + Vite build ──────────────────────────────────────────
-echo ""
-echo "📦 [0/5] TypeScript + Vite build..."
-pnpm exec tsc --noEmit
-pnpm build
-echo "  ✅ Build OK"
-
-# ── 1. Frontend coverage (≥70%) — includes all unit tests ───────────────
-echo ""
-echo "📊 [1/5] Frontend tests + coverage (≥70%)..."
-pnpm test:coverage --silent
-echo "  ✅ Frontend coverage OK"
-
-# ── 2. Rust lint (clippy + fmt) — fast, run before coverage ─────────────
-echo ""
-if [ "$RUST_CHANGED" = true ]; then
-  echo "🔧 [2/5] Clippy + rustfmt..."
-  cargo clippy --manifest-path=src-tauri/Cargo.toml -- -D warnings
-  cargo fmt --manifest-path=src-tauri/Cargo.toml -- --check
-  echo "  ✅ Rust lint OK"
-else
-  echo "⏭️  [2/5] Rust lint — skipped (no src-tauri/ changes)"
-fi
-
-# ── 3. Rust coverage (≥85% lines) ──────────────────────────────────────
-echo ""
-if [ "$RUST_CHANGED" = true ]; then
-  LLVM_COV_FLAGS="--no-clean"
-  if [ "${LAPUTA_FULL_COVERAGE:-0}" = "1" ]; then
-    LLVM_COV_FLAGS=""
-    echo "🦀 [3/5] Rust coverage — FULL (LAPUTA_FULL_COVERAGE=1)..."
+if [ "$APP_CHANGED" = false ]; then
+  if [ "$SITE_CHANGED" = true ]; then
+    echo ""
+    echo "📚 Docs-only push detected; running docs build..."
+    pnpm docs:build
+    echo "  ✅ Docs build OK"
   else
-    echo "🦀 [3/5] Rust coverage (≥85%, incremental)..."
+    echo ""
+    echo "⏭️  App checks skipped (docs/workflow/hooks only)"
   fi
-  # Unset GIT_DIR so git tests create isolated repos without inheriting hook context
-  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
-  # shellcheck disable=SC2086
-  cargo llvm-cov \
-    --manifest-path src-tauri/Cargo.toml \
-    $LLVM_COV_FLAGS \
-    --ignore-filename-regex "lib\.rs|main\.rs|menu\.rs" \
-    --fail-under-lines 85 \
-    -- --test-threads=1
-  echo "  ✅ Rust coverage OK"
-else
-  echo "⏭️  [3/5] Rust coverage — skipped (no src-tauri/ changes)"
+  ELAPSED=$(($(date +%s) - START_TIME))
+  echo ""
+  echo "✅ Pre-push passed in ${ELAPSED}s"
+  exit 0
 fi
 
-# ── 4. Playwright core smoke lane (if any exist) ──────────────────────
-echo ""
-SMOKE_FILES=$(find tests/smoke tests/integration -name '*.spec.ts' 2>/dev/null | head -1)
-if [ -n "$SMOKE_FILES" ]; then
-  echo "🎭 [4/5] Playwright core smoke tests..."
-  if ! pnpm playwright:smoke; then
-    echo "  ❌ Core smoke tests FAILED"
-    exit 1
+run_sidecar_automatic_checks() {
+  if [ "${LAPUTA_PREPUSH_LOCAL:-0}" = "1" ]; then
+    echo "☁️  Chunk sidecar checks disabled by LAPUTA_PREPUSH_LOCAL=1"
+    return 1
   fi
-  echo "  ✅ Core smoke tests OK"
-else
-  echo "⏭️  [4/5] Playwright core smoke tests — skipped (no tests/**/*.spec.ts)"
+
+  if ! command -v bash >/dev/null 2>&1; then
+    echo "☁️  bash not found; falling back to local automatic checks"
+    return 1
+  fi
+
+  echo ""
+  echo "☁️  Running automatic checks on Chunk sidecar..."
+  if bash .chunk/run-sidecar-gates-local.sh "$RUST_CHANGED"; then
+    echo "  ✅ Chunk sidecar automatic checks OK"
+    return 0
+  else
+    SIDECAR_STATUS=$?
+  fi
+
+  if [ "$SIDECAR_STATUS" -eq 86 ]; then
+    echo "  ⚠️  Chunk sidecar unavailable; falling back to local automatic checks"
+    return 1
+  fi
+
+  echo "  ❌ Chunk sidecar automatic checks FAILED"
+  exit "$SIDECAR_STATUS"
+}
+
+if ! run_sidecar_automatic_checks; then
+  ensure_cargo_tooling
+
+  # ── 0. Frontend lint ───────────────────────────────────────────────────
+  echo ""
+  echo "🔎 [0/6] Frontend lint..."
+  pnpm lint
+  echo "  ✅ Lint OK"
+
+  # ── 1. TypeScript + Vite build ──────────────────────────────────────────
+  echo ""
+  echo "📦 [1/6] TypeScript + Vite build..."
+  pnpm build
+  echo "  ✅ Build OK"
+
+  # ── 2. Frontend coverage (≥72%) — includes all unit tests ───────────────
+  echo ""
+  echo "📊 [2/6] Frontend tests + coverage (≥72%)..."
+  FRONTEND_COVERAGE_CONCURRENCY="${FRONTEND_COVERAGE_CONCURRENCY:-1}" \
+    node scripts/run-vitest-coverage-shards.mjs --silent
+  echo "  ✅ Frontend coverage OK"
+
+  # ── 3. Rust lint (clippy + fmt) — fast, run before coverage ─────────────
+  echo ""
+  if [ "$RUST_CHANGED" = true ]; then
+    echo "🔧 [3/6] Clippy + rustfmt..."
+    cargo clippy --manifest-path=src-tauri/Cargo.toml -- -D warnings
+    cargo fmt --manifest-path=src-tauri/Cargo.toml -- --check
+    echo "  ✅ Rust lint OK"
+  else
+    echo "⏭️  [3/6] Rust lint — skipped (no src-tauri/ changes)"
+  fi
+
+  # ── 4. Rust coverage (≥85% lines) ──────────────────────────────────────
+  echo ""
+  if [ "$RUST_CHANGED" = true ]; then
+    LLVM_COV_FLAGS="--no-clean"
+    if [ "${LAPUTA_FULL_COVERAGE:-0}" = "1" ]; then
+      LLVM_COV_FLAGS=""
+      echo "🦀 [4/6] Rust coverage — FULL (LAPUTA_FULL_COVERAGE=1)..."
+    else
+      echo "🦀 [4/6] Rust coverage (≥85%, incremental)..."
+    fi
+    # Unset GIT_DIR so git tests create isolated repos without inheriting hook context
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+    # shellcheck disable=SC2086
+    cargo llvm-cov \
+      --manifest-path src-tauri/Cargo.toml \
+      $LLVM_COV_FLAGS \
+      --ignore-filename-regex "lib\.rs|main\.rs|menu\.rs" \
+      --fail-under-lines 85 \
+      -- --test-threads=1
+    echo "  ✅ Rust coverage OK"
+  else
+    echo "⏭️  [4/6] Rust coverage — skipped (no src-tauri/ changes)"
+  fi
+
+  # ── 5. Playwright core smoke lane (if any exist) ──────────────────────
+  echo ""
+  SMOKE_FILES=$(find tests/smoke tests/integration -name '*.spec.ts' 2>/dev/null | head -1)
+  if [ -n "$SMOKE_FILES" ]; then
+    echo "🎭 [5/6] Playwright core smoke tests..."
+    if ! pnpm playwright:smoke; then
+      echo "  ❌ Core smoke tests FAILED"
+      exit 1
+    fi
+    echo "  ✅ Core smoke tests OK"
+  else
+    echo "⏭️  [5/6] Playwright core smoke tests — skipped (no tests/**/*.spec.ts)"
+  fi
 fi
 
-# ── 5. CodeScene code health gate (ratchet) ──────────────────────────────
+# ── Linux render latency gate (TOL-512, docs/PERFORMANCE.md) ─────────────
+# On Linux (the desktop runner) start the real app under Xvfb with the production
+# CPU-paint environment and fail when typing or scrolling is over budget or rises
+# versus the newest main build recorded on this machine, measured in the same run.
+# Like the CircleCI job, it only builds and measures when the push changes something
+# the desktop app renders (src/, src-tauri/, the gate itself...); web, mobile-only and
+# docs pushes skip it, so a box without Xvfb or tauri-driver can still push those.
+if [ "$(uname -s)" = "Linux" ]; then
+  if ! command -v cargo >/dev/null 2>&1 && [ -s "$HOME/.cargo/env" ]; then
+    # shellcheck disable=SC1091
+    . "$HOME/.cargo/env"
+  fi
+  echo ""
+  echo "⌨️  Linux render latency gate (typing and scrolling, CPU paint)..."
+  node --experimental-strip-types scripts/linux-render-perf.mjs --build --record \
+    --changed-since origin/main \
+    --baseline-dir "${TOLARIA_LINUX_RENDER_PERF_DIR:-$HOME/.cache/tolaria/linux-render-perf}" \
+    --baseline-ref origin/main
+  echo "  ✅ Linux render latency gate OK"
+fi
+
+# ── 6. CodeScene code health gate (ratchet) ──────────────────────────────
 # Thresholds live in .codescene-thresholds and only ever go UP (ratchet).
 # If remote scores improved, the hook updates the file and stops so the new
 # floor is committed with normal verified hooks before the next push.
@@ -181,7 +343,7 @@ if [ -f "$THRESHOLDS_FILE" ]; then
 fi
 
 echo ""
-echo "🏥 [5/5] CodeScene code health (Hotspot ≥${HOTSPOT_MIN} + Average ≥${AVERAGE_MIN})..."
+echo "🏥 [6/6] CodeScene code health (Hotspot ≥${HOTSPOT_MIN} + Average ≥${AVERAGE_MIN})..."
 if [ -z "$CODESCENE_PAT" ] || [ -z "$CODESCENE_PROJECT_ID" ]; then
   echo "  ⚠️  CODESCENE_PAT or CODESCENE_PROJECT_ID not set — skipping"
 else
@@ -197,13 +359,16 @@ else
     echo "  Remote Hotspot Code Health: $HOTSPOT_SCORE (threshold: $HOTSPOT_MIN)"
     echo "  Remote Average Code Health: $AVERAGE_SCORE (threshold: $AVERAGE_MIN)"
     PYTHON_STATUS=0
-    python3 -c "
+    # Scores come from the network: pass them as data, never as Python source.
+    HOTSPOT_SCORE="$HOTSPOT_SCORE" AVERAGE_SCORE="$AVERAGE_SCORE" HOTSPOT_MIN="$HOTSPOT_MIN" \
+      AVERAGE_MIN="$AVERAGE_MIN" THRESHOLDS_FILE="$THRESHOLDS_FILE" python3 -c "
+import os
 import sys
 
-hotspot = float('$HOTSPOT_SCORE')
-average = float('$AVERAGE_SCORE')
-hotspot_min = float('$HOTSPOT_MIN')
-average_min = float('$AVERAGE_MIN')
+hotspot = float(os.environ['HOTSPOT_SCORE'])
+average = float(os.environ['AVERAGE_SCORE'])
+hotspot_min = float(os.environ['HOTSPOT_MIN'])
+average_min = float(os.environ['AVERAGE_MIN'])
 failed = False
 
 if hotspot < hotspot_min:
@@ -223,7 +388,7 @@ if failed:
     sys.exit(0)
 
 import math
-thresholds_file = '$THRESHOLDS_FILE'
+thresholds_file = os.environ['THRESHOLDS_FILE']
 new_hotspot = max(hotspot_min, math.floor(hotspot * 100) / 100)
 new_average = max(average_min, math.floor(average * 100) / 100)
 if new_hotspot > hotspot_min or new_average > average_min:

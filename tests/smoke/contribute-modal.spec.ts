@@ -1,82 +1,161 @@
-import { test, expect } from '@playwright/test'
-import { executeCommand, openCommandPalette } from './helpers'
+import { expect, type Page, test } from "@playwright/test";
+import { executeCommand, openCommandPalette } from "./helpers";
 
-test.describe('Contribute modal', () => {
-  test.beforeEach(async ({ page }) => {
-    await page.addInitScript(() => {
-      const openedUrls: string[] = []
-      Object.defineProperty(window, '__tolariaOpenedUrls', {
-        configurable: true,
-        value: openedUrls,
-      })
-      window.open = ((url?: string | URL | undefined) => {
-        openedUrls.push(String(url ?? ''))
-        return null
-      }) as typeof window.open
+interface ContributionAction {
+	activation: "Enter" | "Space";
+	label: string;
+	url: string;
+}
 
-      const copiedBundles: string[] = []
-      Object.defineProperty(window, '__tolariaCopiedBundles', {
-        configurable: true,
-        value: copiedBundles,
-      })
-      Object.defineProperty(navigator, 'clipboard', {
-        configurable: true,
-        value: {
-          writeText: async (text: string) => {
-            copiedBundles.push(text)
-          },
-        },
-      })
-    })
+const CONTRIBUTION_ACTIONS: ContributionAction[] = [
+	{
+		activation: "Enter",
+		label: "Check out Refactoring",
+		url: "https://refactoring.fm/?utm_source=tolaria&utm_medium=app&utm_campaign=refactoring",
+	},
+	{
+		activation: "Enter",
+		label: "Open Codacy",
+		url: "https://codacy.com/tolaria?utm_source=tolaria&utm_medium=app&utm_campaign=refactoring",
+	},
+	{
+		activation: "Space",
+		label: "Open CodeScene",
+		url: "https://codescene.com/?utm_source=tolaria&utm_medium=app&utm_campaign=refactoring",
+	},
+	{
+		activation: "Enter",
+		label: "Open CircleCI",
+		url: "https://circleci.com/?utm_source=tolaria&utm_medium=app&utm_campaign=refactoring",
+	},
+	{
+		activation: "Space",
+		label: "Open Unblocked",
+		url: "https://getunblocked.com/?utm_source=tolaria&utm_medium=app&utm_campaign=refactoring",
+	},
+	{
+		activation: "Enter",
+		label: "how I develop Tolaria",
+		url: "https://refactoring.fm/p/introducing-the-tolaria-alliance",
+	},
+	{
+		activation: "Enter",
+		label: "Open Product Board",
+		url: "https://tolaria.canny.io/",
+	},
+	{
+		activation: "Space",
+		label: "Join Discord",
+		url: "https://discord.gg/tRBC2u428B",
+	},
+	{
+		activation: "Enter",
+		label: "Open PRs",
+		url: "https://github.com/refactoringhq/tolaria/pulls",
+	},
+	{
+		activation: "Space",
+		label: "Open Guide",
+		url: "https://github.com/refactoringhq/tolaria/blob/main/CONTRIBUTING.md",
+	},
+	{
+		activation: "Enter",
+		label: "Open Issues",
+		url: "https://github.com/refactoringhq/tolaria/issues",
+	},
+];
 
-    await page.goto('/', { waitUntil: 'domcontentloaded' })
-    await expect(page.locator('[data-testid="sidebar-top-nav"]')).toBeVisible({ timeout: 10_000 })
-  })
+async function expectOpenedUrl(page: Page, url: string): Promise<void> {
+	await expect
+		.poll(async () =>
+			page.evaluate(
+				() =>
+					(window as typeof window & { __tolariaOpenedUrls: string[] })
+						.__tolariaOpenedUrls,
+			),
+		)
+		.toContain(url);
+}
 
-  test('Cmd+K opens Contribute, keyboard actions work, and Escape restores the opener @smoke', async ({ page }) => {
-    await openCommandPalette(page)
-    await executeCommand(page, 'Contribute')
+test.describe("Contribute modal", () => {
+	test.beforeEach(async ({ page }) => {
+		await page.addInitScript(() => {
+			const openedUrls: string[] = [];
+			Object.defineProperty(window, "__tolariaOpenedUrls", {
+				configurable: true,
+				value: openedUrls,
+			});
+			window.open = ((url?: string | URL | undefined) => {
+				openedUrls.push(String(url ?? ""));
+				return null;
+			}) as typeof window.open;
 
-    await expect(page.getByTestId('feedback-dialog')).toBeVisible()
-    await expect(page.getByRole('heading', { name: 'Contribute to Tolaria' })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Check out Refactoring' })).toBeFocused()
+			const copiedBundles: string[] = [];
+			Object.defineProperty(window, "__tolariaCopiedBundles", {
+				configurable: true,
+				value: copiedBundles,
+			});
+			Object.defineProperty(navigator, "clipboard", {
+				configurable: true,
+				value: {
+					writeText: async (text: string) => {
+						copiedBundles.push(text);
+					},
+				},
+			});
+		});
 
-    await page.keyboard.press('Enter')
-    await expect.poll(async () => page.evaluate(() => (window as typeof window & { __tolariaOpenedUrls: string[] }).__tolariaOpenedUrls)).toContain('https://refactoring.fm/')
+		await page.goto("/", { waitUntil: "domcontentloaded" });
+		await expect(page.locator('[data-testid="sidebar-top-nav"]')).toBeVisible({
+			timeout: 10_000,
+		});
+	});
 
-    await page.keyboard.press('Tab')
-    await expect(page.getByRole('button', { name: 'Open Product Board' })).toBeFocused()
-    await page.keyboard.press('Enter')
-    await expect.poll(async () => page.evaluate(() => (window as typeof window & { __tolariaOpenedUrls: string[] }).__tolariaOpenedUrls)).toContain('https://tolaria.canny.io/')
+	test("Cmd+K opens Contribute, keyboard actions work, and Escape restores the opener @smoke", async ({
+		page,
+	}) => {
+		await openCommandPalette(page);
+		await executeCommand(page, "Contribute");
 
-    await page.keyboard.press('Tab')
-    await expect(page.getByRole('button', { name: 'Open Discussions' })).toBeFocused()
-    await page.keyboard.press('Space')
-    await expect.poll(async () => page.evaluate(() => (window as typeof window & { __tolariaOpenedUrls: string[] }).__tolariaOpenedUrls)).toContain('https://github.com/refactoringhq/tolaria/discussions')
+		await expect(page.getByTestId("feedback-dialog")).toBeVisible();
+		await expect(
+			page.getByRole("heading", { name: "Contribute to Tolaria" }),
+		).toBeVisible();
+		await expect(
+			page.getByRole("button", { name: "Check out Refactoring" }),
+		).toBeFocused();
 
-    await page.keyboard.press('Tab')
-    await expect(page.getByRole('button', { name: 'Open Pull Requests' })).toBeFocused()
-    await page.keyboard.press('Enter')
-    await expect.poll(async () => page.evaluate(() => (window as typeof window & { __tolariaOpenedUrls: string[] }).__tolariaOpenedUrls)).toContain('https://github.com/refactoringhq/tolaria/pulls')
+		for (const [index, action] of CONTRIBUTION_ACTIONS.entries()) {
+			if (index > 0) await page.keyboard.press("Tab");
+			await expect(
+				page.getByRole("button", { name: action.label }),
+			).toBeFocused();
+			await page.keyboard.press(action.activation);
+			await expectOpenedUrl(page, action.url);
+		}
 
-    await page.keyboard.press('Tab')
-    await expect(page.getByRole('button', { name: 'Open Contributing Guide' })).toBeFocused()
-    await page.keyboard.press('Space')
-    await expect.poll(async () => page.evaluate(() => (window as typeof window & { __tolariaOpenedUrls: string[] }).__tolariaOpenedUrls)).toContain('https://github.com/refactoringhq/tolaria/blob/main/CONTRIBUTING.md')
+		await page.keyboard.press("Tab");
+		await expect(
+			page.getByRole("button", { name: "Copy Diagnostics" }),
+		).toBeFocused();
+		await page.keyboard.press("Space");
+		await expect
+			.poll(async () =>
+				page.evaluate(
+					() =>
+						(window as typeof window & { __tolariaCopiedBundles: string[] })
+							.__tolariaCopiedBundles.length,
+				),
+			)
+			.toBe(1);
 
-    await page.keyboard.press('Tab')
-    await expect(page.getByRole('button', { name: 'Open GitHub Issues' })).toBeFocused()
-    await page.keyboard.press('Enter')
-    await expect.poll(async () => page.evaluate(() => (window as typeof window & { __tolariaOpenedUrls: string[] }).__tolariaOpenedUrls)).toContain('https://github.com/refactoringhq/tolaria/issues')
-
-    await page.keyboard.press('Tab')
-    await expect(page.getByRole('button', { name: 'Copy sanitized diagnostics' })).toBeFocused()
-    await page.keyboard.press('Space')
-    await expect.poll(async () => page.evaluate(() => (window as typeof window & { __tolariaCopiedBundles: string[] }).__tolariaCopiedBundles.length)).toBe(1)
-
-    await page.keyboard.press('Escape')
-    await expect(page.getByTestId('feedback-dialog')).not.toBeVisible()
-    await expect(page.locator('input[placeholder="Type a command..."]')).toBeVisible()
-    await expect(page.locator('input[placeholder="Type a command..."]')).toBeFocused()
-  })
-})
+		await page.keyboard.press("Escape");
+		await expect(page.getByTestId("feedback-dialog")).not.toBeVisible();
+		await expect(
+			page.locator('input[placeholder="Type a command..."]'),
+		).toBeVisible();
+		await expect(
+			page.locator('input[placeholder="Type a command..."]'),
+		).toBeFocused();
+	});
+});

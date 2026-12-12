@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { buildNoteWindowUrl, openNoteInNewWindow } from './openNoteWindow'
+import { buildNoteWindowUrl, buildRuntimeNoteWindowUrl, openNoteInNewWindow } from './openNoteWindow'
 import { isTauri } from '../mock-tauri'
-import { shouldUseLinuxWindowChrome } from './platform'
+import { shouldUseCustomWindowChrome } from './platform'
 
 const webviewWindowCalls = vi.fn()
 const localStorageMock = (() => {
@@ -21,7 +21,7 @@ vi.mock('../mock-tauri', () => ({
 }))
 
 vi.mock('./platform', () => ({
-  shouldUseLinuxWindowChrome: vi.fn(),
+  shouldUseCustomWindowChrome: vi.fn(),
 }))
 
 vi.mock('@tauri-apps/api/webviewWindow', () => ({
@@ -32,13 +32,27 @@ vi.mock('@tauri-apps/api/webviewWindow', () => ({
   },
 }))
 
+vi.mock('@tauri-apps/api/dpi', () => ({
+  LogicalPosition: class MockLogicalPosition {
+    constructor(public x: number, public y: number) {}
+  },
+}))
+
+function expectNoteWindowRoute(parsed: URL): void {
+  expect(parsed.pathname).toBe('/')
+  expect(parsed.searchParams.get('window')).toBe('note')
+  expect(parsed.searchParams.get('path')).toBe('/vault/Folder/My Note.md')
+  expect(parsed.searchParams.get('vault')).toBe('/Users/luca/Laputa Vault')
+  expect(parsed.searchParams.get('title')).toBe('AI / ML')
+}
+
 describe('openNoteWindow', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-04-14T16:00:00Z'))
     vi.mocked(isTauri).mockReturnValue(false)
-    vi.mocked(shouldUseLinuxWindowChrome).mockReturnValue(false)
+    vi.mocked(shouldUseCustomWindowChrome).mockReturnValue(false)
     localStorage.clear()
   })
 
@@ -46,11 +60,15 @@ describe('openNoteWindow', () => {
     const url = buildNoteWindowUrl('/vault/Folder/My Note.md', '/Users/luca/Laputa Vault', 'AI / ML')
     const parsed = new URL(url, 'https://tolaria.localhost')
 
-    expect(parsed.pathname).toBe('/')
-    expect(parsed.searchParams.get('window')).toBe('note')
-    expect(parsed.searchParams.get('path')).toBe('/vault/Folder/My Note.md')
-    expect(parsed.searchParams.get('vault')).toBe('/Users/luca/Laputa Vault')
-    expect(parsed.searchParams.get('title')).toBe('AI / ML')
+    expectNoteWindowRoute(parsed)
+  })
+
+  it('resolves the runtime route against the current app origin', () => {
+    const url = buildRuntimeNoteWindowUrl('/vault/Folder/My Note.md', '/Users/luca/Laputa Vault', 'AI / ML')
+    const parsed = new URL(url)
+
+    expect(parsed.origin).toBe(window.location.origin)
+    expectNoteWindowRoute(parsed)
   })
 
   it('does nothing outside Tauri', async () => {
@@ -63,16 +81,18 @@ describe('openNoteWindow', () => {
     vi.mocked(isTauri).mockReturnValue(true)
 
     await openNoteInNewWindow('/vault/Folder/My Note.md', '/Users/luca/Laputa Vault', 'AI / ML')
+    const expectedUrl = `${window.location.origin}/?window=note&path=%2Fvault%2FFolder%2FMy+Note.md&vault=%2FUsers%2Fluca%2FLaputa+Vault&title=AI+%2F+ML&windowLabel=note-1776182400000`
 
     expect(webviewWindowCalls).toHaveBeenCalledWith(
       'note-1776182400000',
       expect.objectContaining({
-        url: '/?window=note&path=%2Fvault%2FFolder%2FMy+Note.md&vault=%2FUsers%2Fluca%2FLaputa+Vault&title=AI+%2F+ML&windowLabel=note-1776182400000',
+        url: expectedUrl,
         title: 'AI / ML',
         width: 800,
         height: 700,
         resizable: true,
         titleBarStyle: 'overlay',
+        trafficLightPosition: expect.objectContaining({ x: 18, y: 24 }),
         hiddenTitle: true,
         decorations: true,
       }),
@@ -84,9 +104,9 @@ describe('openNoteWindow', () => {
     })
   })
 
-  it('drops native decorations when Linux window chrome is active', async () => {
+  it('drops native decorations when custom desktop chrome is active', async () => {
     vi.mocked(isTauri).mockReturnValue(true)
-    vi.mocked(shouldUseLinuxWindowChrome).mockReturnValue(true)
+    vi.mocked(shouldUseCustomWindowChrome).mockReturnValue(true)
 
     await openNoteInNewWindow('/vault/linux.md', '/vault', 'Linux Note')
 

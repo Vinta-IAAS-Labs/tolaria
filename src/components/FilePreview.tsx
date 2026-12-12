@@ -1,221 +1,265 @@
-import { useCallback, useMemo, useState, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { convertFileSrc } from '@tauri-apps/api/core'
-import { ArrowSquareOut, ClipboardText, FileDashed, FolderOpen, ImageSquare, WarningCircle } from '@phosphor-icons/react'
 import type { VaultEntry } from '../types'
-import { isImagePreviewEntry, previewFileTypeLabel } from '../utils/filePreview'
+import type { AppLocale } from '../lib/i18n'
+import { trackFilePreviewAction, trackFilePreviewFailed, trackFilePreviewOpened } from '../lib/productAnalytics'
+import { filePreviewKind, previewFileTypeLabel, type FilePreviewKind } from '../utils/filePreview'
+import { useExternalMediaPreview } from '../utils/mediaPreviewRuntime'
 import { focusNoteListContainer } from '../utils/neighborhoodHistory'
-import { openLocalFile } from '../utils/url'
-import { Button } from './ui/button'
+import { openLocalFileOrReport } from '../utils/openLocalFileOrReport'
+import { FilePreviewBody, FilePreviewHeader } from './FilePreviewContent'
 
 interface FilePreviewProps {
   entry: VaultEntry
+  locale?: AppLocale
   onCopyFilePath?: (path: string) => void
+  onCopyDeepLink?: (entry: VaultEntry) => void
   onOpenExternalFile?: (path: string) => void
   onRevealFile?: (path: string) => void
 }
 
-interface FilePreviewFallbackProps {
-  icon: 'warning' | 'file'
-  title: string
-  description: string
-  onOpenExternal: () => void
+interface FilePreviewState {
+  canUseFileActions: boolean
+  previewKind: FilePreviewKind | null
+  previewPath: string | null
 }
 
-function FilePreviewFallback({ icon, title, description, onOpenExternal }: FilePreviewFallbackProps) {
-  const Icon = icon === 'warning' ? WarningCircle : FileDashed
+let pdfPreviewLoadSequence = 0
 
-  return (
-    <div
-      className="flex h-full min-h-[260px] flex-col items-center justify-center gap-4 px-8 text-center"
-      data-testid="file-preview-fallback"
-    >
-      <Icon size={34} className="text-muted-foreground" aria-hidden="true" />
-      <div className="space-y-1">
-        <h2 className="m-0 text-[15px] font-semibold text-foreground">{title}</h2>
-        <p className="m-0 max-w-md text-[13px] leading-6 text-muted-foreground">{description}</p>
-      </div>
-      <Button type="button" variant="outline" size="sm" onClick={onOpenExternal}>
-        <ArrowSquareOut size={15} />
-        Open in default app
-      </Button>
-    </div>
-  )
+function nextPdfPreviewLoadKey(): string {
+  pdfPreviewLoadSequence += 1
+  return String(pdfPreviewLoadSequence)
 }
 
-function FilePreviewHeader({
-  entry,
-  isImage,
-  fileTypeLabel,
-  onOpenExternal,
-  onRevealFile,
-  onCopyFilePath,
-}: {
-  entry: VaultEntry
-  isImage: boolean
-  fileTypeLabel: string
-  onOpenExternal: () => void
-  onRevealFile?: () => void
-  onCopyFilePath?: () => void
-}) {
-  const HeaderIcon = isImage ? ImageSquare : FileDashed
-
-  return (
-    <div
-      className="flex h-[52px] shrink-0 items-center justify-between border-b border-border px-4"
-      data-tauri-drag-region
-    >
-      <div className="flex min-w-0 items-center gap-2">
-        <HeaderIcon size={17} className="shrink-0 text-muted-foreground" aria-hidden="true" />
-        <div className="min-w-0">
-          <h1 className="m-0 truncate text-[14px] font-semibold text-foreground">{entry.title}</h1>
-          <p className="m-0 text-[11px] text-muted-foreground">{fileTypeLabel}</p>
-        </div>
-      </div>
-      <div className="flex items-center gap-1">
-        {onRevealFile && (
-          <Button type="button" variant="ghost" size="sm" onClick={onRevealFile}>
-            <FolderOpen size={15} />
-            Reveal
-          </Button>
-        )}
-        {onCopyFilePath && (
-          <Button type="button" variant="ghost" size="sm" onClick={onCopyFilePath}>
-            <ClipboardText size={15} />
-            Copy path
-          </Button>
-        )}
-        <Button type="button" variant="ghost" size="sm" onClick={onOpenExternal}>
-          <ArrowSquareOut size={15} />
-          Open
-        </Button>
-      </div>
-    </div>
-  )
+function appendPdfPreviewLoadKey(assetSrc: string, loadKey: string): string {
+  const hashIndex = assetSrc.indexOf('#')
+  const baseSrc = hashIndex === -1 ? assetSrc : assetSrc.slice(0, hashIndex)
+  const hash = hashIndex === -1 ? '' : assetSrc.slice(hashIndex)
+  const separator = baseSrc.includes('?') ? '&' : '?'
+  return `${baseSrc}${separator}tolaria_pdf_preview=${encodeURIComponent(loadKey)}${hash}`
 }
 
-function FilePreviewImage({
-  entry,
-  imageSrc,
-  onImageError,
-}: {
-  entry: VaultEntry
-  imageSrc: string
-  onImageError: () => void
-}) {
-  return (
-    <div className="flex h-full min-h-[260px] items-center justify-center p-6">
-      <img
-        src={imageSrc}
-        alt={entry.title}
-        className="max-h-full max-w-full object-contain"
-        data-testid="image-file-preview"
-        onError={onImageError}
-      />
-    </div>
-  )
+function filePreviewPath(path: unknown): string | null {
+  if (typeof path !== 'string') return null
+  return path.trim().length > 0 ? path : null
 }
 
-function shouldRenderImagePreview(isImage: boolean, imageSrc: string | null, imageFailed: boolean): imageSrc is string {
-  return isImage && imageSrc !== null && !imageFailed
-}
-
-function FilePreviewBody({
-  entry,
-  isImage,
-  imageSrc,
-  imageFailed,
-  onImageError,
-  onOpenExternal,
-}: {
-  entry: VaultEntry
-  isImage: boolean
-  imageSrc: string | null
-  imageFailed: boolean
-  onImageError: () => void
-  onOpenExternal: () => void
-}) {
-  if (shouldRenderImagePreview(isImage, imageSrc, imageFailed)) {
-    return <FilePreviewImage entry={entry} imageSrc={imageSrc} onImageError={onImageError} />
+function filePreviewState(entry: VaultEntry): FilePreviewState {
+  const previewPath = filePreviewPath(entry.path)
+  if (previewPath === null) {
+    return { canUseFileActions: false, previewKind: null, previewPath }
   }
 
+  const previewEntry = previewPath === entry.path ? entry : { ...entry, path: previewPath }
+  return {
+    canUseFileActions: true,
+    previewKind: filePreviewKind(previewEntry),
+    previewPath,
+  }
+}
+
+function filePreviewAssetSrc(
+  previewKind: FilePreviewKind | null,
+  previewPath: string | null,
+  pdfPreviewLoadKey: string,
+): string | null {
+  if (!previewKind || previewPath === null) return null
+
+  let src: string
+  try {
+    src = convertFileSrc(previewPath)
+  } catch (error) {
+    console.warn('[file-preview] Failed to prepare asset preview source:', error)
+    return null
+  }
+
+  return previewKind === 'pdf' ? appendPdfPreviewLoadKey(src, pdfPreviewLoadKey) : src
+}
+
+function usePdfPreviewLoadKey(): string {
+  const [loadKey] = useState(nextPdfPreviewLoadKey)
+  return loadKey
+}
+
+function useFilePreviewFailureState(entryPath: string) {
+  const [failedImagePath, setFailedImagePath] = useState<string | null>(null)
+  const [failedMediaPath, setFailedMediaPath] = useState<string | null>(null)
+
+  const handleImageError = useCallback(() => {
+    setFailedImagePath(entryPath)
+    trackFilePreviewFailed('image')
+  }, [entryPath])
+  const handleAudioError = useCallback(() => {
+    setFailedMediaPath(entryPath)
+    trackFilePreviewFailed('audio')
+  }, [entryPath])
+  const handleVideoError = useCallback(() => {
+    setFailedMediaPath(entryPath)
+    trackFilePreviewFailed('video')
+  }, [entryPath])
+  const handlePdfError = useCallback(() => {
+    trackFilePreviewFailed('pdf')
+  }, [])
+
+  return {
+    imageFailed: failedImagePath === entryPath,
+    mediaFailed: failedMediaPath === entryPath,
+    handleImageError,
+    handleAudioError,
+    handleVideoError,
+    handlePdfError,
+  }
+}
+
+function useFilePreviewActions({
+  entry,
+  entryPath,
+  onCopyFilePath,
+  onCopyDeepLink,
+  onOpenExternalFile,
+  onRevealFile,
+  previewKind,
+}: {
+  entry: VaultEntry
+  entryPath: string
+  onCopyFilePath?: (path: string) => void
+  onCopyDeepLink?: (entry: VaultEntry) => void
+  onOpenExternalFile?: (path: string) => void
+  onRevealFile?: (path: string) => void
+  previewKind: FilePreviewKind | null
+}) {
+  const handleOpenExternal = useCallback(() => {
+    trackFilePreviewAction('open_external', previewKind)
+    if (onOpenExternalFile) {
+      onOpenExternalFile(entryPath)
+      return
+    }
+
+    void openLocalFileOrReport(entryPath)
+  }, [entryPath, onOpenExternalFile, previewKind])
+
+  const handleRevealFile = useCallback(() => {
+    trackFilePreviewAction('reveal', previewKind)
+    onRevealFile?.(entryPath)
+  }, [entryPath, onRevealFile, previewKind])
+
+  const handleCopyFilePath = useCallback(() => {
+    trackFilePreviewAction('copy_path', previewKind)
+    onCopyFilePath?.(entryPath)
+  }, [entryPath, onCopyFilePath, previewKind])
+
+  const handleCopyDeepLink = useCallback(() => {
+    trackFilePreviewAction('copy_deep_link', previewKind)
+    onCopyDeepLink?.(entry)
+  }, [entry, onCopyDeepLink, previewKind])
+
+  return {
+    handleOpenExternal,
+    handleRevealFile,
+    handleCopyFilePath,
+    handleCopyDeepLink,
+  }
+}
+
+function isMediaPreviewKind(previewKind: FilePreviewKind | null): boolean {
+  return previewKind === 'audio' || previewKind === 'video'
+}
+
+function previewKindForBody(
+  previewKind: FilePreviewKind | null,
+  mediaFailed: boolean,
+  externalMediaPreview: boolean,
+): FilePreviewKind | null {
+  if (mediaFailed || (externalMediaPreview && isMediaPreviewKind(previewKind))) return null
+  return previewKind
+}
+
+function FilePreviewLayout(options: {
+  actions: ReturnType<typeof useFilePreviewActions>
+  assetSrc: string | null
+  canUseFileActions: boolean
+  entry: VaultEntry
+  externalMediaPreview: boolean
+  failures: ReturnType<typeof useFilePreviewFailureState>
+  fileTypeLabel: string
+  locale: AppLocale
+  onCopyDeepLink?: (entry: VaultEntry) => void
+  onCopyFilePath?: (path: string) => void
+  onRevealFile?: (path: string) => void
+  previewKind: FilePreviewKind | null
+  previewRef: RefObject<HTMLElement | null>
+}) {
+  const { actions, assetSrc, canUseFileActions, entry, externalMediaPreview, failures, fileTypeLabel, locale,
+    onCopyDeepLink, onCopyFilePath, onRevealFile, previewKind, previewRef } = options
   return (
-    <FilePreviewFallback
-      icon={isImage ? 'warning' : 'file'}
-      title={isImage ? 'Image preview failed' : 'Preview unavailable'}
-      description={
-        isImage
-          ? 'Tolaria could not render this image file in the preview.'
-          : 'Tolaria does not have an in-app preview for this file type.'
-      }
-      onOpenExternal={onOpenExternal}
-    />
+    <section ref={previewRef} className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground"
+      data-testid="file-preview" aria-label={`Preview ${entry.title}`}>
+      <FilePreviewHeader entry={entry} previewKind={previewKind} canUseFileActions={canUseFileActions}
+        fileTypeLabel={fileTypeLabel} locale={locale} onOpenExternal={actions.handleOpenExternal}
+        onRevealFile={onRevealFile ? actions.handleRevealFile : undefined}
+        onCopyFilePath={onCopyFilePath ? actions.handleCopyFilePath : undefined}
+        onCopyDeepLink={onCopyDeepLink ? actions.handleCopyDeepLink : undefined} />
+      <div className="min-h-0 flex-1 overflow-auto bg-background">
+        <FilePreviewBody entry={entry}
+          previewKind={previewKindForBody(previewKind, failures.mediaFailed, externalMediaPreview)}
+          assetSrc={assetSrc} imageFailed={failures.imageFailed} canOpenExternal={canUseFileActions}
+          onImageError={failures.handleImageError} onAudioError={failures.handleAudioError}
+          onVideoError={failures.handleVideoError} onPdfError={failures.handlePdfError}
+          onOpenExternal={actions.handleOpenExternal} />
+      </div>
+    </section>
   )
 }
 
 export function FilePreview({
   entry,
+  locale = 'en',
   onCopyFilePath,
+  onCopyDeepLink,
   onOpenExternalFile,
   onRevealFile,
 }: FilePreviewProps) {
-  const [imageFailed, setImageFailed] = useState(false)
-  const isImage = isImagePreviewEntry(entry)
-  const imageSrc = useMemo(() => (isImage ? convertFileSrc(entry.path) : null), [entry.path, isImage])
+  const previewRef = useRef<HTMLElement | null>(null)
+  const { canUseFileActions, previewKind, previewPath } = filePreviewState(entry)
+  const pdfPreviewLoadKey = usePdfPreviewLoadKey()
+  const assetSrc = useMemo(() => {
+    return filePreviewAssetSrc(previewKind, previewPath, pdfPreviewLoadKey)
+  }, [pdfPreviewLoadKey, previewKind, previewPath])
   const fileTypeLabel = previewFileTypeLabel(entry)
-  const handleImageError = useCallback(() => setImageFailed(true), [])
+  const externalMediaPreview = useExternalMediaPreview()
+  const failures = useFilePreviewFailureState(previewPath ?? '')
+  const actions = useFilePreviewActions({
+    entry,
+    entryPath: previewPath ?? '',
+    onCopyFilePath,
+    onCopyDeepLink,
+    onOpenExternalFile,
+    onRevealFile,
+    previewKind,
+  })
 
-  const handleOpenExternal = useCallback(() => {
-    if (onOpenExternalFile) {
-      onOpenExternalFile(entry.path)
-      return
-    }
+  useEffect(() => {
+    void previewPath
+    trackFilePreviewOpened(previewKind)
+  }, [previewPath, previewKind])
 
-    void openLocalFile(entry.path).catch((error) => {
-      console.warn('Failed to open file with default app:', error)
-    })
-  }, [entry.path, onOpenExternalFile])
-
-  const handleRevealFile = useCallback(() => {
-    onRevealFile?.(entry.path)
-  }, [entry.path, onRevealFile])
-
-  const handleCopyFilePath = useCallback(() => {
-    onCopyFilePath?.(entry.path)
-  }, [entry.path, onCopyFilePath])
-
-  const handleKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== 'Escape') return
-    event.preventDefault()
-    focusNoteListContainer(document)
+  useEffect(() => {
+    previewRef.current?.setAttribute('tabindex', '0')
   }, [])
 
-  return (
-    <section
-      className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground"
-      data-testid="file-preview"
-      tabIndex={0}
-      role="group"
-      aria-label={`Preview ${entry.title}`}
-      onKeyDown={handleKeyDown}
-    >
-      <FilePreviewHeader
-        entry={entry}
-        isImage={isImage}
-        fileTypeLabel={fileTypeLabel}
-        onOpenExternal={handleOpenExternal}
-        onRevealFile={onRevealFile ? handleRevealFile : undefined}
-        onCopyFilePath={onCopyFilePath ? handleCopyFilePath : undefined}
-      />
-      <div className="min-h-0 flex-1 overflow-auto bg-background">
-        <FilePreviewBody
-          entry={entry}
-          isImage={isImage}
-          imageSrc={imageSrc}
-          imageFailed={imageFailed}
-          onImageError={handleImageError}
-          onOpenExternal={handleOpenExternal}
-        />
-      </div>
-    </section>
-  )
+  useEffect(() => {
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      focusNoteListContainer(document)
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [])
+
+  return <FilePreviewLayout actions={actions} assetSrc={assetSrc} canUseFileActions={canUseFileActions}
+    entry={entry} externalMediaPreview={externalMediaPreview} failures={failures} fileTypeLabel={fileTypeLabel}
+    locale={locale} onCopyDeepLink={onCopyDeepLink} onCopyFilePath={onCopyFilePath} onRevealFile={onRevealFile}
+    previewKind={previewKind} previewRef={previewRef} />
 }

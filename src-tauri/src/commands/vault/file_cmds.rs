@@ -3,9 +3,15 @@ use crate::vault::filename_rules::validate_folder_name;
 use crate::vault::{self, FolderNode, VaultEntry};
 use std::path::{Path, PathBuf};
 
+use super::byte_requests::{decode_image_bytes_request, decode_note_bytes_request};
+
 use super::boundary::{
     with_boundary, with_existing_paths, with_requested_root, with_validated_path, ValidatedPathMode,
 };
+
+const LOCALIZED_ERROR_PREFIX: &str = "tolaria:i18n-error:";
+const FILE_ACTION_INSPECT_PATH_ERROR_KEY: &str = "fileActions.error.inspectPath";
+const FILE_ACTION_PATH_MISSING_ERROR_KEY: &str = "fileActions.error.pathMissing";
 
 fn with_note_path<T>(
     path: &Path,
@@ -21,6 +27,14 @@ fn with_note_path<T>(
         mode,
         |validated_path| action(Path::new(validated_path)),
     )
+}
+
+fn with_external_file_path<T>(
+    path: &Path,
+    vault_path: Option<&Path>,
+    action: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    with_note_path(path, vault_path, ValidatedPathMode::Existing, action)
 }
 
 fn with_expanded_vault_root<T>(
@@ -75,6 +89,103 @@ pub fn sync_vault_asset_scope_for_window(
     })
 }
 
+#[tauri::command]
+pub fn open_vault_file_external(
+    app_handle: tauri::AppHandle,
+    path: PathBuf,
+    vault_path: Option<PathBuf>,
+) -> Result<(), String> {
+    with_external_file_path(path.as_path(), vault_path.as_deref(), |validated_path| {
+        open_path_with_default_app(&app_handle, validated_path)
+    })
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum FileManagerRevealAction {
+    OpenPath(PathBuf),
+    RevealItemInDir(PathBuf),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RevealPlatform {
+    Windows,
+    Other,
+}
+
+fn current_reveal_platform() -> RevealPlatform {
+    if cfg!(windows) {
+        RevealPlatform::Windows
+    } else {
+        RevealPlatform::Other
+    }
+}
+
+fn open_path_with_default_app(app_handle: &tauri::AppHandle, path: &Path) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+
+    app_handle
+        .opener()
+        .open_path(path.to_string_lossy().into_owned(), None::<String>)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn reveal_path_in_file_manager(
+    app_handle: tauri::AppHandle,
+    path: PathBuf,
+) -> Result<(), String> {
+    let action = file_manager_reveal_action(path.as_path(), current_reveal_platform())?;
+    perform_file_manager_reveal(&app_handle, action)
+}
+
+fn file_manager_reveal_action(
+    path: &Path,
+    platform: RevealPlatform,
+) -> Result<FileManagerRevealAction, String> {
+    if !path.try_exists().map_err(|error| {
+        localized_reveal_error(
+            FILE_ACTION_INSPECT_PATH_ERROR_KEY,
+            serde_json::json!({ "error": error.to_string() }),
+        )
+    })? {
+        return Err(localized_reveal_error(
+            FILE_ACTION_PATH_MISSING_ERROR_KEY,
+            serde_json::json!({ "path": path.display().to_string() }),
+        ));
+    }
+
+    if platform == RevealPlatform::Windows && path.is_dir() {
+        return Ok(FileManagerRevealAction::OpenPath(path.to_path_buf()));
+    }
+
+    Ok(FileManagerRevealAction::RevealItemInDir(path.to_path_buf()))
+}
+
+fn localized_reveal_error(key: &str, values: serde_json::Value) -> String {
+    let payload = serde_json::json!({
+        "key": key,
+        "values": values,
+    });
+    format!("{LOCALIZED_ERROR_PREFIX}{payload}")
+}
+
+fn perform_file_manager_reveal(
+    app_handle: &tauri::AppHandle,
+    action: FileManagerRevealAction,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+
+    match action {
+        FileManagerRevealAction::OpenPath(path) => app_handle
+            .opener()
+            .open_path(path.to_string_lossy().into_owned(), None::<String>),
+        FileManagerRevealAction::RevealItemInDir(path) => {
+            app_handle.opener().reveal_item_in_dir(path)
+        }
+    }
+    .map_err(|error| error.to_string())
+}
+
 fn with_writable_note_path<T>(
     path: PathBuf,
     vault_path: Option<PathBuf>,
@@ -91,8 +202,10 @@ fn with_writable_note_path<T>(
     )
 }
 
-#[tauri::command]
-pub fn get_note_content(path: PathBuf, vault_path: Option<PathBuf>) -> Result<String, String> {
+pub(crate) fn get_note_content_blocking(
+    path: PathBuf,
+    vault_path: Option<PathBuf>,
+) -> Result<String, String> {
     with_note_path(
         path.as_path(),
         vault_path.as_deref(),
@@ -102,18 +215,56 @@ pub fn get_note_content(path: PathBuf, vault_path: Option<PathBuf>) -> Result<St
 }
 
 #[tauri::command]
-pub fn save_note_content(
+pub async fn get_note_content(
+    path: PathBuf,
+    vault_path: Option<PathBuf>,
+) -> Result<String, String> {
+    super::off_main_thread(move || get_note_content_blocking(path, vault_path)).await
+}
+
+pub(crate) fn validate_note_content_blocking(
+    path: PathBuf,
+    content: String,
+    vault_path: Option<PathBuf>,
+) -> Result<bool, String> {
+    with_note_path(
+        path.as_path(),
+        vault_path.as_deref(),
+        ValidatedPathMode::Existing,
+        |validated_path| vault::note_content_matches(validated_path, &content),
+    )
+}
+
+#[tauri::command]
+pub async fn validate_note_content(
+    path: PathBuf,
+    content: String,
+    vault_path: Option<PathBuf>,
+) -> Result<bool, String> {
+    super::off_main_thread(move || validate_note_content_blocking(path, content, vault_path)).await
+}
+
+#[tauri::command]
+pub async fn save_note_content_bytes(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let (path, content) = decode_note_bytes_request(request.body(), request.headers())?;
+    save_note_content(path, content, None).await
+}
+
+#[tauri::command]
+pub async fn save_note_content(
     path: PathBuf,
     content: String,
     vault_path: Option<PathBuf>,
 ) -> Result<(), String> {
-    with_writable_note_path(path, vault_path, |validated_path| {
-        vault::save_note_content(validated_path, &content)
+    crate::commands::blocking::run_blocking(move || {
+        with_writable_note_path(path, vault_path, |validated_path| {
+            vault::save_note_content(validated_path, &content)
+        })
     })
+    .await?
 }
 
-#[tauri::command]
-pub fn create_note_content(
+pub(crate) fn create_note_content_blocking(
     path: PathBuf,
     content: String,
     vault_path: Option<PathBuf>,
@@ -121,6 +272,15 @@ pub fn create_note_content(
     with_writable_note_path(path, vault_path, |validated_path| {
         vault::create_note_content(validated_path, &content)
     })
+}
+
+#[tauri::command]
+pub async fn create_note_content(
+    path: PathBuf,
+    content: String,
+    vault_path: Option<PathBuf>,
+) -> Result<(), String> {
+    super::off_main_thread(move || create_note_content_blocking(path, content, vault_path)).await
 }
 
 #[tauri::command]
@@ -145,11 +305,19 @@ pub fn batch_delete_notes(paths: Vec<PathBuf>) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-pub fn create_vault_folder(vault_path: PathBuf, folder_name: PathBuf) -> Result<String, String> {
+pub fn create_vault_folder(
+    vault_path: PathBuf,
+    folder_name: PathBuf,
+    parent_path: Option<PathBuf>,
+) -> Result<String, String> {
     let raw_vault_path = vault_path.to_string_lossy();
     with_boundary(Some(raw_vault_path.as_ref()), |boundary| {
         let folder_name = folder_name.to_string_lossy();
-        let folder_path = boundary.child_path(folder_name.as_ref())?;
+        let relative_path = match parent_path.as_deref() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(folder_name.as_ref()),
+            _ => PathBuf::from(folder_name.as_ref()),
+        };
+        let folder_path = boundary.child_path(&relative_path.to_string_lossy())?;
         validate_folder_name(folder_name.as_ref())?;
         ensure_missing_folder(&folder_path, folder_name.as_ref())?;
         std::fs::create_dir_all(&folder_path)
@@ -165,10 +333,48 @@ fn ensure_missing_folder(folder_path: &Path, folder_name: &str) -> Result<(), St
     Ok(())
 }
 
+fn scan_visible_vault_entries(vault_path: &Path) -> Result<Vec<VaultEntry>, String> {
+    let entries = vault::scan_vault_cached(vault_path)?;
+    Ok(filter_visible_vault_entries(
+        vault_path,
+        entries,
+        crate::settings::hide_gitignored_files_enabled(),
+    ))
+}
+
+pub(crate) fn filter_visible_vault_entries(
+    vault_path: &Path,
+    entries: Vec<VaultEntry>,
+    hide_gitignored: bool,
+) -> Vec<VaultEntry> {
+    vault::filter_gitignored_entries(vault_path, entries, hide_gitignored)
+        .into_iter()
+        .filter(|entry| !is_app_settings_file(vault_path, entry))
+        .collect()
+}
+
+fn is_app_settings_file(vault_path: &Path, entry: &VaultEntry) -> bool {
+    let path = Path::new(&entry.path)
+        .strip_prefix(vault_path)
+        .unwrap_or_else(|_| Path::new(&entry.path));
+    vault::is_layout_settings_file(path) || vault::is_view_settings_file(path)
+}
+
+fn scan_visible_vault_folders(vault_path: &Path) -> Result<Vec<FolderNode>, String> {
+    let folders = vault::scan_vault_folders(vault_path)?;
+    Ok(vault::filter_gitignored_folders(
+        vault_path,
+        folders,
+        crate::settings::hide_gitignored_files_enabled(),
+    ))
+}
+
 /// Sync the `title` frontmatter field with the filename on note open.
 /// Returns `true` if the file was modified (title was absent or desynced).
-#[tauri::command]
-pub fn sync_note_title(path: PathBuf, vault_path: Option<PathBuf>) -> Result<bool, String> {
+pub(crate) fn sync_note_title_blocking(
+    path: PathBuf,
+    vault_path: Option<PathBuf>,
+) -> Result<bool, String> {
     use vault::SyncAction;
 
     with_note_path(
@@ -183,6 +389,11 @@ pub fn sync_note_title(path: PathBuf, vault_path: Option<PathBuf>) -> Result<boo
 }
 
 #[tauri::command]
+pub async fn sync_note_title(path: PathBuf, vault_path: Option<PathBuf>) -> Result<bool, String> {
+    super::off_main_thread(move || sync_note_title_blocking(path, vault_path)).await
+}
+
+#[tauri::command]
 pub fn save_image(
     app_handle: tauri::AppHandle,
     vault_path: PathBuf,
@@ -191,6 +402,19 @@ pub fn save_image(
 ) -> Result<String, String> {
     with_image_asset_scope(&app_handle, vault_path.as_path(), |requested_root| {
         vault::save_image(requested_root, &filename, &data)
+    })
+}
+
+/// Pasted or uploaded images arrive as raw bytes, so large files never become
+/// a base64 string in the webview (TOL-549).
+#[tauri::command]
+pub fn save_image_bytes(
+    app_handle: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let upload = decode_image_bytes_request(request.body(), request.headers())?;
+    with_image_asset_scope(&app_handle, upload.vault_path.as_path(), |requested_root| {
+        vault::save_image_bytes(requested_root, &upload.filename, upload.bytes)
     })
 }
 
@@ -206,121 +430,48 @@ pub fn copy_image_to_vault(
 }
 
 #[tauri::command]
-pub fn list_vault(path: PathBuf) -> Result<Vec<VaultEntry>, String> {
-    with_expanded_vault_root(path.as_path(), vault::scan_vault_cached)
+pub async fn download_remote_image_to_vault(
+    app_handle: tauri::AppHandle,
+    vault_path: PathBuf,
+    url: String,
+) -> Result<String, String> {
+    crate::commands::blocking::run_blocking_labeled("Remote image task failed", move || {
+        with_image_asset_scope(&app_handle, vault_path.as_path(), |requested_root| {
+            vault::download_remote_image(requested_root, &url)
+        })
+    })
+    .await?
 }
 
 #[tauri::command]
-pub fn list_vault_folders(path: PathBuf) -> Result<Vec<FolderNode>, String> {
-    with_expanded_vault_root(path.as_path(), vault::scan_vault_folders)
+pub async fn list_vault(path: PathBuf) -> Result<Vec<VaultEntry>, String> {
+    crate::commands::blocking::run_blocking(move || {
+        with_expanded_vault_root(path.as_path(), scan_visible_vault_entries)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn read_vault_snapshot(path: PathBuf) -> Result<Option<Vec<VaultEntry>>, String> {
+    let hide_gitignored = crate::settings::hide_gitignored_files_enabled();
+    crate::commands::blocking::run_blocking(move || {
+        with_expanded_vault_root(path.as_path(), |vault_path| {
+            let snapshot = vault::read_vault_snapshot(vault_path)?;
+            Ok(snapshot
+                .map(|entries| filter_visible_vault_entries(vault_path, entries, hide_gitignored)))
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn list_vault_folders(path: PathBuf) -> Result<Vec<FolderNode>, String> {
+    crate::commands::blocking::run_blocking(move || {
+        with_expanded_vault_root(path.as_path(), scan_visible_vault_folders)
+    })
+    .await?
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use tempfile::TempDir;
-
-    fn vault_root(dir: &TempDir) -> PathBuf {
-        dir.path().to_path_buf()
-    }
-
-    fn note_path(dir: &TempDir, name: &str) -> PathBuf {
-        dir.path().join(name)
-    }
-
-    #[test]
-    fn note_content_commands_roundtrip_with_requested_vault() {
-        let dir = TempDir::new().unwrap();
-        let root = vault_root(&dir);
-        let note = note_path(&dir, "notes/command-note.md");
-
-        create_note_content(
-            note.clone(),
-            "# Command Note\n".to_string(),
-            Some(root.clone()),
-        )
-        .unwrap();
-        assert_eq!(
-            get_note_content(note.clone(), Some(root.clone())).unwrap(),
-            "# Command Note\n"
-        );
-
-        save_note_content(
-            note.clone(),
-            "---\ntitle: Command Note\n---\n# Command Note\nBody\n".to_string(),
-            Some(root.clone()),
-        )
-        .unwrap();
-        assert!(!sync_note_title(note.clone(), Some(root.clone())).unwrap());
-
-        save_note_content(
-            note.clone(),
-            "# Updated Command Note\n".to_string(),
-            Some(root.clone()),
-        )
-        .unwrap();
-        assert!(sync_note_title(note.clone(), Some(root.clone())).unwrap());
-        assert!(get_note_content(note, Some(root))
-            .unwrap()
-            .contains("title: Command Note"));
-    }
-
-    #[test]
-    fn note_content_commands_accept_windows_sensitive_valid_segments() {
-        let dir = TempDir::new().unwrap();
-        let root = vault_root(&dir);
-        let note = root
-            .join("@raflymln")
-            .join("notes with spaces")
-            .join("résumé note.md");
-
-        save_note_content(
-            note.clone(),
-            "# Windows-Sensitive Path\n\nBody\n".to_string(),
-            Some(root.clone()),
-        )
-        .unwrap();
-
-        assert_eq!(
-            get_note_content(note, Some(root)).unwrap(),
-            "# Windows-Sensitive Path\n\nBody\n"
-        );
-    }
-
-    #[test]
-    fn folder_and_listing_commands_use_expanded_vault_root() {
-        let dir = TempDir::new().unwrap();
-        let root = vault_root(&dir);
-        fs::write(dir.path().join("root.md"), "# Root\n").unwrap();
-
-        assert_eq!(
-            create_vault_folder(root.clone(), PathBuf::from("Projects")).unwrap(),
-            "Projects"
-        );
-        fs::write(dir.path().join("Projects/project.md"), "# Project\n").unwrap();
-
-        let entries = list_vault(root.clone()).unwrap();
-        assert!(entries.iter().any(|entry| entry.filename == "root.md"));
-        assert!(entries.iter().any(|entry| entry.filename == "project.md"));
-
-        let folders = list_vault_folders(root).unwrap();
-        assert!(folders.iter().any(|folder| folder.name == "Projects"));
-    }
-
-    #[test]
-    fn commands_reject_paths_outside_requested_vault() {
-        let vault = TempDir::new().unwrap();
-        let outside = TempDir::new().unwrap();
-        let outside_note = outside.path().join("outside.md");
-        fs::write(&outside_note, "# Outside\n").unwrap();
-
-        let error = get_note_content(outside_note, Some(vault.path().to_path_buf())).unwrap_err();
-        assert!(error.contains("Path must stay inside the active vault"));
-
-        let folder_error =
-            create_vault_folder(vault.path().to_path_buf(), PathBuf::from("../escape"))
-                .unwrap_err();
-        assert!(folder_error.contains("Path must stay inside the active vault"));
-    }
-}
+#[path = "file_cmds_tests.rs"]
+mod tests;

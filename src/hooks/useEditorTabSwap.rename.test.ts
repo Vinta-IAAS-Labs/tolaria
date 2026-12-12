@@ -9,6 +9,13 @@ function makeTab(path: string, title: string, body: string) {
   }
 }
 
+function makeContentTab(path: string, content: string) {
+  return {
+    entry: { path, title: path.replace(/\.md$/, ''), filename: path, type: 'Note', status: 'Active', aliases: [], isA: '' } as never,
+    content,
+  }
+}
+
 function makeMockEditor(currentMarkdown: string) {
   const markdownRef = { current: currentMarkdown }
   const docRef = {
@@ -105,6 +112,9 @@ async function expectRenameSessionContinues(options: { renamedTabArrivesLate: bo
   act(() => {
     result.current.handleEditorChange()
   })
+  act(() => {
+    result.current.flushPendingEditorChange()
+  })
 
   expect(onContentChange).toHaveBeenCalledWith(
     'fresh-title.md',
@@ -171,6 +181,9 @@ describe('useEditorTabSwap untitled rename continuity', () => {
     act(() => {
       result.current.handleEditorChange()
     })
+    act(() => {
+      result.current.flushPendingEditorChange()
+    })
 
     const syncedContent = onContentChange.mock.calls.at(-1)?.[1]
     expect(typeof syncedContent).toBe('string')
@@ -211,12 +224,18 @@ describe('useEditorTabSwap untitled rename continuity', () => {
     act(() => {
       result.current.handleEditorChange()
     })
+    act(() => {
+      result.current.flushPendingEditorChange()
+    })
     const queryContent = onContentChange.mock.calls.at(-1)?.[1]
     expect(typeof queryContent).toBe('string')
 
     editor.setMarkdown('# Fresh Title\n\nBody\n\n[[manage-sponsorships]] ')
     act(() => {
       result.current.handleEditorChange()
+    })
+    act(() => {
+      result.current.flushPendingEditorChange()
     })
     const insertedContent = onContentChange.mock.calls.at(-1)?.[1]
     expect(typeof insertedContent).toBe('string')
@@ -239,6 +258,94 @@ describe('useEditorTabSwap untitled rename continuity', () => {
     })
     await act(() => new Promise(r => setTimeout(r, 0)))
 
+    expect(editor.replaceBlocks).not.toHaveBeenCalled()
+    expect(editor.tryParseMarkdownToBlocks).not.toHaveBeenCalled()
+  })
+
+  it('does not re-swap equivalent empty-heading content after an untouched new note settles', async () => {
+    setupMountedEditorMocks()
+
+    const editor = makeMockEditor('#\n')
+    const initialTab = makeContentTab('untitled-note-123.md', '---\ntype: Note\n---\n\n# \n\n')
+    const settledTab = makeContentTab('untitled-note-123.md', '---\ntype: Note\n---\n\n#\n')
+
+    const { rerender } = renderHook(
+      ({ tabs, activeTabPath }) => useEditorTabSwap({
+        tabs,
+        activeTabPath,
+        editor: editor as never,
+      }),
+      { initialProps: { tabs: [initialTab], activeTabPath: initialTab.entry.path } },
+    )
+
+    await act(() => new Promise(r => setTimeout(r, 0)))
+    editor.replaceBlocks.mockClear()
+    editor.tryParseMarkdownToBlocks.mockClear()
+
+    rerender({ tabs: [settledTab], activeTabPath: settledTab.entry.path })
+    await act(() => new Promise(r => setTimeout(r, 0)))
+
+    expect(editor.replaceBlocks).not.toHaveBeenCalled()
+    expect(editor.tryParseMarkdownToBlocks).not.toHaveBeenCalled()
+  })
+
+  it('does not re-apply an untouched empty-heading note when its tab re-renders unchanged', async () => {
+    setupMountedEditorMocks()
+
+    // BlockNote serializes an empty H1 as "#", while new notes are written as "# ".
+    const editor = makeMockEditor('#\n')
+    const tab = makeContentTab('untitled-note-123.md', '---\ntype: Note\n---\n\n# \n\n')
+
+    const { rerender } = renderHook(
+      ({ tabs, activeTabPath }) => useEditorTabSwap({
+        tabs,
+        activeTabPath,
+        editor: editor as never,
+      }),
+      { initialProps: { tabs: [tab], activeTabPath: tab.entry.path } },
+    )
+
+    await act(() => new Promise(r => setTimeout(r, 0)))
+    expect(editor.replaceBlocks).toHaveBeenCalledTimes(1)
+    editor.replaceBlocks.mockClear()
+
+    // A later render with the same note content (for example once the new note has been
+    // persisted) must not swap the same blocks in again: that would reset the caret the
+    // app just placed in the title.
+    rerender({ tabs: [{ ...tab }], activeTabPath: tab.entry.path })
+    await act(() => new Promise(r => setTimeout(r, 0)))
+
+    expect(editor.replaceBlocks).not.toHaveBeenCalled()
+  })
+
+  it('flushes pending first typing instead of re-swapping stale tab content', async () => {
+    setupMountedEditorMocks()
+
+    const editor = makeMockEditor('# First keystroke')
+    const onContentChange = vi.fn()
+    const tab = makeContentTab('untitled-note-123.md', '---\ntype: Note\n---\n\n# \n\n')
+
+    const { result, rerender } = renderHook(
+      ({ tabs, activeTabPath }) => useEditorTabSwap({
+        tabs,
+        activeTabPath,
+        editor: editor as never,
+        onContentChange,
+      }),
+      { initialProps: { tabs: [tab], activeTabPath: tab.entry.path } },
+    )
+
+    await act(() => new Promise(r => setTimeout(r, 0)))
+    editor.replaceBlocks.mockClear()
+    editor.tryParseMarkdownToBlocks.mockClear()
+
+    act(() => {
+      result.current.handleEditorChange()
+    })
+    rerender({ tabs: [tab], activeTabPath: tab.entry.path })
+    await act(() => new Promise(r => setTimeout(r, 0)))
+
+    expect(onContentChange).toHaveBeenCalledWith('untitled-note-123.md', expect.stringContaining('First keystroke'))
     expect(editor.replaceBlocks).not.toHaveBeenCalled()
     expect(editor.tryParseMarkdownToBlocks).not.toHaveBeenCalled()
   })

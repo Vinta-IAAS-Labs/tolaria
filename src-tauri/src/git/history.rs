@@ -1,33 +1,109 @@
-use super::git_command;
-use std::path::Path;
+use super::{git_command_at, GitWorkspace};
+use crate::vault::path_identity::vault_relative_path_string;
+use std::path::{Path, PathBuf};
+use std::process::Output;
 
 use super::GitCommit;
 
+struct FileHistoryTarget {
+    workspace: GitWorkspace,
+    relative_path: String,
+}
+
+struct AddedFileSource<'a> {
+    relative_path: &'a str,
+    content: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct HistoryLimit(usize);
+
+struct FileSelection {
+    vault: PathBuf,
+    file: PathBuf,
+}
+
+struct CommitRevision(String);
+
+fn history_output(target: &FileHistoryTarget, limit: HistoryLimit) -> Result<Output, String> {
+    git_command_at(target.workspace.git_root())
+        .and_then(|mut command| {
+            command
+                .args([
+                    "log",
+                    "--format=%H|%h|%an|%aI|%s",
+                    "-n",
+                    &limit.0.to_string(),
+                    "--",
+                    &target.relative_path,
+                ])
+                .output()
+        })
+        .map_err(|error| format!("Failed to run git log: {error}"))
+}
+
+fn resolve_file_target(vault: &Path, file: &Path) -> Result<FileHistoryTarget, String> {
+    let workspace = GitWorkspace::resolve(vault)?
+        .ok_or_else(|| "Vault is not inside a Git work tree".to_string())?;
+    let vault_relative = vault_relative_path_string(workspace.vault_root(), file)?;
+    let relative_path = workspace.repo_relative_path(Path::new(&vault_relative));
+    Ok(FileHistoryTarget {
+        workspace,
+        relative_path,
+    })
+}
+
+fn parse_history_commits(output: &Output) -> Vec<GitCommit> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.splitn(5, '|').collect();
+            (parts.len() == 5).then(|| GitCommit {
+                hash: parts[0].to_string(),
+                short_hash: parts[1].to_string(),
+                author: parts[2].to_string(),
+                date: chrono::DateTime::parse_from_rfc3339(parts[3])
+                    .map(|date| date.timestamp())
+                    .unwrap_or(0),
+                message: parts[4].to_string(),
+            })
+        })
+        .collect()
+}
+
+fn added_file_diff(source: AddedFileSource<'_>) -> String {
+    let lines: Vec<String> = source
+        .content
+        .lines()
+        .map(|line| format!("+{line}"))
+        .collect();
+    format!(
+        "diff --git a/{0} b/{0}\nnew file\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1,{1} @@\n{2}",
+        source.relative_path,
+        lines.len(),
+        lines.join("\n")
+    )
+}
+
 /// Get git log history for a specific file in the vault.
 pub fn get_file_history(vault_path: &str, file_path: &str) -> Result<Vec<GitCommit>, String> {
-    let vault = Path::new(vault_path);
-    let file = Path::new(file_path);
+    get_file_history_for(
+        FileSelection {
+            vault: PathBuf::from(vault_path),
+            file: PathBuf::from(file_path),
+        },
+        HistoryLimit(20),
+    )
+}
 
-    let relative = file
-        .strip_prefix(vault)
-        .map_err(|_| format!("File {} is not inside vault {}", file_path, vault_path))?;
+fn get_file_history_for(
+    selection: FileSelection,
+    limit: HistoryLimit,
+) -> Result<Vec<GitCommit>, String> {
+    let target = resolve_file_target(&selection.vault, &selection.file)?;
 
-    let relative_str = relative
-        .to_str()
-        .ok_or_else(|| "Invalid UTF-8 in path".to_string())?;
-
-    let output = git_command()
-        .args([
-            "log",
-            "--format=%H|%h|%an|%aI|%s",
-            "-n",
-            "20",
-            "--",
-            relative_str,
-        ])
-        .current_dir(vault)
-        .output()
-        .map_err(|e| format!("Failed to run git log: {}", e))?;
+    let output = history_output(&target, limit)?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -38,92 +114,66 @@ pub fn get_file_history(vault_path: &str, file_path: &str) -> Result<Vec<GitComm
         return Err(format!("git log failed: {}", stderr));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let commits = stdout
-        .lines()
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| {
-            // Format: hash|short_hash|author|date|message
-            // Use splitn(5) so message (last) can contain '|'
-            let parts: Vec<&str> = line.splitn(5, '|').collect();
-            if parts.len() != 5 {
-                return None;
-            }
-            let date = chrono::DateTime::parse_from_rfc3339(parts[3])
-                .map(|dt| dt.timestamp())
-                .unwrap_or(0);
-
-            Some(GitCommit {
-                hash: parts[0].to_string(),
-                short_hash: parts[1].to_string(),
-                author: parts[2].to_string(),
-                date,
-                message: parts[4].to_string(),
-            })
-        })
-        .collect();
-
-    Ok(commits)
+    Ok(parse_history_commits(&output))
 }
 
 /// Get git diff for a specific file.
 pub fn get_file_diff(vault_path: &str, file_path: &str) -> Result<String, String> {
-    let vault = Path::new(vault_path);
-    let file = Path::new(file_path);
+    get_file_diff_for(FileSelection {
+        vault: PathBuf::from(vault_path),
+        file: PathBuf::from(file_path),
+    })
+}
 
-    let relative = file
-        .strip_prefix(vault)
-        .map_err(|_| format!("File {} is not inside vault {}", file_path, vault_path))?;
-
-    let relative_str = relative
-        .to_str()
-        .ok_or_else(|| "Invalid UTF-8 in path".to_string())?;
+fn get_file_diff_for(selection: FileSelection) -> Result<String, String> {
+    let target = resolve_file_target(&selection.vault, &selection.file)?;
 
     // First try tracked file diff
-    let output = git_command()
-        .args(["diff", "--", relative_str])
-        .current_dir(vault)
-        .output()
+    let output = git_command_at(target.workspace.git_root())
+        .and_then(|mut command| command.args(["diff", "--", &target.relative_path]).output())
         .map_err(|e| format!("Failed to run git diff: {}", e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
 
     // If no diff (maybe staged or untracked), try diff --cached
     if stdout.is_empty() {
-        let cached = git_command()
-            .args(["diff", "--cached", "--", relative_str])
-            .current_dir(vault)
-            .output()
-            .map_err(|e| format!("Failed to run git diff --cached: {}", e))?;
-
-        let cached_stdout = String::from_utf8_lossy(&cached.stdout).to_string();
-        if !cached_stdout.is_empty() {
-            return Ok(cached_stdout);
-        }
-
-        // Try showing untracked file as all-new
-        let status = git_command()
-            .args(["status", "--porcelain", "--", relative_str])
-            .current_dir(vault)
-            .output()
-            .map_err(|e| format!("Failed to run git status: {}", e))?;
-
-        let status_out = String::from_utf8_lossy(&status.stdout);
-        if status_out.starts_with("??") {
-            // Untracked file: show entire content as added
-            let content =
-                std::fs::read_to_string(file).map_err(|e| format!("Failed to read file: {}", e))?;
-            let lines: Vec<String> = content.lines().map(|l| format!("+{}", l)).collect();
-            return Ok(format!(
-                "diff --git a/{0} b/{0}\nnew file\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1,{1} @@\n{2}",
-                relative_str,
-                lines.len(),
-                lines.join("\n")
-            ));
+        if let Some(fallback) = fallback_file_diff(&target, &selection.file)? {
+            return Ok(fallback);
         }
     }
 
     Ok(stdout)
+}
+
+fn fallback_file_diff(target: &FileHistoryTarget, file: &Path) -> Result<Option<String>, String> {
+    let cached = git_command_at(target.workspace.git_root())
+        .and_then(|mut command| {
+            command
+                .args(["diff", "--cached", "--", &target.relative_path])
+                .output()
+        })
+        .map_err(|e| format!("Failed to run git diff --cached: {e}"))?;
+    let cached_stdout = String::from_utf8_lossy(&cached.stdout).to_string();
+    if !cached_stdout.is_empty() {
+        return Ok(Some(cached_stdout));
+    }
+
+    let status = git_command_at(target.workspace.git_root())
+        .and_then(|mut command| {
+            command
+                .args(["status", "--porcelain", "--", &target.relative_path])
+                .output()
+        })
+        .map_err(|e| format!("Failed to run git status: {e}"))?;
+    if !String::from_utf8_lossy(&status.stdout).starts_with("??") {
+        return Ok(None);
+    }
+
+    let content = std::fs::read_to_string(file).map_err(|e| format!("Failed to read file: {e}"))?;
+    Ok(Some(added_file_diff(AddedFileSource {
+        relative_path: &target.relative_path,
+        content: &content,
+    })))
 }
 
 /// Get git diff for a specific file at a given commit (compared to its parent).
@@ -132,28 +182,34 @@ pub fn get_file_diff_at_commit(
     file_path: &str,
     commit_hash: &str,
 ) -> Result<String, String> {
-    let vault = Path::new(vault_path);
-    let file = Path::new(file_path);
+    get_file_diff_for_revision(
+        FileSelection {
+            vault: PathBuf::from(vault_path),
+            file: PathBuf::from(file_path),
+        },
+        CommitRevision(commit_hash.to_string()),
+    )
+}
 
-    let relative = file
-        .strip_prefix(vault)
-        .map_err(|_| format!("File {} is not inside vault {}", file_path, vault_path))?;
-
-    let relative_str = relative
-        .to_str()
-        .ok_or_else(|| "Invalid UTF-8 in path".to_string())?;
+fn get_file_diff_for_revision(
+    selection: FileSelection,
+    revision: CommitRevision,
+) -> Result<String, String> {
+    let target = resolve_file_target(&selection.vault, &selection.file)?;
 
     // Show diff between commit^ and commit for this file
-    let output = git_command()
-        .args([
-            "diff",
-            &format!("{}^", commit_hash),
-            commit_hash,
-            "--",
-            relative_str,
-        ])
-        .current_dir(vault)
-        .output()
+    let output = git_command_at(target.workspace.git_root())
+        .and_then(|mut command| {
+            command
+                .args([
+                    "diff",
+                    &format!("{}^", revision.0),
+                    &revision.0,
+                    "--",
+                    &target.relative_path,
+                ])
+                .output()
+        })
         .map_err(|e| format!("Failed to run git diff: {}", e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -161,21 +217,20 @@ pub fn get_file_diff_at_commit(
     // If diff is empty, it might be the initial commit (no parent).
     // Fall back to showing the full file content as added.
     if stdout.is_empty() {
-        let show = git_command()
-            .args(["show", &format!("{}:{}", commit_hash, relative_str)])
-            .current_dir(vault)
-            .output()
+        let show = git_command_at(target.workspace.git_root())
+            .and_then(|mut command| {
+                command
+                    .args(["show", &format!("{}:{}", revision.0, target.relative_path)])
+                    .output()
+            })
             .map_err(|e| format!("Failed to run git show: {}", e))?;
 
         if show.status.success() {
             let content = String::from_utf8_lossy(&show.stdout);
-            let lines: Vec<String> = content.lines().map(|l| format!("+{}", l)).collect();
-            return Ok(format!(
-                "diff --git a/{0} b/{0}\nnew file\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1,{1} @@\n{2}",
-                relative_str,
-                lines.len(),
-                lines.join("\n")
-            ));
+            return Ok(added_file_diff(AddedFileSource {
+                relative_path: &target.relative_path,
+                content: &content,
+            }));
         }
     }
 
@@ -184,40 +239,56 @@ pub fn get_file_diff_at_commit(
 
 #[cfg(test)]
 mod tests {
-    use super::git_command;
     use super::*;
+    use crate::git::git_command;
     use crate::git::tests::setup_git_repo;
-    use std::fs;
+    use std::{fs, path::PathBuf};
+
+    fn force_quoted_git_paths(vault: &Path) {
+        git_command()
+            .args(["config", "core.quotePath", "true"])
+            .current_dir(vault)
+            .output()
+            .unwrap();
+    }
+
+    fn write_and_commit_file(
+        vault: &Path,
+        relative_path: &str,
+        content: &str,
+        message: &str,
+    ) -> PathBuf {
+        let file = vault.join(relative_path);
+        fs::write(&file, content).unwrap();
+        git_command()
+            .args(["add", relative_path])
+            .current_dir(vault)
+            .output()
+            .unwrap();
+        git_command()
+            .args(["commit", "-m", message])
+            .current_dir(vault)
+            .output()
+            .unwrap();
+        file
+    }
+
+    fn head_hash(vault: &Path) -> String {
+        let log = git_command()
+            .args(["log", "--format=%H", "-1"])
+            .current_dir(vault)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&log.stdout).trim().to_string()
+    }
 
     #[test]
     fn test_get_file_history_with_commits() {
         let dir = setup_git_repo();
         let vault = dir.path();
-        let file = vault.join("test.md");
 
-        fs::write(&file, "# Initial\n").unwrap();
-        git_command()
-            .args(["add", "test.md"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
-        git_command()
-            .args(["commit", "-m", "Initial commit"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
-
-        fs::write(&file, "# Updated\n\nNew content.").unwrap();
-        git_command()
-            .args(["add", "test.md"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
-        git_command()
-            .args(["commit", "-m", "Update test"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
+        let file = write_and_commit_file(vault, "test.md", "# Initial\n", "Initial commit");
+        write_and_commit_file(vault, "test.md", "# Updated\n\nNew content.", "Update test");
 
         let history = get_file_history(vault.to_str().unwrap(), file.to_str().unwrap()).unwrap();
 
@@ -245,19 +316,13 @@ mod tests {
     fn test_get_file_diff() {
         let dir = setup_git_repo();
         let vault = dir.path();
-        let file = vault.join("diff-test.md");
 
-        fs::write(&file, "# Test\n\nOriginal content.").unwrap();
-        git_command()
-            .args(["add", "diff-test.md"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
-        git_command()
-            .args(["commit", "-m", "Add diff-test"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
+        let file = write_and_commit_file(
+            vault,
+            "diff-test.md",
+            "# Test\n\nOriginal content.",
+            "Add diff-test",
+        );
 
         fs::write(&file, "# Test\n\nModified content.").unwrap();
 
@@ -272,39 +337,21 @@ mod tests {
     fn test_get_file_diff_at_commit() {
         let dir = setup_git_repo();
         let vault = dir.path();
-        let file = vault.join("diff-at-commit.md");
 
-        fs::write(&file, "# First\n\nOriginal content.").unwrap();
-        git_command()
-            .args(["add", "diff-at-commit.md"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
-        git_command()
-            .args(["commit", "-m", "First commit"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
+        let file = write_and_commit_file(
+            vault,
+            "diff-at-commit.md",
+            "# First\n\nOriginal content.",
+            "First commit",
+        );
+        write_and_commit_file(
+            vault,
+            "diff-at-commit.md",
+            "# First\n\nModified content.",
+            "Second commit",
+        );
 
-        fs::write(&file, "# First\n\nModified content.").unwrap();
-        git_command()
-            .args(["add", "diff-at-commit.md"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
-        git_command()
-            .args(["commit", "-m", "Second commit"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
-
-        // Get hash of second commit
-        let log = git_command()
-            .args(["log", "--format=%H", "-1"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
-        let hash = String::from_utf8_lossy(&log.stdout).trim().to_string();
+        let hash = head_hash(vault);
 
         let diff = get_file_diff_at_commit(vault.to_str().unwrap(), file.to_str().unwrap(), &hash)
             .unwrap();
@@ -318,26 +365,15 @@ mod tests {
     fn test_get_file_diff_at_initial_commit() {
         let dir = setup_git_repo();
         let vault = dir.path();
-        let file = vault.join("initial.md");
 
-        fs::write(&file, "# Initial\n\nHello world.").unwrap();
-        git_command()
-            .args(["add", "initial.md"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
-        git_command()
-            .args(["commit", "-m", "Initial commit"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
+        let file = write_and_commit_file(
+            vault,
+            "initial.md",
+            "# Initial\n\nHello world.",
+            "Initial commit",
+        );
 
-        let log = git_command()
-            .args(["log", "--format=%H", "-1"])
-            .current_dir(vault)
-            .output()
-            .unwrap();
-        let hash = String::from_utf8_lossy(&log.stdout).trim().to_string();
+        let hash = head_hash(vault);
 
         let diff = get_file_diff_at_commit(vault.to_str().unwrap(), file.to_str().unwrap(), &hash)
             .unwrap();
@@ -345,5 +381,71 @@ mod tests {
         assert!(!diff.is_empty());
         assert!(diff.contains("+# Initial"));
         assert!(diff.contains("+Hello world."));
+    }
+
+    #[test]
+    fn test_get_file_diff_at_commit_preserves_chinese_filename_and_content() {
+        let dir = setup_git_repo();
+        let vault = dir.path();
+        let relative_path = "中文笔记.md";
+        let file = vault.join(relative_path);
+
+        force_quoted_git_paths(vault);
+        write_and_commit_file(
+            vault,
+            relative_path,
+            "# 初始\n\n第一行\n",
+            "Add Chinese note",
+        );
+        write_and_commit_file(
+            vault,
+            relative_path,
+            "# 初始\n\n第二行\n",
+            "Update Chinese note",
+        );
+        let hash = head_hash(vault);
+
+        let diff = get_file_diff_at_commit(vault.to_str().unwrap(), file.to_str().unwrap(), &hash)
+            .unwrap();
+
+        assert!(diff.contains("diff --git a/中文笔记.md b/中文笔记.md"));
+        assert!(diff.contains("-第一行"));
+        assert!(diff.contains("+第二行"));
+        assert!(!diff.contains("\\344"));
+    }
+
+    #[test]
+    fn nested_vault_history_and_initial_diff_use_repository_relative_path() {
+        let dir = setup_git_repo();
+        let repository = dir.path();
+        let vault = repository.join("docs");
+        fs::create_dir(&vault).unwrap();
+        let file =
+            write_and_commit_file(repository, "docs/guide.md", "# Guide\n", "Add nested guide");
+        fs::write(repository.join("outside.md"), "# Outside\n").unwrap();
+        git_command()
+            .args(["add", "outside.md"])
+            .current_dir(repository)
+            .output()
+            .unwrap();
+        git_command()
+            .args(["commit", "-m", "Outside change"])
+            .current_dir(repository)
+            .output()
+            .unwrap();
+
+        let history = get_file_history(vault.to_str().unwrap(), file.to_str().unwrap()).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].message, "Add nested guide");
+
+        let initial_hash = history[0].hash.clone();
+        let diff = get_file_diff_at_commit(
+            vault.to_str().unwrap(),
+            file.to_str().unwrap(),
+            &initial_hash,
+        )
+        .unwrap();
+        assert!(diff.contains("+++ b/docs/guide.md"), "{diff}");
+        assert!(diff.contains("+# Guide"), "{diff}");
     }
 }

@@ -1,12 +1,12 @@
 import { CaretUpDown, Check, StackSimple, WarningCircle } from '@phosphor-icons/react'
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import type { FrontmatterValue } from './Inspector'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
-import { getTypeColor, getTypeLightColor } from '../utils/typeColors'
+import { getTypeColor, getTypeLightColor, getTypeTextColor } from '../utils/typeColors'
 import { getTypeIcon } from './NoteItem'
 import { CreateTypeDialog } from './CreateTypeDialog'
 import { PROPERTY_CHIP_STYLE } from './propertyChipStyles'
@@ -41,9 +41,7 @@ function buildTypeOptions({
   query: string
 }) {
   const normalized = normalizeTypeQuery({ query })
-  const types = currentType && !availableTypes.includes(currentType)
-    ? [...availableTypes, currentType]
-    : [...availableTypes]
+  const types = Array.from(new Set(currentType ? [...availableTypes, currentType] : availableTypes))
   const sortedTypes = types.sort((left, right) => left.localeCompare(right))
   const filteredTypes = sortedTypes.filter((type) => normalized === '' || type.toLowerCase().includes(normalized))
 
@@ -60,18 +58,28 @@ function initialHighlightedIndex({ options, currentValue }: { options: string[];
 function stepHighlightedIndex(current: number, optionsLength: number, direction: 'next' | 'previous') {
   if (optionsLength === 0) return -1
   if (current < 0) return direction === 'next' ? 0 : optionsLength - 1
-  return direction === 'next'
-    ? (current + 1) % optionsLength
-    : (current - 1 + optionsLength) % optionsLength
+  return direction === 'next' ? (current + 1) % optionsLength : (current - 1 + optionsLength) % optionsLength
 }
 
 function shouldOpenCombobox(event: KeyboardEvent<HTMLButtonElement>) {
   return OPEN_COMBOBOX_KEYS.has(event.key)
 }
 
+function typeMetadataValue({
+  type,
+  metadata,
+}: {
+  type: string | null | undefined
+  metadata: Record<string, string | null>
+}): string | null {
+  if (!type) return null
+  const value = Reflect.get(metadata, type)
+  return typeof value === 'string' ? value : null
+}
+
 function TypeSelectorItem({ type, typeColorKeys, typeIconKeys }: TypeSelectorItemProps) {
-  const Icon = getTypeIcon(type, typeIconKeys[type])
-  const color = getTypeColor(type, typeColorKeys[type])
+  const Icon = getTypeIcon(type, typeMetadataValue({ type, metadata: typeIconKeys }))
+  const color = getTypeColor(type, typeMetadataValue({ type, metadata: typeColorKeys }))
   return (
     <>
       {/* eslint-disable-next-line react-hooks/static-components -- icon from static map lookup */}
@@ -92,7 +100,8 @@ function TypeSelectorValue({
   typeIconKeys: Record<string, string | null>
   locale: AppLocale
 }) {
-  if (!isA) return <span className="truncate text-muted-foreground">{translate(locale, 'inspector.properties.none')}</span>
+  if (!isA)
+    return <span className="truncate text-muted-foreground">{translate(locale, 'inspector.properties.none')}</span>
 
   return (
     <span className="flex min-w-0 items-center gap-1">
@@ -104,10 +113,7 @@ function TypeSelectorValue({
 function TypeRowLabel() {
   return (
     <span className={PROPERTY_PANEL_LABEL_CLASS_NAME}>
-      <span
-        className={PROPERTY_PANEL_LABEL_ICON_SLOT_CLASS_NAME}
-        data-testid="type-row-icon-slot"
-      >
+      <span className={PROPERTY_PANEL_LABEL_ICON_SLOT_CLASS_NAME} data-testid="type-row-icon-slot">
         <StackSimple size={14} className="shrink-0" data-testid="type-row-icon" />
       </span>
       <span className="min-w-0 truncate">Type</span>
@@ -122,7 +128,7 @@ function MissingTypeWarning({
 }: {
   missingTypeName: string
   locale: AppLocale
-  onCreateMissingType?: (typeName: string) => boolean | void | Promise<boolean | void>
+  onCreateMissingType?: (typeName: string) => boolean | undefined | Promise<boolean | undefined>
 }) {
   const [dialogOpen, setDialogOpen] = useState(false)
   const canCreateMissingType = Boolean(onCreateMissingType)
@@ -169,7 +175,7 @@ function TypeRowValue({
   children: ReactNode
   missingTypeName?: string | null
   locale: AppLocale
-  onCreateMissingType?: (typeName: string) => boolean | void | Promise<boolean | void>
+  onCreateMissingType?: (typeName: string) => boolean | undefined | Promise<boolean | undefined>
 }) {
   return (
     <div className="flex min-w-0 items-center justify-start gap-1">
@@ -198,28 +204,29 @@ function ReadOnlyType({
   onNavigate?: (target: string) => void
   missingTypeName?: string | null
   locale: AppLocale
-  onCreateMissingType?: (typeName: string) => boolean | void | Promise<boolean | void>
+  onCreateMissingType?: (typeName: string) => boolean | undefined | Promise<boolean | undefined>
 }) {
   if (!isA) return null
   return (
-    <div
-      className="grid min-h-7 min-w-0 grid-cols-2 items-center gap-2 px-1.5"
-      style={PROPERTY_PANEL_ROW_STYLE}
-    >
+    <div className="grid min-h-7 min-w-0 grid-cols-2 items-center gap-2 px-1.5" style={PROPERTY_PANEL_ROW_STYLE}>
       <TypeRowLabel />
       <TypeRowValue missingTypeName={missingTypeName} locale={locale} onCreateMissingType={onCreateMissingType}>
         {onNavigate ? (
           <button
+            type="button"
             className="min-w-0 max-w-full truncate border-none cursor-pointer ring-inset hover:ring-1 hover:ring-current"
             style={{
               ...PROPERTY_CHIP_STYLE,
               background: getTypeLightColor(isA, customColorKey),
-              color: getTypeColor(isA, customColorKey),
+              color: getTypeTextColor(isA, customColorKey),
               display: 'inline-flex',
               alignItems: 'center',
             }}
-            onClick={() => onNavigate(isA.toLowerCase())} title={isA}
-          >{isA}</button>
+            onClick={() => onNavigate(isA.toLowerCase())}
+            title={isA}
+          >
+            {isA}
+          </button>
         ) : (
           <span className="text-[12px] text-secondary-foreground">{isA}</span>
         )}
@@ -237,7 +244,7 @@ interface TypeSelectorProps {
   onUpdateProperty?: (key: string, value: FrontmatterValue) => void
   onNavigate?: (target: string) => void
   missingTypeName?: string | null
-  onCreateMissingType?: (typeName: string) => boolean | void | Promise<boolean | void>
+  onCreateMissingType?: (typeName: string) => boolean | undefined | Promise<boolean | undefined>
   locale?: AppLocale
 }
 
@@ -258,27 +265,31 @@ export function TypeSelector({ onUpdateProperty, ...props }: TypeSelectorProps) 
   return <EditableTypeSelector {...props} onUpdateProperty={onUpdateProperty} />
 }
 
-function EditableTypeSelector({
-  isA,
-  customColorKey,
-  availableTypes,
-  typeColorKeys,
-  typeIconKeys,
-  missingTypeName,
-  locale = 'en',
-  onCreateMissingType,
-  onUpdateProperty,
-}: Omit<TypeSelectorProps, 'onUpdateProperty'> & {
-  onUpdateProperty: (key: string, value: FrontmatterValue) => void
-}) {
+function EditableTypeSelector(
+  functionOptions: Omit<TypeSelectorProps, 'onUpdateProperty'> & {
+    onUpdateProperty: (key: string, value: FrontmatterValue) => void
+  },
+) {
+  const {
+    isA,
+    customColorKey,
+    availableTypes,
+    typeColorKeys,
+    typeIconKeys,
+    missingTypeName,
+    locale = 'en',
+    onCreateMissingType,
+    onUpdateProperty,
+  } = functionOptions
   const currentValue = isA ?? TYPE_NONE
-  const typeColor = isA ? getTypeColor(isA, typeColorKeys[isA] ?? customColorKey) : undefined
-  const typeLightColor = isA ? getTypeLightColor(isA, typeColorKeys[isA] ?? customColorKey) : undefined
+  const currentTypeColorKey = typeMetadataValue({ type: isA, metadata: typeColorKeys }) ?? customColorKey
+  const typeColor = isA ? getTypeTextColor(isA, currentTypeColorKey) : undefined
+  const typeLightColor = isA ? getTypeLightColor(isA, currentTypeColorKey) : undefined
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [highlightedIndex, setHighlightedIndex] = useState(-1)
   const [contentWidth, setContentWidth] = useState(MIN_POPOVER_WIDTH)
-  const rootRef = useRef<HTMLDivElement>(null)
+  const rootRef = useRef<HTMLButtonElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const listboxId = useId()
@@ -305,7 +316,11 @@ function EditableTypeSelector({
   }, [open])
 
   const openCombobox = () => {
-    const nextOptions = buildTypeOptions({ availableTypes, currentType: isA, query: '' })
+    const nextOptions = buildTypeOptions({
+      availableTypes,
+      currentType: isA,
+      query: '',
+    })
     setQuery('')
     setHighlightedIndex(initialHighlightedIndex({ options: nextOptions, currentValue }))
     setOpen(true)
@@ -343,12 +358,6 @@ function EditableTypeSelector({
     })
   }
 
-  const handleTriggerPointerDown = (event: PointerEvent<HTMLButtonElement>) => {
-    if (event.button !== 0) return
-    event.preventDefault()
-    openCombobox()
-  }
-
   const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (!shouldOpenCombobox(event)) return
     event.preventDefault()
@@ -356,7 +365,11 @@ function EditableTypeSelector({
   }
 
   const handleSearchChange = (query: string) => {
-    const nextOptions = buildTypeOptions({ availableTypes, currentType: isA, query })
+    const nextOptions = buildTypeOptions({
+      availableTypes,
+      currentType: isA,
+      query,
+    })
     setQuery(query)
     setHighlightedIndex(nextOptions.length > 0 ? 0 : -1)
   }
@@ -372,9 +385,9 @@ function EditableTypeSelector({
         moveHighlight('previous')
         return
       case 'Enter':
-        if (highlightedIndex < 0 || options[highlightedIndex] === undefined) return
+        if (highlightedIndex < 0 || options.at(highlightedIndex) === undefined) return
         event.preventDefault()
-        selectType(options[highlightedIndex])
+        selectType(options.at(highlightedIndex) ?? TYPE_NONE)
         return
       case 'Escape':
         event.preventDefault()
@@ -394,35 +407,38 @@ function EditableTypeSelector({
       <TypeRowLabel />
       <TypeRowValue missingTypeName={missingTypeName} locale={locale} onCreateMissingType={onCreateMissingType}>
         <Popover open={open} onOpenChange={handleOpenChange}>
-          <PopoverAnchor asChild>
-            <div ref={rootRef} className="min-w-0">
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                role="combobox"
-                aria-controls={listboxId}
-                aria-expanded={open}
-                aria-haspopup="listbox"
-                className={cn(
-                  'h-auto max-w-full justify-between gap-1 border-none px-2 shadow-none ring-inset [&_svg]:text-current',
-                  isA ? 'hover:ring-1 hover:ring-current' : 'bg-muted hover:bg-muted/80',
-                )}
-                style={{
-                  ...PROPERTY_CHIP_STYLE,
-                  background: typeLightColor ?? undefined,
-                  color: typeColor ?? undefined,
-                }}
-                onPointerDown={handleTriggerPointerDown}
-                onKeyDown={handleTriggerKeyDown}
-              >
-                <span className="flex min-w-0 items-center gap-1 truncate">
-                  <TypeSelectorValue isA={isA} typeColorKeys={typeColorKeys} typeIconKeys={typeIconKeys} locale={locale} />
-                </span>
-                <CaretUpDown size={14} aria-hidden="true" />
-              </Button>
-            </div>
-          </PopoverAnchor>
+          <PopoverTrigger asChild>
+            <Button
+              ref={rootRef}
+              type="button"
+              variant="ghost"
+              size="sm"
+              role="combobox"
+              aria-controls={listboxId}
+              aria-expanded={open}
+              aria-haspopup="listbox"
+              className={cn(
+                'h-auto max-w-full justify-between gap-1 border-none px-2 shadow-none ring-inset [&_svg]:text-current',
+                isA ? 'hover:ring-1 hover:ring-current' : 'bg-muted hover:bg-accent',
+              )}
+              style={{
+                ...PROPERTY_CHIP_STYLE,
+                background: typeLightColor ?? undefined,
+                color: typeColor ?? undefined,
+              }}
+              onKeyDown={handleTriggerKeyDown}
+            >
+              <span className="flex min-w-0 items-center gap-1 truncate">
+                <TypeSelectorValue
+                  isA={isA}
+                  typeColorKeys={typeColorKeys}
+                  typeIconKeys={typeIconKeys}
+                  locale={locale}
+                />
+              </span>
+              <CaretUpDown size={14} aria-hidden="true" />
+            </Button>
+          </PopoverTrigger>
           <PopoverContent
             align="start"
             side="left"
@@ -472,7 +488,9 @@ function EditableTypeSelector({
                         onClick={() => selectType(type)}
                       >
                         {type === TYPE_NONE ? (
-                          <span className="truncate text-muted-foreground">{translate(locale, 'inspector.properties.none')}</span>
+                          <span className="truncate text-muted-foreground">
+                            {translate(locale, 'inspector.properties.none')}
+                          </span>
                         ) : (
                           <span className="flex min-w-0 items-center gap-2 truncate">
                             <TypeSelectorItem type={type} typeColorKeys={typeColorKeys} typeIconKeys={typeIconKeys} />

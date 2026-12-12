@@ -1,22 +1,16 @@
-import { useState, useCallback, useRef, type ReactNode } from 'react'
-import { createPortal } from 'react-dom'
 import { ArrowUpRight } from '@phosphor-icons/react'
-import type { FrontmatterValue } from './Inspector'
-import { EditableValue, TagPillList, UrlValue } from './EditableValue'
-import { isUrlValue } from '../utils/url'
-import { Calendar } from '@/components/ui/calendar'
+import { useState, useCallback, useRef, type RefObject } from 'react'
+import { createPortal } from 'react-dom'
+import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { XIcon } from 'lucide-react'
-import { isValidCssColor } from '../utils/colorUtils'
 import {
   type PropertyDisplayMode,
-  formatDateValue,
-  toISODate,
   DISPLAY_MODE_OPTIONS,
   DISPLAY_MODE_ICONS,
 } from '../utils/propertyTypes'
 import { StatusDropdown } from './StatusDropdown'
+import type { FrontmatterValue } from './Inspector'
+import { EditableValue, TagPillList, UrlValue } from './EditableValue'
 import { getStatusStyle } from '../utils/statusStyles'
 import { TagsDropdown } from './TagsDropdown'
 import { getTagStyle } from '../utils/tagStyles'
@@ -24,28 +18,15 @@ import { ColorEditableValue } from './ColorInput'
 import { IconEditableValue } from './IconEditableValue'
 import { PROPERTY_CHIP_STYLE } from './propertyChipStyles'
 import { canonicalSystemMetadataKey } from '../utils/systemMetadata'
+import { relationshipKindForKey } from '../utils/relationshipKeys'
+import { DateValue } from './DatePropertyValue'
+import { autoDetectFromValue, createScalarEditProps, type ScalarEditProps, type ScalarRendererProps, type SmartCellProps } from './propertyValueCellModel'
+import { getAnchoredDropdownStyle, useAnchoredDropdownPosition } from './anchoredDropdown'
 
-function parseDateValue(value: string): Date | undefined {
-  const iso = toISODate(value)
-  const d = new Date(iso + 'T00:00:00')
-  return isNaN(d.getTime()) ? undefined : d
-}
-
-function dateToISO(day: Date): string {
-  const yyyy = day.getFullYear()
-  const mm = String(day.getMonth() + 1).padStart(2, '0')
-  const dd = String(day.getDate()).padStart(2, '0')
-  return `${yyyy}-${mm}-${dd}`
-}
-
-const RELATIONSHIP_PROPERTY_KEYS = new Set(['belongs_to', 'related_to', 'has'])
-
-function normalizePropertyKey(propKey: string): string {
-  return propKey.trim().toLowerCase().replace(/[\s-]+/g, '_')
-}
+const DISPLAY_MODE_MENU_WIDTH = 140
 
 function showsRelationshipPropertyIcon(propKey: string): boolean {
-  return RELATIONSHIP_PROPERTY_KEYS.has(normalizePropertyKey(propKey))
+  return relationshipKindForKey(propKey) !== 'custom'
 }
 
 function StatusValue({ propKey, value, isEditing, vaultStatuses, onSave, onStartEdit }: {
@@ -54,17 +35,20 @@ function StatusValue({ propKey, value, isEditing, vaultStatuses, onSave, onStart
 }) {
   const statusStr = String(value)
   const style = getStatusStyle(statusStr)
+  const chipStyle = { ...PROPERTY_CHIP_STYLE, backgroundColor: style.bg, '--status-chip-text': style.color }
   return (
     <span className="relative inline-flex min-w-0 items-center">
-      <span
-        className="inline-flex cursor-pointer items-center gap-1.5 transition-opacity hover:opacity-80"
-        style={{ ...PROPERTY_CHIP_STYLE, backgroundColor: style.bg, color: style.color }}
+      <button
+        type="button"
+        className="inline-flex cursor-pointer items-center gap-1.5 border-0 transition-opacity hover:opacity-80"
+        style={chipStyle}
         onClick={() => onStartEdit(propKey)}
         data-testid="status-badge"
+        data-property-chip-tone="status"
       >
-        <span className="inline-block size-1.5 shrink-0 rounded-full" style={{ backgroundColor: style.color }} />
+        <span aria-hidden="true" className="status-chip-dot inline-block size-[7px] shrink-0 rounded-full" style={{ backgroundColor: style.color }} />
         {statusStr}
-      </span>
+      </button>
       {isEditing && (
         <StatusDropdown
           value={statusStr}
@@ -99,21 +83,21 @@ function TagsValue({ propKey, value, isEditing, vaultTags, onSave, onStartEdit }
           <span
             key={tag}
             className="group/tag relative inline-flex items-center overflow-hidden"
+            data-property-chip-tone="tag"
             style={{ ...PROPERTY_CHIP_STYLE, backgroundColor: style.bg, maxWidth: 120 }}
           >
             <span
               className="transition-[max-width] duration-150 group-hover/tag:[mask-image:linear-gradient(to_right,black_60%,transparent_100%)]"
               style={{
-                color: style.color,
                 overflow: 'hidden',
                 whiteSpace: 'nowrap' as const,
               }}
             >
               {tag}
             </span>
-            <button
+            <button type="button"
               className="ml-0.5 max-w-0 overflow-hidden border-none bg-transparent p-0 leading-none opacity-0 transition-all duration-150 group-hover/tag:max-w-[14px] group-hover/tag:opacity-100"
-              style={{ color: style.color, fontSize: 11, flexShrink: 0 }}
+              style={{ fontSize: 11, flexShrink: 0 }}
               onClick={() => handleRemove(tag)}
               title={`Remove ${tag}`}
             >
@@ -122,7 +106,7 @@ function TagsValue({ propKey, value, isEditing, vaultTags, onSave, onStartEdit }
           </span>
         )
       })}
-      <button
+      <button type="button"
         className="inline-flex shrink-0 items-center justify-center border-none bg-muted text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
         style={PROPERTY_CHIP_STYLE}
         onClick={() => onStartEdit(propKey)}
@@ -155,68 +139,56 @@ function BooleanToggle({ value, onToggle }: { value: boolean; onToggle: () => vo
   )
 }
 
-function NumberValue({
-  value,
-  onSave,
-  onCancel,
-  isEditing,
-  onStartEdit,
-}: ScalarEditProps) {
+function useNumberValueEdit({ value, onSave, onCancel }: ScalarEditProps) {
   const [editValue, setEditValue] = useState(value)
 
-  const restoreValue = useCallback(() => {
+  function cancel() {
     setEditValue(value)
-  }, [value])
-
-  const commitValue = useCallback(() => {
-    const trimmed = editValue.trim()
-    if (trimmed === '') {
-      onSave('')
-      return
-    }
-
-    const parsed = Number(trimmed)
-    if (Number.isFinite(parsed)) {
-      onSave(trimmed)
-      return
-    }
-
-    restoreValue()
     onCancel()
-  }, [editValue, onCancel, onSave, restoreValue])
-
-  const handleKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === 'Enter') {
-      commitValue()
-      return
-    }
-
-    if (event.key === 'Escape') {
-      restoreValue()
-      onCancel()
-    }
-  }, [commitValue, onCancel, restoreValue])
-
-  if (isEditing) {
-    return (
-      <Input
-        className="h-7 w-full border-ring bg-muted px-2 py-1 text-left font-mono text-[12px] tabular-nums"
-        type="text"
-        inputMode="decimal"
-        value={editValue}
-        onChange={(event) => setEditValue(event.target.value)}
-        onKeyDown={handleKeyDown}
-        onBlur={commitValue}
-        autoFocus
-        data-testid="number-input"
-      />
-    )
   }
 
+  function commit() {
+    const trimmed = editValue.trim()
+    if (Number.isFinite(Number(trimmed))) {
+      onSave(trimmed)
+    } else {
+      cancel()
+    }
+  }
+
+  function handleKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.key === 'Enter') commit()
+    if (event.key === 'Escape') cancel()
+  }
+
+  return { editValue, setEditValue, commit, handleKeyDown }
+}
+
+function NumberValueInput({ editValue, setEditValue, commit, handleKeyDown }: ReturnType<typeof useNumberValueEdit>) {
+  return (
+    <Input
+      className="h-7 w-full border-ring bg-muted px-2 py-1 text-left font-mono text-[12px] tabular-nums"
+      type="text"
+      inputMode="decimal"
+      value={editValue}
+      onChange={(event) => setEditValue(event.target.value)}
+      onKeyDown={handleKeyDown}
+      onBlur={commit}
+      autoFocus
+      data-testid="number-input"
+    />
+  )
+}
+
+function NumberValue(props: ScalarEditProps) {
+  const edit = useNumberValueEdit(props)
+  if (props.isEditing) return <NumberValueInput {...edit} />
+
+  const { value, onStartEdit } = props
   return (
     <button
       type="button"
-      className="inline-flex h-6 w-full min-w-0 items-center justify-start overflow-hidden rounded-md border-none bg-muted/60 px-2 text-left font-mono text-[12px] tabular-nums text-foreground transition-colors hover:bg-muted"
+      className="inline-flex h-6 w-full min-w-0 items-center justify-start overflow-hidden rounded-md border-none bg-muted px-2 text-left font-mono text-[12px] tabular-nums text-foreground transition-colors hover:bg-muted"
       onClick={onStartEdit}
       title={value || 'Click to edit'}
       data-testid="number-display"
@@ -226,97 +198,17 @@ function NumberValue({
   )
 }
 
-function DateValue({ value, onSave, autoOpen = false, onCancel }: {
-  value: string
-  onSave: (newValue: string) => void
-  autoOpen?: boolean
-  onCancel?: () => void
-}) {
-  const [open, setOpen] = useState(autoOpen)
-  const formatted = formatDateValue(value)
-  const selectedDate = parseDateValue(value)
-
-  const handleSelect = (day: Date | undefined) => {
-    if (day) onSave(dateToISO(day))
-    setOpen(false)
-  }
-
-  const handleClear = (e: React.MouseEvent) => {
-    e.stopPropagation()
-    onSave('')
-    setOpen(false)
-  }
-
-  return (
-    <Popover
-      open={open}
-      onOpenChange={(nextOpen) => {
-        setOpen(nextOpen)
-        if (!nextOpen && !value) onCancel?.()
-      }}
-    >
-      <PopoverTrigger asChild>
-        <button
-          className={`inline-flex min-w-0 cursor-pointer items-center gap-1 border-none text-left transition-colors hover:opacity-80${formatted ? ' bg-muted text-accent-foreground' : ' bg-transparent text-muted-foreground'}`}
-          style={PROPERTY_CHIP_STYLE}
-          title={value}
-          data-testid="date-display"
-        >
-          <span className={`min-w-0 truncate${!formatted ? ' text-muted-foreground' : ''}`}>{formatted || 'Pick a date\u2026'}</span>
-        </button>
-      </PopoverTrigger>
-      <PopoverContent className="w-auto p-0" align="end" side="left" data-testid="date-picker-popover">
-        <Calendar
-          mode="single"
-          selected={selectedDate}
-          onSelect={handleSelect}
-          defaultMonth={selectedDate}
-          data-testid="date-picker-calendar"
-        />
-        {selectedDate && (
-          <div className="border-t px-3 py-2">
-            <button
-              className="inline-flex items-center gap-1 border-none bg-transparent text-xs text-muted-foreground transition-colors hover:text-foreground"
-              onClick={handleClear}
-              data-testid="date-picker-clear"
-            >
-              <XIcon className="size-3" />
-              Clear date
-            </button>
-          </div>
-        )}
-      </PopoverContent>
-    </Popover>
-  )
-}
-
 export function DisplayModeSelector({ propKey, currentMode, autoMode, onSelect }: {
   propKey: string; currentMode: PropertyDisplayMode; autoMode: PropertyDisplayMode
   onSelect: (key: string, mode: PropertyDisplayMode | null) => void
 }) {
   const [open, setOpen] = useState(false)
   const triggerRef = useRef<HTMLButtonElement>(null)
-  const CurrentIcon = DISPLAY_MODE_ICONS[currentMode]
+  const CurrentIcon = Reflect.get(DISPLAY_MODE_ICONS, currentMode) as typeof DISPLAY_MODE_ICONS.text
   const showRelationshipIcon = showsRelationshipPropertyIcon(propKey)
 
-  const positionMenu = useCallback((node: HTMLDivElement | null) => {
-    if (!node) return
-    const el = triggerRef.current
-    if (!el) return
-    const rect = el.getBoundingClientRect()
-    const menuW = 140
-    let left = rect.right - menuW
-    if (left < 8) left = 8
-    node.style.top = `${rect.bottom + 4}px`
-    node.style.left = `${left}px`
-  }, [])
-
   const handleSelect = (mode: PropertyDisplayMode) => {
-    if (mode === autoMode) {
-      onSelect(propKey, null)
-    } else {
-      onSelect(propKey, mode)
-    }
+    onSelect(propKey, mode === autoMode ? null : mode)
     setOpen(false)
   }
 
@@ -337,39 +229,97 @@ export function DisplayModeSelector({ propKey, currentMode, autoMode, onSelect }
           <CurrentIcon className="size-3.5" data-testid={`display-mode-icon-${currentMode}`} />
         )}
       </button>
-      {open && createPortal(
-        <>
-          <div className="fixed inset-0 z-[12000]" onClick={() => setOpen(false)} />
-          <div
-            ref={positionMenu}
-            className="fixed z-[12001] min-w-[130px] rounded-md border border-border bg-background py-1 shadow-md"
-            data-testid="display-mode-menu"
-          >
-            {DISPLAY_MODE_OPTIONS.map(opt => {
-              const OptIcon = DISPLAY_MODE_ICONS[opt.value]
-              return (
-                <button
-                  key={opt.value}
-                  className="flex w-full items-center gap-2 border-none bg-transparent px-3 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-muted"
-                  onClick={() => handleSelect(opt.value)}
-                  data-testid={`display-mode-option-${opt.value}`}
-                >
-                  <span className="w-3 text-center text-[10px]">
-                    {currentMode === opt.value ? '\u2713' : ''}
-                  </span>
-                  <OptIcon className="size-3.5 text-muted-foreground" />
-                  {opt.label}
-                  {opt.value === autoMode && (
-                    <span className="ml-auto text-[10px] text-muted-foreground">auto</span>
-                  )}
-                </button>
-              )
-            })}
-          </div>
-        </>,
-        document.body
+      {open && (
+        <DisplayModeMenu
+          autoMode={autoMode}
+          currentMode={currentMode}
+          onClose={() => setOpen(false)}
+          onSelect={handleSelect}
+          triggerRef={triggerRef}
+        />
       )}
     </div>
+  )
+}
+
+function DisplayModeMenu({
+  autoMode,
+  currentMode,
+  onClose,
+  onSelect,
+  triggerRef,
+}: {
+  autoMode: PropertyDisplayMode
+  currentMode: PropertyDisplayMode
+  onClose: () => void
+  onSelect: (mode: PropertyDisplayMode) => void
+  triggerRef: RefObject<HTMLButtonElement | null>
+}) {
+  const menuRef = useRef<HTMLDivElement>(null)
+  useAnchoredDropdownPosition({
+    anchorRef: triggerRef,
+    dropdownRef: menuRef,
+    width: DISPLAY_MODE_MENU_WIDTH,
+  })
+
+  return createPortal(
+    <>
+      <Button
+        type="button"
+        variant="ghost"
+        aria-label="Close display mode menu"
+        className="fixed inset-0 z-[12000]"
+        onClick={onClose}
+      />
+      <div
+        ref={menuRef}
+        className="fixed z-[12001] min-w-[130px] rounded-md border border-border bg-background py-1 shadow-md"
+        style={getAnchoredDropdownStyle(null, DISPLAY_MODE_MENU_WIDTH)}
+        data-testid="display-mode-menu"
+      >
+        {DISPLAY_MODE_OPTIONS.map((opt) => (
+          <DisplayModeOption
+            key={opt.value}
+            autoMode={autoMode}
+            currentMode={currentMode}
+            option={opt}
+            onSelect={onSelect}
+          />
+        ))}
+      </div>
+    </>,
+    document.body,
+  )
+}
+
+function DisplayModeOption({
+  autoMode,
+  currentMode,
+  onSelect,
+  option,
+}: {
+  autoMode: PropertyDisplayMode
+  currentMode: PropertyDisplayMode
+  onSelect: (mode: PropertyDisplayMode) => void
+  option: typeof DISPLAY_MODE_OPTIONS[number]
+}) {
+  const OptIcon = DISPLAY_MODE_ICONS[option.value]
+  return (
+    <button
+      type="button"
+      className="flex w-full items-center gap-2 border-none bg-transparent px-3 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-muted"
+      onClick={() => onSelect(option.value)}
+      data-testid={`display-mode-option-${option.value}`}
+    >
+      <span className="w-3 text-center text-[10px]">
+        {currentMode === option.value ? '\u2713' : ''}
+      </span>
+      <OptIcon className="size-3.5 text-muted-foreground" />
+      {option.label}
+      {option.value === autoMode && (
+        <span className="ml-auto text-[10px] text-muted-foreground">auto</span>
+      )}
+    </button>
   )
 }
 
@@ -379,101 +329,55 @@ function toBooleanValue(value: FrontmatterValue): boolean {
   return false
 }
 
-function autoDetectFromValue(propKey: string, value: FrontmatterValue): PropertyDisplayMode {
-  if (canonicalSystemMetadataKey(propKey) === '_icon') return 'text'
-  if (typeof value === 'boolean') return 'boolean'
-  if (typeof value === 'string' && isUrlValue(value)) return 'url'
-  if (typeof value === 'string' && isValidCssColor(value) && value.startsWith('#')) return 'color'
-  return 'text'
+function StatusScalarValue(props: SmartCellProps) {
+  return <StatusValue {...props} value={props.value ?? ''} />
 }
 
-type SmartCellProps = {
-  propKey: string; value: FrontmatterValue; displayMode: PropertyDisplayMode; isEditing: boolean
-  vaultStatuses: string[]; vaultTags: string[]
-  onStartEdit: (key: string | null) => void; onSave: (key: string, value: string) => void
-  onSaveList: (key: string, items: string[]) => void; onUpdate?: (key: string, value: FrontmatterValue) => void
+function TagsScalarValue(props: SmartCellProps) {
+  return <TagsValue {...props} value={props.value ? [String(props.value)] : []} onSave={props.onSaveList} />
 }
 
-interface ScalarEditProps {
-  value: string
-  isEditing: boolean
-  onStartEdit: () => void
-  onSave: (nextValue: string) => void
-  onCancel: () => void
-}
-
-function createScalarEditProps({
-  propKey,
-  value,
-  isEditing,
-  onStartEdit,
-  onSave,
-}: {
-  propKey: string
-  value: FrontmatterValue
-  isEditing: boolean
-  onStartEdit: (key: string | null) => void
-  onSave: (key: string, value: string) => void
-}): ScalarEditProps {
-  return {
-    value: String(value ?? ''),
-    isEditing,
-    onStartEdit: () => onStartEdit(propKey),
-    onSave: (nextValue: string) => onSave(propKey, nextValue),
-    onCancel: () => onStartEdit(null),
-  }
-}
-
-type ScalarRendererProps = SmartCellProps & {
-  editProps: ScalarEditProps
-}
-
-const SCALAR_DISPLAY_RENDERERS: Partial<Record<PropertyDisplayMode, (props: ScalarRendererProps) => ReactNode>> = {
-  status: ({ propKey, value, isEditing, vaultStatuses, onSave, onStartEdit }) => (
-    <StatusValue propKey={propKey} value={value ?? ''} isEditing={isEditing} vaultStatuses={vaultStatuses} onSave={onSave} onStartEdit={onStartEdit} />
-  ),
-  tags: ({ propKey, value, isEditing, vaultTags, onSaveList, onStartEdit }) => (
-    <TagsValue propKey={propKey} value={value ? [String(value)] : []} isEditing={isEditing} vaultTags={vaultTags} onSave={onSaveList} onStartEdit={onStartEdit} />
-  ),
-  date: ({ propKey, value, isEditing, onSave, onStartEdit }) => (
+function DateScalarValue({ propKey, value, locale, isEditing, onSave, onStartEdit }: SmartCellProps) {
+  return (
     <DateValue
       key={`${propKey}:${isEditing ? 'editing' : 'view'}`}
       value={String(value ?? '')}
+      locale={locale}
       onSave={(nextValue) => onSave(propKey, nextValue)}
       autoOpen={isEditing}
       onCancel={() => onStartEdit(null)}
     />
-  ),
-  number: ({ editProps }) => <NumberValue {...editProps} />,
-  boolean: ({ propKey, value, onUpdate }) => {
-    const boolVal = toBooleanValue(value)
-    return <BooleanToggle value={boolVal} onToggle={() => onUpdate?.(propKey, !boolVal)} />
-  },
-  url: ({ editProps }) => <UrlValue {...editProps} />,
-  color: ({ editProps }) => <ColorEditableValue {...editProps} />,
+  )
 }
 
-function renderScalarDisplayMode(props: ScalarRendererProps & { resolvedMode: PropertyDisplayMode }) {
-  const renderer = SCALAR_DISPLAY_RENDERERS[props.resolvedMode]
-  return renderer ? renderer(props) : <EditableValue {...props.editProps} />
+function BooleanScalarValue({ value, onUpdate, propKey }: SmartCellProps) {
+  const checked = toBooleanValue(value)
+  return <BooleanToggle value={checked} onToggle={() => onUpdate?.(propKey, !checked)} />
+}
+
+function renderScalarDisplayMode(props: ScalarRendererProps, mode: PropertyDisplayMode) {
+  switch (mode) {
+    case 'status': return <StatusScalarValue {...props} />
+    case 'tags': return <TagsScalarValue {...props} />
+    case 'date': return <DateScalarValue {...props} />
+    case 'number': return <NumberValue {...props.editProps} />
+    case 'boolean': return <BooleanScalarValue {...props} />
+    case 'url': return <UrlValue {...props.editProps} />
+    case 'color': return <ColorEditableValue {...props.editProps} />
+    default: return <EditableValue {...props.editProps} />
+  }
 }
 
 function ScalarValueCell(props: SmartCellProps) {
-  const { propKey, value, displayMode, isEditing, onStartEdit, onSave } = props
-  const editProps = createScalarEditProps({
-    propKey,
-    value,
-    isEditing,
-    onStartEdit,
-    onSave,
-  })
+  const { propKey, value, displayMode } = props
+  const editProps = createScalarEditProps(props)
 
   if (canonicalSystemMetadataKey(propKey) === '_icon') {
     return <IconEditableValue {...editProps} />
   }
 
   const resolvedMode = displayMode === 'text' ? autoDetectFromValue(propKey, value) : displayMode
-  return renderScalarDisplayMode({ ...props, resolvedMode, editProps })
+  return renderScalarDisplayMode({ ...props, editProps }, resolvedMode)
 }
 
 export function SmartPropertyValueCell(props: SmartCellProps) {

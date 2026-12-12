@@ -18,6 +18,31 @@ fn test_parse_sidebar_label_from_type_entry() {
 }
 
 #[test]
+fn test_parse_display_from_note_entry() {
+    let dir = TempDir::new().unwrap();
+    let content = "---\ntype: Project\n_display: sheet\n---\nMetric,January\n";
+    let entry = parse_test_entry(&dir, "project.md", content);
+    assert_eq!(entry.display, Some("sheet".to_string()));
+}
+
+#[test]
+fn test_parse_display_text_from_note_entry() {
+    let dir = TempDir::new().unwrap();
+    let content = "---\ntype: Project\n_display: text\n---\nMetric,January\n";
+    let entry = parse_test_entry(&dir, "project.md", content);
+    assert_eq!(entry.display, Some("text".to_string()));
+}
+
+#[test]
+fn test_display_metadata_not_in_properties_or_relationships() {
+    let dir = TempDir::new().unwrap();
+    let content = "---\ntype: Project\n_display: sheet\n---\nMetric,January\n";
+    let entry = parse_test_entry(&dir, "project.md", content);
+    assert!(!entry.properties.contains_key("_display"));
+    assert!(!entry.relationships.contains_key("_display"));
+}
+
+#[test]
 fn test_parse_sidebar_label_missing_defaults_to_none() {
     let dir = TempDir::new().unwrap();
     let content = "---\ntype: Type\n---\n# Project\n";
@@ -51,6 +76,25 @@ fn test_parse_template_block_scalar() {
     let template = entry.template.unwrap();
     assert!(template.contains("## Objective"));
     assert!(template.contains("## Timeline"));
+}
+
+#[test]
+fn test_parse_template_from_type_body_when_it_looks_like_a_template() {
+    let dir = TempDir::new().unwrap();
+    let content = "---\ntype: Type\n---\n\n# Book\n\nTitle:\nAuthor:\n\n## Summary\n";
+    let entry = parse_test_entry(&dir, "book.md", content);
+    assert_eq!(
+        entry.template,
+        Some("Title:\nAuthor:\n\n## Summary".to_string())
+    );
+}
+
+#[test]
+fn test_descriptive_type_body_is_not_a_template() {
+    let dir = TempDir::new().unwrap();
+    let content = "---\ntype: Type\n---\n\n# Project\n\nProjects are time-bound efforts with a clear outcome.\n";
+    let entry = parse_test_entry(&dir, "project.md", content);
+    assert_eq!(entry.template, None);
 }
 
 #[test]
@@ -150,5 +194,21 @@ Priority: High
         ("Cadence", "Weekly"),
     ] {
         assert_string_property(&entry, key, value);
+    }
+}
+
+#[test]
+fn test_type_status_is_available_as_an_instance_default() {
+    let dir = TempDir::new().unwrap();
+    for key in ["Status", "status"] {
+        let content = format!(
+            "---\ntype: Type\n{key}: Active\ncolor: red\nsidebar label: Projects\n_icon: rocket\n_order: 2\ntemplate: Body\nview: all\nvisible: true\n---\n# Project\n"
+        );
+        let entry = parse_test_entry(&dir, "project.md", &content);
+        assert_eq!(entry.status.as_deref(), Some("Active"));
+        assert_eq!(
+            entry.properties,
+            HashMap::from([(key.to_string(), serde_json::json!("Active"))])
+        );
     }
 }

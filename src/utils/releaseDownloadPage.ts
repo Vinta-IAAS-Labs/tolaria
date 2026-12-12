@@ -1,15 +1,20 @@
-const RELEASE_HISTORY_URL = 'https://refactoringhq.github.io/tolaria/'
+const RELEASE_HISTORY_URL = 'https://tolaria.md/releases/'
+const DOWNLOAD_FRAME_NAME = 'tolaria-download-frame'
+const WINDOWS_MANAGED_INSTALL_NOTE =
+  'Windows updater bundles are signed. Authenticode publisher signing is added when configured; managed devices may require IT approval before install.'
 
 type StablePlatformKey =
   | 'darwin-aarch64'
   | 'darwin-x86_64'
   | 'linux-x86_64'
+  | 'linux-x86_64-rpm'
   | 'windows-x86_64'
 
 type PlatformPayload = {
   dmg_url?: unknown
   download_url?: unknown
   installer_url?: unknown
+  rpm_url?: unknown
   url?: unknown
 }
 
@@ -53,20 +58,28 @@ const PLATFORM_METADATA: Record<StablePlatformKey, { buttonLabel: string; label:
     label: 'macOS Intel',
   },
   'linux-x86_64': {
-    buttonLabel: 'Download Tolaria for Linux',
-    label: 'Linux',
+    buttonLabel: 'Download Tolaria AppImage for Linux',
+    label: 'Linux AppImage',
+  },
+  'linux-x86_64-rpm': {
+    buttonLabel: 'Download Tolaria RPM for Linux',
+    label: 'Linux RPM',
   },
   'windows-x86_64': {
     buttonLabel: 'Download Tolaria for Windows',
     label: 'Windows',
   },
 }
+const PLATFORM_METADATA_BY_KEY = new Map<StablePlatformKey, { buttonLabel: string; label: string }>(
+  Object.entries(PLATFORM_METADATA) as Array<[StablePlatformKey, { buttonLabel: string; label: string }]>,
+)
 
 const PLATFORM_ORDER: StablePlatformKey[] = [
   'darwin-aarch64',
   'darwin-x86_64',
   'windows-x86_64',
   'linux-x86_64',
+  'linux-x86_64-rpm',
 ]
 
 const REDIRECT_PAGE_STYLES = `
@@ -120,7 +133,7 @@ const REDIRECT_PAGE_STYLES = `
       width: min(100%, 520px);
       background: var(--download-surface-card);
       border: 1px solid var(--download-border-default);
-      border-radius: 16px;
+      border-radius: 8px;
       padding: 24px;
       box-shadow: 0 16px 40px var(--download-shadow-card);
     }
@@ -136,6 +149,13 @@ const REDIRECT_PAGE_STYLES = `
       line-height: 1.5;
     }
 
+    .platform-note {
+      margin-top: 16px;
+      padding-top: 16px;
+      border-top: 1px solid var(--download-border-default);
+      font-size: 0.95rem;
+    }
+
     .button-list {
       display: flex;
       flex-wrap: wrap;
@@ -149,7 +169,7 @@ const REDIRECT_PAGE_STYLES = `
       justify-content: center;
       min-height: 44px;
       padding: 0 16px;
-      border-radius: 10px;
+      border-radius: 8px;
       background: var(--download-accent);
       color: var(--download-text-on-accent);
       text-decoration: none;
@@ -191,8 +211,11 @@ function buildStableDownloadTarget(
   platform: StablePlatformKey,
   url: string,
 ): StableDownloadTarget {
+  const metadata = PLATFORM_METADATA_BY_KEY.get(platform)
+  if (!metadata) throw new Error(`Unsupported stable platform: ${platform}`)
+
   return {
-    ...PLATFORM_METADATA[platform],
+    ...metadata,
     url,
   }
 }
@@ -219,7 +242,17 @@ function extractPlatformDownloadUrl(
       )
     case 'linux-x86_64':
       return normalizeUrl(payload.download_url) ?? normalizeUrl(payload.url)
+    case 'linux-x86_64-rpm':
+      return normalizeUrl(payload.rpm_url)
   }
+}
+
+function getPlatformPayload(
+  platform: StablePlatformKey,
+  platforms: NonNullable<LatestReleasePayload['platforms']>,
+): PlatformPayload | undefined {
+  const payloadKey = platform === 'linux-x86_64-rpm' ? 'linux-x86_64' : platform
+  return Reflect.get(platforms, payloadKey) as PlatformPayload | undefined
 }
 
 export function extractStableDownloadTargets(payload: unknown): StableDownloadTargets {
@@ -230,8 +263,9 @@ export function extractStableDownloadTargets(payload: unknown): StableDownloadTa
 
   const downloads: StableDownloadTargets = {}
   for (const platform of PLATFORM_ORDER) {
-    const url = extractPlatformDownloadUrl(platform, platforms[platform])
-    if (url) downloads[platform] = buildStableDownloadTarget(platform, url)
+    const platformPayload = getPlatformPayload(platform, platforms)
+    const url = extractPlatformDownloadUrl(platform, platformPayload)
+    if (url) Reflect.set(downloads, platform, buildStableDownloadTarget(platform, url))
   }
 
   return downloads
@@ -274,6 +308,9 @@ function classifyReleaseAsset(name: string): {
   if (name.endsWith('.AppImage')) {
     return { platform: 'linux-x86_64', preference: 2 }
   }
+  if (name.endsWith('.rpm')) {
+    return { platform: 'linux-x86_64-rpm', preference: 1 }
+  }
   if (name.endsWith('.deb')) {
     return { platform: 'linux-x86_64', preference: 1 }
   }
@@ -296,11 +333,11 @@ function updateDownloadPreference(
   state: ReleaseAssetSelectionState,
   selection: ReleaseAssetSelection,
 ) {
-  const currentPreference = state.preferences[selection.platform] ?? Number.NEGATIVE_INFINITY
+  const currentPreference = (Reflect.get(state.preferences, selection.platform) as number | undefined) ?? Number.NEGATIVE_INFINITY
   if (selection.preference < currentPreference) return
 
-  state.preferences[selection.platform] = selection.preference
-  state.downloads[selection.platform] = buildStableDownloadTarget(selection.platform, selection.url)
+  Reflect.set(state.preferences, selection.platform, selection.preference)
+  Reflect.set(state.downloads, selection.platform, buildStableDownloadTarget(selection.platform, selection.url))
 }
 
 function selectReleaseAsset(asset: ReleaseAssetPayload): ReleaseAssetSelection | null {
@@ -372,7 +409,7 @@ function buildStableDownloadPageContent(
 ): DownloadPageContent {
   if (Object.keys(downloads).length > 0) {
     return {
-      helperText: 'If the download does not start automatically, use one of the platform links below.',
+      helperText: 'Your download should start automatically. If it does not, use one of the platform links below.',
       message: 'Preparing the latest stable Tolaria download for your platform.',
       shouldRedirect: true,
       title: 'Tolaria Stable Download',
@@ -389,28 +426,42 @@ function buildStableDownloadPageContent(
 
 function buildDownloadsMarkup(downloads: StableDownloadTargets): string {
   const targets = PLATFORM_ORDER
-    .map((platform) => downloads[platform])
+    .map((platform) => Reflect.get(downloads, platform) as StableDownloadTarget | undefined)
     .filter((target): target is StableDownloadTarget => Boolean(target))
+  const windowsTarget = Reflect.get(downloads, 'windows-x86_64') as StableDownloadTarget | undefined
+  const windowsInstallNote = windowsTarget
+    ? `<p class="platform-note">${escapeHtml(WINDOWS_MANAGED_INSTALL_NOTE)}</p>`
+    : ''
 
   if (targets.length === 0) {
     return `<div class="button-list"><a id="download-link" href="${RELEASE_HISTORY_URL}" data-secondary="true">View release history</a></div>`
   }
 
-  const primaryTarget = targets[0]
+  const primaryTarget = targets.at(0)
+  if (!primaryTarget) {
+    return `<div class="button-list"><a id="download-link" href="${RELEASE_HISTORY_URL}" data-secondary="true">View release history</a></div>`
+  }
   const secondaryLinks = targets
     .map((target) => (
-      `<a href="${escapeHtml(target.url)}" data-secondary="true">${escapeHtml(target.label)}</a>`
+      `<a href="${escapeHtml(target.url)}" target="${DOWNLOAD_FRAME_NAME}" rel="noreferrer" data-secondary="true">${escapeHtml(target.label)}</a>`
     ))
     .join('')
 
   return `
     <div class="button-list">
-      <a id="download-link" href="${escapeHtml(primaryTarget.url)}">${escapeHtml(primaryTarget.buttonLabel)}</a>
+      <a id="download-link" href="${escapeHtml(primaryTarget.url)}" target="${DOWNLOAD_FRAME_NAME}" rel="noreferrer">${escapeHtml(primaryTarget.buttonLabel)}</a>
     </div>
     <div class="button-list">${secondaryLinks}</div>
     <div class="button-list">
       <a href="${RELEASE_HISTORY_URL}" data-secondary="true">View release history</a>
-    </div>`
+    </div>
+    ${windowsInstallNote}`
+}
+
+function buildDownloadFrameMarkup(downloads: StableDownloadTargets): string {
+  if (Object.keys(downloads).length === 0) return ''
+
+  return `<iframe title="Tolaria installer download" name="${DOWNLOAD_FRAME_NAME}" sandbox="allow-downloads" hidden></iframe>`
 }
 
 function buildRedirectMarkup(downloads: StableDownloadTargets): string {
@@ -433,28 +484,80 @@ function buildRedirectMarkup(downloads: StableDownloadTargets): string {
         return null;
       }
 
-      const detectedPlatform = detectPlatform(navigator.userAgent);
-      const resolvedTarget = (
-        detectedPlatform && DOWNLOAD_TARGETS[detectedPlatform]
-      ) || DOWNLOAD_TARGETS[PLATFORM_ORDER.find((platform) => DOWNLOAD_TARGETS[platform])] || null;
-      const requiresMacChoice = hasMultipleMacDownloads && /Mac OS X|Macintosh/i.test(navigator.userAgent);
-
-      if (resolvedTarget) {
-        const link = document.getElementById('download-link');
-        const message = document.getElementById('download-message');
-        if (link) {
-          link.href = resolvedTarget.url;
-          link.textContent = resolvedTarget.buttonLabel;
-        }
-        if (message) {
-          message.textContent = requiresMacChoice
-            ? 'Choose the Apple Silicon or Intel Mac download below.'
-            : 'Redirecting to the latest stable Tolaria download for ' + resolvedTarget.label + '.';
-        }
-        if (!requiresMacChoice) {
-          window.location.replace(resolvedTarget.url);
-        }
+      function firstAvailableTarget() {
+        return DOWNLOAD_TARGETS[PLATFORM_ORDER.find((platform) => DOWNLOAD_TARGETS[platform])] || null;
       }
+
+      function startDownload(target) {
+        const frame = document.querySelector('iframe[name="${DOWNLOAD_FRAME_NAME}"]');
+        if (!frame || !target) return;
+        frame.src = target.url;
+      }
+
+      function resolvedDownloadTarget() {
+        const detectedPlatform = detectPlatform(navigator.userAgent);
+        if (detectedPlatform && DOWNLOAD_TARGETS[detectedPlatform]) {
+          return DOWNLOAD_TARGETS[detectedPlatform];
+        }
+
+        return firstAvailableTarget();
+      }
+
+      function requiresMacDownloadChoice() {
+        return hasMultipleMacDownloads && /Mac OS X|Macintosh/i.test(navigator.userAgent);
+      }
+
+      function requiresWindowsInstallChoice() {
+        return Boolean(DOWNLOAD_TARGETS['windows-x86_64']) && /Windows/i.test(navigator.userAgent);
+      }
+
+      function updatePrimaryDownloadLink(target) {
+        const link = document.getElementById('download-link');
+        if (!link) return;
+
+        link.href = target.url;
+        link.textContent = target.buttonLabel;
+      }
+
+      function downloadMessage(target, requiresMacChoice, requiresWindowsChoice) {
+        if (requiresMacChoice) {
+          return 'Choose the Apple Silicon or Intel Mac download below.';
+        }
+
+        if (requiresWindowsChoice) {
+          return 'Use the signed Windows installer link below. Company-managed devices may require IT approval of the Tolaria publisher.';
+        }
+
+        return 'Starting the latest stable Tolaria download for ' + target.label + '.';
+      }
+
+      function updateDownloadMessage(target, requiresMacChoice, requiresWindowsChoice) {
+        const message = document.getElementById('download-message');
+        if (!message) return;
+
+        message.textContent = downloadMessage(target, requiresMacChoice, requiresWindowsChoice);
+      }
+
+      function scheduleAutomaticDownload(target, requiresMacChoice, requiresWindowsChoice) {
+        if (requiresMacChoice || requiresWindowsChoice) return;
+
+        window.setTimeout(function () {
+          startDownload(target);
+        }, 250);
+      }
+
+      function setupDownloadPage() {
+        const target = resolvedDownloadTarget();
+        if (!target) return;
+
+        const requiresMacChoice = requiresMacDownloadChoice();
+        const requiresWindowsChoice = requiresWindowsInstallChoice();
+        updatePrimaryDownloadLink(target);
+        updateDownloadMessage(target, requiresMacChoice, requiresWindowsChoice);
+        scheduleAutomaticDownload(target, requiresMacChoice, requiresWindowsChoice);
+      }
+
+      window.addEventListener('DOMContentLoaded', setupDownloadPage);
     </script>`
 }
 
@@ -475,10 +578,11 @@ export function buildStableDownloadRedirectPage(
 <body>
   <main>
     <h1>${page.title}</h1>
-    <p id="download-message">${page.message}</p>
+    <p id="download-message" aria-live="polite">${page.message}</p>
     <p>${page.helperText}</p>
     ${buildDownloadsMarkup(downloads)}
   </main>
+  ${buildDownloadFrameMarkup(downloads)}
 </body>
 </html>
 `

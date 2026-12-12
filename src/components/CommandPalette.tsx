@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
 import type { VaultEntry } from '../types'
 import { fuzzyMatch } from '../utils/fuzzyMatch'
+import { detectIntentionalMouseMovement, type MouseMovementSnapshot } from '../utils/mouseMovement'
 import { queueAiPrompt, requestOpenAiChat } from '../utils/aiPromptBridge'
 import type { NoteReference } from '../utils/ai-context'
 import type { CommandAction, CommandGroup } from '../hooks/useCommandRegistry'
@@ -21,6 +22,8 @@ interface CommandPaletteProps {
   claudeCodeReady?: boolean
   aiAgentReady?: boolean
   aiAgentLabel?: string
+  aiModeEnabled?: boolean
+  aiPromptTargetId?: string
   locale?: AppLocale
   onClose: () => void
 }
@@ -86,10 +89,7 @@ function groupResults(
 }
 
 function usePaletteResults(commands: CommandAction[], query: string) {
-  const enabledCommands = useMemo(
-    () => commands.filter((command) => command.enabled),
-    [commands],
-  )
+  const enabledCommands = useMemo(() => commands.filter((command) => command.enabled), [commands])
 
   const filteredCommands = useMemo(() => {
     if (!query.trim()) return enabledCommands
@@ -101,10 +101,7 @@ function usePaletteResults(commands: CommandAction[], query: string) {
   }, [enabledCommands, query])
 
   const hasQuery = query.trim().length > 0
-  const groups = useMemo(
-    () => groupResults(filteredCommands, hasQuery),
-    [filteredCommands, hasQuery],
-  )
+  const groups = useMemo(() => groupResults(filteredCommands, hasQuery), [filteredCommands, hasQuery])
 
   return {
     groups,
@@ -112,10 +109,7 @@ function usePaletteResults(commands: CommandAction[], query: string) {
   }
 }
 
-function rememberCommandOpener(
-  command: CommandAction,
-  target: HTMLInputElement | HTMLDivElement | null,
-) {
+function rememberCommandOpener(command: CommandAction, target: HTMLInputElement | HTMLDivElement | null) {
   if (command.id !== 'open-contribute') return
   rememberFeedbackDialogOpener(target instanceof HTMLElement ? target : null)
 }
@@ -169,8 +163,6 @@ function CommandPaletteInput({
       placeholder={placeholder}
       value={query}
       spellCheck={false}
-      autoCorrect="off"
-      autoCapitalize="off"
       autoComplete="off"
       onChange={(event) => onChange(event.target.value)}
     />
@@ -195,13 +187,18 @@ function CommandPaletteResults({
   onSelect: (command: CommandAction) => void
 }) {
   const flatList = groups.flatMap((group) => group.items)
+  const lastMouseMoveRef = useRef<MouseMovementSnapshot | null>(null)
+
+  const handleHover = (index: number, event: React.MouseEvent<HTMLButtonElement>) => {
+    const decision = detectIntentionalMouseMovement(event.nativeEvent, lastMouseMoveRef.current)
+    lastMouseMoveRef.current = decision.snapshot
+    if (decision.moved) onHover(index)
+  }
 
   if (flatList.length === 0) {
     return (
       <div className="flex-1 overflow-y-auto py-1" ref={listRef}>
-        <div className="px-4 py-6 text-center text-[13px] text-muted-foreground">
-          {emptyText}
-        </div>
+        <div className="px-4 py-6 text-center text-[13px] text-muted-foreground">{emptyText}</div>
       </div>
     )
   }
@@ -233,7 +230,7 @@ function CommandPaletteResults({
                   key={command.id}
                   command={command}
                   selected={globalIndex === selectedIndex}
-                  onHover={() => onHover(globalIndex)}
+                  onHover={(event) => handleHover(globalIndex, event)}
                   onSelect={() => onSelect(command)}
                 />
               )
@@ -274,22 +271,26 @@ export function CommandPalette({ open, ...props }: CommandPaletteProps) {
   return <OpenCommandPalette {...props} />
 }
 
-function OpenCommandPalette({
-  commands,
-  entries = [],
-  claudeCodeReady = true,
-  aiAgentReady,
-  aiAgentLabel = 'Claude Code',
-  locale = 'en',
-  onClose,
-}: Omit<CommandPaletteProps, 'open'>) {
+function OpenCommandPalette(options: Omit<CommandPaletteProps, 'open'>) {
+  const {
+    commands,
+    entries = [],
+    claudeCodeReady = true,
+    aiAgentReady,
+    aiAgentLabel = 'Claude Code',
+    aiModeEnabled = true,
+    aiPromptTargetId,
+    locale = 'en',
+    onClose,
+  } = options
   const [query, setQuery] = useState('')
   const [aiValue, setAiValue] = useState('')
   const [selectedIndex, setSelectedIndex] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
   const aiInputRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
-  const aiMode = aiValue.startsWith(' ')
+  const rootRef = useRef<HTMLDivElement>(null)
+  const aiMode = aiModeEnabled && aiValue.startsWith(' ')
   const resolvedAiAgentReady = aiAgentReady ?? claudeCodeReady
   const { groups, flatList } = usePaletteResults(commands, query)
   const t = createTranslator(locale)
@@ -315,9 +316,10 @@ function OpenCommandPalette({
   }, [aiMode])
 
   useEffect(() => {
+    void selectedIndex
     if (aiMode || !listRef.current) return
-    const selectedElement = listRef.current.querySelector('[data-selected="true"]') as HTMLElement | null
-    selectedElement?.scrollIntoView({ block: 'nearest' })
+    const selectedHTMLElement = listRef.current.querySelector('[data-selected="true"]') as HTMLElement | null
+    selectedHTMLElement?.scrollIntoView({ block: 'nearest' })
   }, [aiMode, selectedIndex])
 
   useEffect(() => {
@@ -344,7 +346,7 @@ function OpenCommandPalette({
 
       if (event.key === 'Enter') {
         event.preventDefault()
-        const command = flatList[selectedIndex]
+        const command = flatList.at(selectedIndex)
         if (!command) return
         rememberCommandOpener(command, inputRef.current)
         onClose()
@@ -356,9 +358,21 @@ function OpenCommandPalette({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [aiMode, flatList, onClose, selectedIndex])
 
+  useEffect(() => {
+    const root = rootRef.current
+    if (!root) return
+
+    const handleRootClick = (event: MouseEvent) => {
+      if (event.target === root) onClose()
+    }
+
+    root.addEventListener('click', handleRootClick)
+    return () => root.removeEventListener('click', handleRootClick)
+  }, [onClose])
+
   const handleQueryChange = (nextQuery: string) => {
     setSelectedIndex(0)
-    if (nextQuery.startsWith(' ')) {
+    if (aiModeEnabled && nextQuery.startsWith(' ')) {
       setAiValue(nextQuery)
       setQuery('')
       return
@@ -392,22 +406,29 @@ function OpenCommandPalette({
 
     if (!resolvedAiAgentReady) return
 
-    queueAiPrompt(text, references)
+    if (aiPromptTargetId) queueAiPrompt(text, references, aiPromptTargetId)
+    else queueAiPrompt(text, references)
     requestOpenAiChat()
     onClose()
   }
 
   return (
     <div
+      ref={rootRef}
+      data-command-palette="true"
       className="fixed inset-0 z-[1000] flex justify-center bg-[var(--shadow-dialog)] pt-[15vh]"
-      onClick={onClose}
     >
+      <button
+        type="button"
+        aria-label="Close command palette"
+        className="absolute inset-0 z-0 cursor-default border-0 bg-transparent p-0"
+        onClick={onClose}
+      />
       <div
         className={cn(
-          'flex w-[520px] max-h-[440px] max-w-[90vw] flex-col self-start overflow-hidden rounded-xl border border-[var(--border-dialog)] bg-popover shadow-[0_8px_32px_var(--shadow-dialog)]',
+          'relative z-10 flex w-[520px] max-h-[440px] max-w-[90vw] flex-col self-start overflow-hidden rounded-xl border border-[var(--border-dialog)] bg-popover shadow-[0_8px_32px_var(--shadow-dialog)]',
           aiMode && 'min-h-[220px]',
         )}
-        onClick={(event) => event.stopPropagation()}
       >
         {aiMode ? (
           <CommandPaletteAiMode
@@ -448,25 +469,24 @@ function OpenCommandPalette({
 interface CommandRowProps {
   command: CommandAction
   selected: boolean
-  onHover: () => void
+  onHover: (event: React.MouseEvent<HTMLButtonElement>) => void
   onSelect: () => void
 }
 
 function CommandRow({ command, selected, onHover, onSelect }: CommandRowProps) {
   return (
-    <div
+    <button
+      type="button"
       data-selected={selected}
       className={cn(
-        'mx-1 flex cursor-pointer items-center justify-between rounded-md px-3 py-1.5 transition-colors',
+        'mx-1 flex w-[calc(100%-0.5rem)] cursor-pointer items-center justify-between rounded-md border-0 bg-transparent px-3 py-1.5 text-left transition-colors',
         selected ? 'bg-accent' : 'hover:bg-secondary',
       )}
       onClick={onSelect}
-      onMouseEnter={onHover}
+      onMouseMove={onHover}
     >
       <span className="text-sm text-foreground">{command.label}</span>
-      {command.shortcut && (
-        <span className="text-[11px] text-muted-foreground">{command.shortcut}</span>
-      )}
-    </div>
+      {command.shortcut && <span className="text-[11px] text-muted-foreground">{command.shortcut}</span>}
+    </button>
   )
 }

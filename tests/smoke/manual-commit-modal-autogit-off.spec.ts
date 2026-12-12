@@ -1,11 +1,13 @@
 import { expect, test, type Page } from '@playwright/test'
 import { executeCommand, openCommandPalette } from './helpers'
+import { triggerMenuCommand } from './testBridge'
 import { seedAutoGitSavedChange } from './testBridge'
 
 type MockHandler = (args?: Record<string, unknown>) => unknown
 
 function installCommitFlowMocks() {
   type BrowserWindow = Window & typeof globalThis & {
+    __delayNextModifiedFiles?: boolean
     __gitCommitMessages?: string[]
     __gitPushCalls?: number
     __mockHandlers?: Record<string, MockHandler>
@@ -34,7 +36,14 @@ function installCommitFlowMocks() {
   }
 
   const patchGitHandlers = (handlers: Record<string, MockHandler>) => {
-    handlers.get_modified_files = () => createModifiedFiles()
+    handlers.get_modified_files = async () => {
+      const files = createModifiedFiles()
+      if (browserWindow.__delayNextModifiedFiles) {
+        browserWindow.__delayNextModifiedFiles = false
+        await new Promise((resolve) => setTimeout(resolve, 800))
+      }
+      return files
+    }
     handlers.git_commit = (args?: Record<string, unknown>) => {
       const message = typeof args?.message === 'string' ? args.message : ''
       browserWindow.__gitCommitMessages?.push(message)
@@ -105,7 +114,7 @@ async function setAutoGitEnabled(page: Page, enabled: boolean) {
   const settingsPanel = page.getByTestId('settings-panel')
   await expect(settingsPanel).toBeVisible({ timeout: 5_000 })
 
-  const toggle = page.getByRole('switch', { name: 'AutoGit' })
+  const toggle = page.getByRole('switch', { name: 'Enable AutoGit', exact: true })
   const isEnabled = (await toggle.getAttribute('aria-checked')) === 'true'
   if (isEnabled !== enabled) {
     await toggle.click()
@@ -115,11 +124,17 @@ async function setAutoGitEnabled(page: Page, enabled: boolean) {
   await expect(settingsPanel).not.toBeVisible({ timeout: 5_000 })
 }
 
-async function triggerCommitButton(page: Page) {
-  const commitButton = page.getByTestId('status-commit-push')
-  await commitButton.focus()
-  await expect(commitButton).toBeFocused()
-  await page.keyboard.press('Enter')
+async function triggerCommit(page: Page) {
+  await triggerMenuCommand(page, 'vault-commit-push')
+}
+
+async function delayNextModifiedFilesRequest(page: Page) {
+  await page.evaluate(() => {
+    const browserWindow = window as Window & {
+      __delayNextModifiedFiles?: boolean
+    }
+    browserWindow.__delayNextModifiedFiles = true
+  })
 }
 
 async function expectCommitMessage(page: Page, index: number, expectedMessage: string) {
@@ -145,7 +160,9 @@ test('@smoke commit entry opens the manual modal when AutoGit is off and switche
   await openFirstNote(page)
   await setAutoGitEnabled(page, false)
   await seedAutoGitSavedChange(page)
-  await triggerCommitButton(page)
+  await delayNextModifiedFilesRequest(page)
+  await triggerCommit(page)
+  await triggerCommit(page)
 
   await expect(page.getByRole('heading', { name: 'Commit & Push' })).toBeVisible()
   const messageInput = page.locator('textarea[placeholder="Commit message..."]')
@@ -160,7 +177,7 @@ test('@smoke commit entry opens the manual modal when AutoGit is off and switche
 
   await setAutoGitEnabled(page, true)
   await seedAutoGitSavedChange(page)
-  await triggerCommitButton(page)
+  await triggerCommit(page)
 
   await expect(messageInput).not.toBeVisible()
   await expectCommitMessage(page, 1, 'Updated 1 note')

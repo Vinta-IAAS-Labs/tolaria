@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
-import { useEditorSave } from './useEditorSave'
+import { AUTO_SAVE_DEBOUNCE_MS, useEditorSave } from './useEditorSave'
 
 const mockInvokeFn = vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<null>>(() => Promise.resolve(null))
 
@@ -23,7 +23,8 @@ describe('useEditorSave', () => {
     updateVaultContent = vi.fn()
     setTabs = vi.fn()
     setToastMessage = vi.fn()
-    mockInvokeFn.mockClear()
+    mockInvokeFn.mockReset()
+    mockInvokeFn.mockResolvedValue(null)
   })
 
   function renderSaveHook() {
@@ -65,6 +66,29 @@ describe('useEditorSave', () => {
       await result.current.handleSave()
     })
     expect(setToastMessage).toHaveBeenCalledWith('Nothing to save')
+  })
+
+  it('calls onBeforePersist before writing content to disk', async () => {
+    const calls: string[] = []
+    const onBeforePersist = vi.fn((path: string) => calls.push(`before:${path}`))
+    mockInvokeFn.mockImplementationOnce(async () => {
+      calls.push('write')
+      return null
+    })
+    const { result } = renderHook(() =>
+      useEditorSave({ updateVaultContent, setTabs, setToastMessage, onBeforePersist })
+    )
+
+    act(() => {
+      result.current.handleContentChange('/test/note.md', 'content')
+    })
+
+    await act(async () => {
+      await result.current.handleSave()
+    })
+
+    expect(onBeforePersist).toHaveBeenCalledWith('/test/note.md')
+    expect(calls).toEqual(['before:/test/note.md', 'write'])
   })
 
   it('handleSave shows error toast on failure', async () => {
@@ -140,6 +164,67 @@ describe('useEditorSave', () => {
     expect(mockInvokeFn).toHaveBeenCalledWith('save_note_content', {
       path: '/test/note-a.md',
       content: 'content A',
+    })
+  })
+
+  it('saves buffered editor content to the renamed path after a tab path change', async () => {
+    const pathAliases = new Map([['/test/vault/draft.md', '/test/vault/draft.md']])
+    const resolvePath = vi.fn((path: string) => pathAliases.get(path) ?? path)
+    const onBeforePersist = vi.fn()
+    const onNotePersisted = vi.fn()
+    const { result } = renderHook(() =>
+      useEditorSave({
+        updateVaultContent,
+        setTabs,
+        setToastMessage,
+        onBeforePersist,
+        onNotePersisted,
+        resolvePath,
+        persistenceScope: '/test/vault',
+      })
+    )
+
+    act(() => {
+      result.current.handleContentChange('/test/vault/draft.md', '# Draft\n\nUnsaved rename edit')
+    })
+    pathAliases.set('/test/vault/draft.md', '/test/vault/renamed-draft.md')
+
+    await act(async () => {
+      await result.current.savePendingForPath('/test/vault/renamed-draft.md')
+    })
+
+    expect(mockInvokeFn).toHaveBeenCalledWith('save_note_content', {
+      path: '/test/vault/renamed-draft.md',
+      content: '# Draft\n\nUnsaved rename edit',
+    })
+    expect(onBeforePersist).toHaveBeenCalledWith('/test/vault/renamed-draft.md')
+    expect(updateVaultContent).toHaveBeenCalledWith('/test/vault/renamed-draft.md', '# Draft\n\nUnsaved rename edit')
+    expect(onNotePersisted).toHaveBeenCalledWith('/test/vault/renamed-draft.md', '# Draft\n\nUnsaved rename edit')
+  })
+
+  it('coalesces overlapping savePendingForPath calls for the same buffered content', async () => {
+    let resolveSave!: (value: null) => void
+    mockInvokeFn.mockReturnValue(new Promise<null>((resolve) => { resolveSave = resolve }))
+    const { result } = renderSaveHook()
+
+    act(() => {
+      result.current.handleContentChange('/test/note-a.md', 'content A')
+    })
+
+    let firstSave!: Promise<boolean>
+    let secondSave!: Promise<boolean>
+    await act(async () => {
+      firstSave = result.current.savePendingForPath('/test/note-a.md')
+      secondSave = result.current.savePendingForPath('/test/note-a.md')
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(mockInvokeFn).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      resolveSave(null)
+      await expect(Promise.all([firstSave, secondSave])).resolves.toEqual([true, true])
     })
   })
 
@@ -223,6 +308,28 @@ describe('useEditorSave', () => {
     expect(updated[0].content).toBe('---\ntitle: T\n---\n\n# T\n\nLive edits')
   })
 
+  it('does not replace current tab state again when saving content already synced from editor changes', async () => {
+    const { result } = renderSaveHook()
+    const path = '/test/note.md'
+    const content = '---\ntitle: T\n---\n\n# T\n\nLive edits'
+
+    act(() => {
+      result.current.handleContentChange(path, content)
+    })
+
+    const liveUpdater = setTabs.mock.calls.at(-1)?.[0]
+    const initialTabs = [{ entry: { path }, content: 'stale' }]
+    const currentTabs = liveUpdater(initialTabs)
+
+    await act(async () => {
+      await result.current.savePendingForPath(path)
+    })
+
+    const saveUpdater = setTabs.mock.calls.at(-1)?.[0]
+    expect(saveUpdater(currentTabs)).toBe(currentTabs)
+    expect(updateVaultContent).toHaveBeenCalledWith(path, content)
+  })
+
   it('save updates tab content with edited body, not original (regression)', async () => {
     const { result } = renderSaveHook()
 
@@ -296,7 +403,66 @@ describe('useEditorSave', () => {
     beforeEach(() => { vi.useFakeTimers() })
     afterEach(() => { vi.useRealTimers() })
 
-    it('auto-saves 500ms after last content change', async () => {
+    it('waits for a longer idle window so slower typing does not save mid-keystream', async () => {
+      const lowEndTypingIntervalMs = 900
+      const { result } = renderHook(() =>
+        useEditorSave({ updateVaultContent, setTabs, setToastMessage })
+      )
+
+      act(() => { result.current.handleContentChange('/test/note.md', 'draft 1') })
+      await act(async () => { vi.advanceTimersByTime(lowEndTypingIntervalMs) })
+      expect(mockInvokeFn).not.toHaveBeenCalled()
+
+      act(() => { result.current.handleContentChange('/test/note.md', 'draft 2') })
+      await act(async () => { vi.advanceTimersByTime(lowEndTypingIntervalMs) })
+      expect(mockInvokeFn).not.toHaveBeenCalled()
+
+      await act(async () => {
+        vi.advanceTimersByTime(AUTO_SAVE_DEBOUNCE_MS - lowEndTypingIntervalMs)
+      })
+
+      expect(mockInvokeFn).toHaveBeenCalledWith('save_note_content', {
+        path: '/test/note.md',
+        content: 'draft 2',
+      })
+    })
+
+    it('keeps newer pending content when an earlier slow auto-save resolves during typing', async () => {
+      let resolveFirstSave!: () => void
+      const firstSave = new Promise<void>((resolve) => { resolveFirstSave = resolve })
+      mockInvokeFn
+        .mockImplementationOnce(() => firstSave)
+        .mockResolvedValue(undefined)
+      const { result } = renderHook(() =>
+        useEditorSave({ updateVaultContent, setTabs, setToastMessage })
+      )
+
+      act(() => { result.current.handleContentChange('/test/note.md', 'draft 1') })
+      await act(async () => {
+        vi.advanceTimersByTime(AUTO_SAVE_DEBOUNCE_MS)
+        await Promise.resolve()
+      })
+      expect(mockInvokeFn).toHaveBeenCalledTimes(1)
+
+      act(() => { result.current.handleContentChange('/test/note.md', 'draft 2') })
+      await act(async () => {
+        resolveFirstSave()
+        await firstSave
+        await Promise.resolve()
+      })
+
+      expect(updateVaultContent).not.toHaveBeenCalledWith('/test/note.md', 'draft 1')
+
+      await act(async () => { vi.advanceTimersByTime(AUTO_SAVE_DEBOUNCE_MS) })
+
+      expect(mockInvokeFn).toHaveBeenCalledTimes(2)
+      expect(mockInvokeFn).toHaveBeenLastCalledWith('save_note_content', {
+        path: '/test/note.md',
+        content: 'draft 2',
+      })
+    })
+
+    it('auto-saves after the idle debounce following the last content change', async () => {
       const onNotePersisted = vi.fn()
       const { result } = renderHook(() =>
         useEditorSave({ updateVaultContent, setTabs, setToastMessage, onNotePersisted })
@@ -309,8 +475,7 @@ describe('useEditorSave', () => {
       // Not saved yet
       expect(mockInvokeFn).not.toHaveBeenCalled()
 
-      // Advance 500ms
-      await act(async () => { vi.advanceTimersByTime(500) })
+      await act(async () => { vi.advanceTimersByTime(AUTO_SAVE_DEBOUNCE_MS) })
 
       expect(mockInvokeFn).toHaveBeenCalledWith('save_note_content', {
         path: '/test/note.md',
@@ -326,18 +491,16 @@ describe('useEditorSave', () => {
 
       act(() => { result.current.handleContentChange('/test/note.md', 'v1') })
 
-      // Advance 400ms (not yet 500ms)
-      await act(async () => { vi.advanceTimersByTime(400) })
+      const almostIdleMs = AUTO_SAVE_DEBOUNCE_MS - 100
+      await act(async () => { vi.advanceTimersByTime(almostIdleMs) })
       expect(mockInvokeFn).not.toHaveBeenCalled()
 
       // New edit resets timer
       act(() => { result.current.handleContentChange('/test/note.md', 'v2') })
 
-      // Another 400ms (800ms total, but only 400ms from last edit)
-      await act(async () => { vi.advanceTimersByTime(400) })
+      await act(async () => { vi.advanceTimersByTime(almostIdleMs) })
       expect(mockInvokeFn).not.toHaveBeenCalled()
 
-      // 100ms more = 500ms from last edit
       await act(async () => { vi.advanceTimersByTime(100) })
       expect(mockInvokeFn).toHaveBeenCalledWith('save_note_content', {
         path: '/test/note.md',
@@ -351,7 +514,7 @@ describe('useEditorSave', () => {
       )
 
       act(() => { result.current.handleContentChange('/test/note.md', 'content') })
-      await act(async () => { vi.advanceTimersByTime(500) })
+      await act(async () => { vi.advanceTimersByTime(AUTO_SAVE_DEBOUNCE_MS) })
 
       expect(setToastMessage).not.toHaveBeenCalled()
     })
@@ -365,7 +528,7 @@ describe('useEditorSave', () => {
       )
 
       act(() => { result.current.handleContentChange(path, 'draft from auto-save') })
-      await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(AUTO_SAVE_DEBOUNCE_MS) })
 
       expect(setToastMessage).toHaveBeenCalledWith(
         'Save failed: The note path is invalid on this platform. Rename the note or move it to a valid folder, then try again.',
@@ -395,8 +558,7 @@ describe('useEditorSave', () => {
       expect(mockInvokeFn).toHaveBeenCalledTimes(1)
       expect(setToastMessage).toHaveBeenCalledWith('Saved')
 
-      // Advancing timer should NOT cause a second save
-      await act(async () => { vi.advanceTimersByTime(500) })
+      await act(async () => { vi.advanceTimersByTime(AUTO_SAVE_DEBOUNCE_MS) })
       expect(mockInvokeFn).toHaveBeenCalledTimes(1)
     })
 
@@ -407,7 +569,7 @@ describe('useEditorSave', () => {
       )
 
       act(() => { result.current.handleContentChange('/test/note.md', 'content') })
-      await act(async () => { vi.advanceTimersByTime(500) })
+      await act(async () => { vi.advanceTimersByTime(AUTO_SAVE_DEBOUNCE_MS) })
 
       expect(onAfterSave).toHaveBeenCalled()
     })
@@ -420,7 +582,7 @@ describe('useEditorSave', () => {
       act(() => { result.current.handleContentChange('/test/note.md', 'content') })
       unmount()
 
-      await act(async () => { vi.advanceTimersByTime(500) })
+      await act(async () => { vi.advanceTimersByTime(AUTO_SAVE_DEBOUNCE_MS) })
       // Should not save after unmount
       expect(mockInvokeFn).not.toHaveBeenCalled()
     })

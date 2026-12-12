@@ -1,4 +1,15 @@
+mod attachment_rename;
+mod base_expression;
+mod base_expression_lowering;
+mod base_expression_tokens;
+mod base_filters;
+#[cfg(test)]
+mod base_view_scan_tests;
+#[cfg(test)]
+mod base_view_tests;
+mod base_views;
 mod cache;
+mod collection_layouts;
 mod config_seed;
 mod entry;
 mod file;
@@ -6,41 +17,71 @@ pub(crate) mod filename_rules;
 mod folders;
 mod frontmatter;
 mod getting_started;
+mod ignored;
 mod image;
+mod markdown_code;
+mod markdown_entry;
 mod migration;
 mod parsing;
+pub(super) use markdown_entry::parse_md_file_in_vault;
+pub(crate) mod path_identity;
+mod remote_image;
 mod rename;
+mod rename_links;
 mod rename_transaction;
 mod title_sync;
 mod trash;
+mod type_templates;
+#[cfg(test)]
+mod view_archived_contract_tests;
+mod view_date_filters;
+mod view_migration;
+mod view_relationships;
+#[cfg(test)]
+mod view_tests;
+mod view_value_conversions;
 mod views;
 
-pub use cache::{invalidate_cache, scan_vault_cached};
+pub use attachment_rename::{rename_attachment, AttachmentRenameRequest, AttachmentRenameResult};
+pub use base_filters::{BaseViewWarning, BaseViewWarningKind};
+pub use base_views::{parse_base_view, scan_base_views, BaseViewFile};
+pub use cache::{invalidate_cache, read_vault_snapshot, refresh_vault_cache, scan_vault_cached};
+pub use collection_layouts::{
+    delete_collection_layout, is_layout_settings_file, save_collection_layout,
+    scan_collection_layouts,
+};
 pub use config_seed::{
     get_ai_guidance_status, migrate_agents_md, repair_config_files, restore_ai_guidance_files,
     seed_config_files, AiGuidanceFileState, VaultAiGuidanceStatus,
 };
 pub use entry::{FolderNode, VaultEntry};
-pub use file::{create_note_content, get_note_content, save_note_content};
+pub use file::{create_note_content, get_note_content, note_content_matches, save_note_content};
 pub use folders::{delete_folder, rename_folder, FolderRenameResult};
 pub use getting_started::{create_getting_started_vault, default_vault_path, vault_exists};
-pub use image::{copy_image_to_vault, save_image};
+pub use ignored::{filter_gitignored_entries, filter_gitignored_folders, filter_gitignored_paths};
+pub use image::{copy_image_to_vault, save_image, save_image_bytes};
 pub use migration::migrate_is_a_to_type;
+pub use remote_image::download_remote_image;
 pub use rename::{
-    auto_rename_untitled, detect_renames, move_note_to_folder, rename_note, rename_note_filename,
-    update_wikilinks_for_renames, AutoRenameUntitledRequest, DetectedRename,
-    MoveNoteToFolderRequest, RenameNoteFilenameRequest, RenameNoteRequest, RenameResult,
+    auto_rename_untitled, detect_renames, move_note_to_folder, move_note_to_workspace, rename_note,
+    rename_note_filename, update_wikilinks_for_renames, AutoRenameUntitledRequest, DetectedRename,
+    MoveNoteToFolderRequest, MoveNoteToWorkspaceRequest, RenameNoteFilenameRequest,
+    RenameNoteRequest, RenameResult,
 };
 pub use title_sync::{sync_title_on_open, SyncAction};
 pub use trash::{batch_delete_notes, delete_note};
+pub use view_migration::is_view_settings_file;
 pub use views::{
     delete_view, evaluate_view, save_view, scan_views, FilterCondition, FilterGroup, FilterNode,
     FilterOp, ViewDefinition, ViewFile,
 };
 
 use file::read_file_metadata;
-use frontmatter::{extract_fm_and_rels, resolve_is_a};
-use parsing::{count_body_words, extract_outgoing_links, extract_snippet, extract_title};
+use frontmatter::{
+    extract_fm_and_rels, resolve_is_a, resolve_note_display, resolve_note_width, Frontmatter,
+};
+use parsing::{count_body_words, extract_outgoing_links_in_vault, extract_snippet, extract_title};
+use type_templates::TypeTemplateSource;
 
 use gray_matter::engine::YAML;
 use gray_matter::Matter;
@@ -53,11 +94,10 @@ fn preferred_relationship_refs(
     canonical_key: &str,
     legacy_key: &str,
 ) -> Vec<String> {
-    relationships
+    let refs = relationships
         .get(canonical_key)
-        .cloned()
-        .or_else(|| relationships.get(legacy_key).cloned())
-        .unwrap_or_default()
+        .or_else(|| relationships.get(legacy_key));
+    refs.cloned().unwrap_or_default()
 }
 
 pub(crate) fn derive_markdown_title_from_content(content: &str, filename: &str) -> String {
@@ -81,6 +121,54 @@ fn resolve_entry_dates(
     }
 }
 
+fn insert_type_relationship(
+    relationships: &mut std::collections::HashMap<String, Vec<String>>,
+    is_a: Option<&str>,
+) {
+    let Some(type_name) = is_a.filter(|name| *name != "Type") else {
+        return;
+    };
+    let type_link = if type_name.starts_with("[[") && type_name.ends_with("]]") {
+        type_name.to_string()
+    } else {
+        format!("[[{}]]", type_name.to_lowercase())
+    };
+    relationships.insert("Type".to_string(), vec![type_link]);
+}
+
+fn apply_markdown_frontmatter(entry: VaultEntry, frontmatter: Frontmatter) -> VaultEntry {
+    VaultEntry {
+        aliases: frontmatter
+            .aliases
+            .map(|value| value.into_vec())
+            .unwrap_or_default(),
+        status: frontmatter.status.and_then(|value| value.into_scalar()),
+        archived: frontmatter.archived.unwrap_or(false),
+        icon: frontmatter.icon.and_then(|value| value.into_scalar()),
+        color: frontmatter.color.and_then(|value| value.into_scalar()),
+        order: frontmatter.order,
+        sidebar_label: frontmatter
+            .sidebar_label
+            .and_then(|value| value.into_scalar()),
+        sort: frontmatter.sort.and_then(|value| value.into_scalar()),
+        view: frontmatter.view.and_then(|value| value.into_scalar()),
+        note_width: resolve_note_width(frontmatter.note_width),
+        display: resolve_note_display(frontmatter.display),
+        visible: frontmatter.visible,
+        organized: frontmatter.organized.unwrap_or(false),
+        favorite: frontmatter.favorite.unwrap_or(false),
+        favorite_index: frontmatter.favorite_index,
+        list_properties_display: frontmatter.list_properties_display.unwrap_or_default(),
+        ..entry
+    }
+}
+
+fn filename_from_path(path: &Path) -> String {
+    path.file_name().map_or_else(String::new, |filename| {
+        filename.to_string_lossy().into_owned()
+    })
+}
+
 /// Parse a single markdown file into a VaultEntry.
 ///
 /// If `git_dates` is provided, `created_at` comes from git history while
@@ -88,78 +176,7 @@ fn resolve_entry_dates(
 /// filesystem modified time. Pass `None` to use filesystem dates only
 /// (appropriate for non-git vaults).
 pub fn parse_md_file(path: &Path, git_dates: Option<(u64, u64)>) -> Result<VaultEntry, String> {
-    let content = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-    let filename = path
-        .file_name()
-        .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or_default();
-
-    let matter = Matter::<YAML>::new();
-    let parsed = matter.parse(&content);
-    let (frontmatter, mut relationships, properties) = extract_fm_and_rels(parsed.data, &content);
-
-    let title = derive_markdown_title_from_content(&content, &filename);
-    let has_h1 = parsing::extract_h1_title(&content).is_some();
-    let snippet = extract_snippet(&content);
-    let word_count = count_body_words(&content);
-    let outgoing_links = extract_outgoing_links(&parsed.content);
-    let (fs_modified, fs_created, file_size) = read_file_metadata(path)?;
-    let (modified_at, created_at) = resolve_entry_dates(fs_modified, fs_created, git_dates);
-    let is_a = resolve_is_a(frontmatter.is_a);
-
-    // Add "Type" relationship: isA becomes a navigable link to the type document.
-    // Skip for type documents themselves (isA == "Type") to avoid self-referential links.
-    if let Some(ref type_name) = is_a {
-        if type_name != "Type" {
-            let type_link = if type_name.starts_with("[[") && type_name.ends_with("]]") {
-                type_name.clone()
-            } else {
-                format!("[[{}]]", type_name.to_lowercase())
-            };
-            relationships.insert("Type".to_string(), vec![type_link]);
-        }
-    }
-
-    let belongs_to = preferred_relationship_refs(&relationships, "belongs_to", "Belongs to");
-    let related_to = preferred_relationship_refs(&relationships, "related_to", "Related to");
-
-    Ok(VaultEntry {
-        path: path.to_string_lossy().to_string(),
-        filename,
-        title,
-        is_a,
-        snippet,
-        relationships,
-        aliases: frontmatter
-            .aliases
-            .map(|a| a.into_vec())
-            .unwrap_or_default(),
-        belongs_to,
-        related_to,
-        status: frontmatter.status.and_then(|v| v.into_scalar()),
-        archived: frontmatter.archived.unwrap_or(false),
-        modified_at,
-        created_at,
-        file_size,
-        icon: frontmatter.icon.and_then(|v| v.into_scalar()),
-        color: frontmatter.color.and_then(|v| v.into_scalar()),
-        order: frontmatter.order,
-        sidebar_label: frontmatter.sidebar_label.and_then(|v| v.into_scalar()),
-        template: frontmatter.template.and_then(|v| v.into_scalar()),
-        sort: frontmatter.sort.and_then(|v| v.into_scalar()),
-        view: frontmatter.view.and_then(|v| v.into_scalar()),
-        visible: frontmatter.visible,
-        organized: frontmatter.organized.unwrap_or(false),
-        favorite: frontmatter.favorite.unwrap_or(false),
-        favorite_index: frontmatter.favorite_index,
-        list_properties_display: frontmatter.list_properties_display.unwrap_or_default(),
-        word_count,
-        outgoing_links,
-        properties,
-        has_h1,
-        file_kind: "markdown".to_string(),
-    })
+    parse_md_file_in_vault(path, path.parent().unwrap_or(path), git_dates)
 }
 
 /// Parse a non-markdown file into a minimal VaultEntry.
@@ -174,7 +191,7 @@ pub(crate) fn parse_non_md_file(
         .unwrap_or_default();
     let (fs_modified, fs_created, file_size) = read_file_metadata(path)?;
     let (modified_at, created_at) = resolve_entry_dates(fs_modified, fs_created, git_dates);
-    let file_kind = classify_file_kind(path).to_string();
+    let file_kind = classify_file_kind(path);
     let title = extract_yml_name(path).unwrap_or_else(|| filename.clone());
 
     Ok(VaultEntry {
@@ -203,11 +220,15 @@ fn extract_yml_name(path: &Path) -> Option<String> {
 /// Re-read a single file from disk and return a fresh VaultEntry.
 /// Uses filesystem dates (no git lookup) since the file was likely just saved.
 pub fn reload_entry(path: &Path) -> Result<VaultEntry, String> {
+    reload_entry_in_vault(path, path.parent().unwrap_or(path))
+}
+
+pub(crate) fn reload_entry_in_vault(path: &Path, vault_root: &Path) -> Result<VaultEntry, String> {
     if !path.exists() {
         return Err(format!("File does not exist: {}", path.display()));
     }
     if is_md_file(path) {
-        parse_md_file(path, None)
+        parse_md_file_in_vault(path, vault_root, None)
     } else {
         parse_non_md_file(path, None)
     }
@@ -299,43 +320,76 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "cmd",
 ];
 
-/// Classify a file extension into "markdown", "text", or "binary".
-pub(crate) fn classify_file_kind(path: &Path) -> &'static str {
-    let ext = match path.extension() {
-        Some(e) => e.to_string_lossy().to_lowercase(),
-        None => {
-            // Files without extension: check if name itself is a known text file
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            return if [
-                "makefile",
-                "dockerfile",
-                "rakefile",
-                "gemfile",
-                "procfile",
-                "brewfile",
-                ".gitignore",
-                ".gitattributes",
-                ".editorconfig",
-                ".env",
-            ]
-            .contains(&name.as_str())
-            {
-                "text"
-            } else {
-                "binary"
-            };
-        }
-    };
-    if ext == "md" || ext == "markdown" {
-        "markdown"
-    } else if TEXT_EXTENSIONS.contains(&ext.as_str()) {
-        "text"
+const EXTENSIONLESS_TEXT_FILES: &[&str] = &[
+    "makefile",
+    "dockerfile",
+    "rakefile",
+    "gemfile",
+    "procfile",
+    "brewfile",
+    ".gitignore",
+    ".gitattributes",
+    ".editorconfig",
+    ".env",
+];
+
+fn extensionless_file_kind(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if EXTENSIONLESS_TEXT_FILES.contains(&name.as_str()) {
+        "text".to_string()
     } else {
-        "binary"
+        "binary".to_string()
     }
+}
+
+/// Classify a file extension into "markdown", "text", or "binary".
+pub(crate) fn classify_file_kind(path: &Path) -> String {
+    let Some(extension) = path.extension() else {
+        return extensionless_file_kind(path);
+    };
+    let ext = extension.to_string_lossy().to_lowercase();
+    if ext == "md" || ext == "markdown" {
+        "markdown".to_string()
+    } else if TEXT_EXTENSIONS.contains(&ext.as_str()) {
+        "text".to_string()
+    } else {
+        "binary".to_string()
+    }
+}
+
+fn folder_node(entry: fs::DirEntry, vault_root: &Path) -> Option<FolderNode> {
+    let path = entry.path();
+    if !path.is_dir() {
+        return None;
+    }
+
+    let name = entry.file_name().to_string_lossy().to_string();
+    if is_folder_tree_hidden_dir(&name) {
+        return None;
+    }
+
+    let relative_path = path_identity::vault_relative_path_string(vault_root, &path)
+        .unwrap_or_else(|_| path_identity::normalize_path_for_identity(&path.to_string_lossy()));
+    Some(FolderNode {
+        name,
+        path: relative_path,
+        children: build_folder_tree(&path, vault_root),
+    })
+}
+
+fn build_folder_tree(dir: &Path, vault_root: &Path) -> Vec<FolderNode> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut nodes = entries
+        .flatten()
+        .filter_map(|entry| folder_node(entry, vault_root))
+        .collect::<Vec<_>>();
+    nodes.sort_by_key(|node| node.name.to_lowercase());
+    nodes
 }
 
 use crate::git::GitDates;
@@ -346,11 +400,7 @@ fn lookup_git_dates(
     vault_path: &Path,
     git_dates: &HashMap<String, GitDates>,
 ) -> Option<(u64, u64)> {
-    let rel = path
-        .strip_prefix(vault_path)
-        .ok()?
-        .to_string_lossy()
-        .to_string();
+    let rel = path_identity::vault_relative_path_string(vault_path, path).ok()?;
     git_dates.get(&rel).map(|d| (d.modified_at, d.created_at))
 }
 
@@ -362,7 +412,7 @@ fn try_parse_file(
 ) {
     let dates = lookup_git_dates(path, vault_path, git_dates);
     let result = if is_md_file(path) {
-        parse_md_file(path, dates)
+        parse_md_file_in_vault(path, vault_path, dates)
     } else {
         parse_non_md_file(path, dates)
     };
@@ -370,6 +420,17 @@ fn try_parse_file(
         Ok(vault_entry) => entries.push(vault_entry),
         Err(e) => log::warn!("Skipping file: {}", e),
     }
+}
+
+fn should_visit_vault_entry(entry: &walkdir::DirEntry) -> bool {
+    if !entry.file_type().is_dir() || entry.depth() == 0 {
+        return true;
+    }
+    !is_hidden_dir(&entry.file_name().to_string_lossy())
+}
+
+fn is_visible_vault_file(entry: &walkdir::DirEntry) -> bool {
+    entry.path().is_file() && !entry.file_name().to_string_lossy().starts_with('.')
 }
 
 /// Scan all files in the vault, including subdirectories.
@@ -382,26 +443,9 @@ fn scan_all_files(
     let walker = WalkDir::new(vault_path)
         .follow_links(true)
         .into_iter()
-        .filter_entry(|e| {
-            if e.file_type().is_dir() {
-                let name = e.file_name().to_string_lossy();
-                // Skip the vault root itself (depth 0) — we only filter subdirs
-                if e.depth() == 0 {
-                    return true;
-                }
-                return !is_hidden_dir(&name);
-            }
-            true
-        });
-    for entry in walker.filter_map(|e| e.ok()) {
-        if entry.path().is_file() {
-            // Skip hidden files (starting with '.') — e.g. .gitignore, .DS_Store
-            let fname = entry.file_name().to_string_lossy();
-            if fname.starts_with('.') {
-                continue;
-            }
-            try_parse_file(entry.path(), vault_path, git_dates, entries);
-        }
+        .filter_entry(should_visit_vault_entry);
+    for entry in walker.filter_map(Result::ok).filter(is_visible_vault_file) {
+        try_parse_file(entry.path(), vault_path, git_dates, entries);
     }
 }
 
@@ -444,42 +488,15 @@ pub fn scan_vault_folders(vault_path: &Path) -> Result<Vec<FolderNode>, String> 
     if !vault_path.is_dir() {
         return Err(format!("Not a directory: {}", vault_path.display()));
     }
-    fn build_tree(dir: &Path, vault_root: &Path) -> Vec<FolderNode> {
-        let mut nodes: Vec<FolderNode> = Vec::new();
-        let entries = match fs::read_dir(dir) {
-            Ok(d) => d,
-            Err(_) => return nodes,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if is_folder_tree_hidden_dir(&name) {
-                continue;
-            }
-            let rel_path = path
-                .strip_prefix(vault_root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let children = build_tree(&path, vault_root);
-            nodes.push(FolderNode {
-                name,
-                path: rel_path,
-                children,
-            });
-        }
-        nodes.sort_by_key(|node| node.name.to_lowercase());
-        nodes
-    }
-    Ok(build_tree(vault_path, vault_path))
+    Ok(build_folder_tree(vault_path, vault_path))
 }
 
 #[cfg(test)]
 #[path = "frontmatter_regression_tests.rs"]
 mod frontmatter_regression_tests;
+#[cfg(test)]
+#[path = "golden_vault_fixtures.rs"]
+mod golden_vault_fixtures;
 #[cfg(test)]
 #[path = "modified_dates_tests.rs"]
 mod modified_dates_tests;

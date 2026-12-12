@@ -1,55 +1,13 @@
+import appCommandManifest from '../shared/appCommandManifest.json' with { type: 'json' }
 import type { SidebarFilter } from '../types'
 import { isMac } from '../utils/platform'
+import { isWebBuild } from '../utils/webBuild'
+import { findWebShortcutCommand, webSafeDesktopCommand, webShortcutDisplay } from './webShortcuts'
 import type { ViewMode } from './useViewMode'
 
-export const APP_COMMAND_IDS = {
-  appSettings: 'app-settings',
-  appCheckForUpdates: 'app-check-for-updates',
-  fileNewNote: 'file-new-note',
-  fileNewType: 'file-new-type',
-  fileQuickOpen: 'file-quick-open',
-  fileSave: 'file-save',
-  editFindInNote: 'edit-find-in-note',
-  editReplaceInNote: 'edit-replace-in-note',
-  editFindInVault: 'edit-find-in-vault',
-  editToggleRawEditor: 'edit-toggle-raw-editor',
-  editToggleDiff: 'edit-toggle-diff',
-  viewEditorOnly: 'view-editor-only',
-  viewEditorList: 'view-editor-list',
-  viewAll: 'view-all',
-  viewToggleProperties: 'view-toggle-properties',
-  viewToggleAiChat: 'view-toggle-ai-chat',
-  viewToggleBacklinks: 'view-toggle-backlinks',
-  viewCommandPalette: 'view-command-palette',
-  viewZoomIn: 'view-zoom-in',
-  viewZoomOut: 'view-zoom-out',
-  viewZoomReset: 'view-zoom-reset',
-  viewGoBack: 'view-go-back',
-  viewGoForward: 'view-go-forward',
-  goAllNotes: 'go-all-notes',
-  goArchived: 'go-archived',
-  goChanges: 'go-changes',
-  goInbox: 'go-inbox',
-  noteToggleOrganized: 'note-toggle-organized',
-  noteToggleFavorite: 'note-toggle-favorite',
-  noteArchive: 'note-archive',
-  noteDelete: 'note-delete',
-  noteOpenInNewWindow: 'note-open-in-new-window',
-  noteRestoreDeleted: 'note-restore-deleted',
-  vaultOpen: 'vault-open',
-  vaultRemove: 'vault-remove',
-  vaultRestoreGettingStarted: 'vault-restore-getting-started',
-  vaultAddRemote: 'vault-add-remote',
-  vaultCommitPush: 'vault-commit-push',
-  vaultPull: 'vault-pull',
-  vaultResolveConflicts: 'vault-resolve-conflicts',
-  vaultViewChanges: 'vault-view-changes',
-  vaultInstallMcp: 'vault-install-mcp',
-  vaultReload: 'vault-reload',
-  vaultRepair: 'vault-repair',
-} as const
+type AppCommandKey = keyof typeof appCommandManifest.commands
+type ShortcutEventLike = Pick<KeyboardEvent, 'altKey' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'key' | 'code'>
 
-export type AppCommandId = (typeof APP_COMMAND_IDS)[keyof typeof APP_COMMAND_IDS]
 export type AppCommandShortcutCombo =
   | 'command-or-ctrl'
   | 'command-or-ctrl-shift'
@@ -57,7 +15,6 @@ export type AppCommandShortcutCombo =
 export type AppCommandDeterministicQaMode =
   | 'renderer-shortcut-event'
   | 'native-menu-command'
-type ShortcutEventLike = Pick<KeyboardEvent, 'altKey' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'key' | 'code'>
 
 export interface AppCommandDeterministicQaDefinition {
   preferredMode: AppCommandDeterministicQaMode
@@ -68,6 +25,14 @@ export interface AppCommandDeterministicQaDefinition {
 
 export interface AppCommandShortcutEventOptions {
   preferControl?: boolean
+}
+
+interface AppCommandShortcutAlternateEvent {
+  key: string
+  altKey: boolean
+  ctrlKey: boolean
+  metaKey: boolean
+  shiftKey: boolean
 }
 
 export type AppCommandShortcutEventInit = Pick<
@@ -83,12 +48,17 @@ type SimpleHandlerKey =
   | 'onQuickOpen'
   | 'onSave'
   | 'onFindInNote'
+  | 'onUndo'
+  | 'onRedo'
   | 'onReplaceInNote'
+  | 'onPastePlainText'
   | 'onSearch'
   | 'onToggleRawEditor'
   | 'onToggleDiff'
   | 'onToggleInspector'
   | 'onToggleAIChat'
+  | 'onToggleTableOfContents'
+  | 'onExportNoteAsPdf'
   | 'onCommandPalette'
   | 'onZoomIn'
   | 'onZoomOut'
@@ -127,6 +97,20 @@ interface AppCommandShortcutDefinition {
   aliases?: string[]
   code?: string
   display: string
+  macosAlternateEvents?: AppCommandShortcutAlternateEvent[]
+}
+
+interface AppCommandManifestShortcutDefinition extends AppCommandShortcutDefinition {
+  accelerator: string
+  requiresManualNativeAcceleratorQa?: boolean
+}
+
+interface AppCommandManifestDefinition {
+  id: string
+  route: AppCommandRoute
+  menuOwned: boolean
+  shortcut?: AppCommandManifestShortcutDefinition
+  preferredShortcutQaMode?: AppCommandDeterministicQaMode
 }
 
 export interface AppCommandDefinition {
@@ -136,235 +120,260 @@ export interface AppCommandDefinition {
   preferredShortcutQaMode?: AppCommandDeterministicQaMode
 }
 
-export const APP_COMMAND_DEFINITIONS: Record<AppCommandId, AppCommandDefinition> = {
-  [APP_COMMAND_IDS.appSettings]: {
-    route: { kind: 'handler', handler: 'onOpenSettings' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: ',', display: '⌘,' },
-  },
-  [APP_COMMAND_IDS.appCheckForUpdates]: {
-    route: { kind: 'handler', handler: 'onCheckForUpdates' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.fileNewNote]: {
-    route: { kind: 'handler', handler: 'onCreateNote' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: 'n', code: 'KeyN', display: '⌘N' },
-  },
-  [APP_COMMAND_IDS.fileNewType]: {
-    route: { kind: 'handler', handler: 'onCreateType' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.fileQuickOpen]: {
-    route: { kind: 'handler', handler: 'onQuickOpen' },
-    menuOwned: true,
-    shortcut: {
-      combo: 'command-or-ctrl',
-      key: 'p',
-      aliases: ['o'],
-      code: 'KeyP',
-      display: '⌘P / ⌘O',
-    },
-  },
-  [APP_COMMAND_IDS.fileSave]: {
-    route: { kind: 'handler', handler: 'onSave' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: 's', code: 'KeyS', display: '⌘S' },
-  },
-  [APP_COMMAND_IDS.editFindInNote]: {
-    route: { kind: 'handler', handler: 'onFindInNote' },
-    menuOwned: true,
-    preferredShortcutQaMode: 'renderer-shortcut-event',
-    shortcut: { combo: 'command-or-ctrl', key: 'f', code: 'KeyF', display: '⌘F' },
-  },
-  [APP_COMMAND_IDS.editReplaceInNote]: {
-    route: { kind: 'handler', handler: 'onReplaceInNote' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.editFindInVault]: {
-    route: { kind: 'handler', handler: 'onSearch' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl-shift', key: 'f', code: 'KeyF', display: '⌘⇧F' },
-  },
-  [APP_COMMAND_IDS.editToggleRawEditor]: {
-    route: { kind: 'handler', handler: 'onToggleRawEditor' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: '\\', display: '⌘\\' },
-  },
-  [APP_COMMAND_IDS.editToggleDiff]: {
-    route: { kind: 'handler', handler: 'onToggleDiff' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.viewEditorOnly]: {
-    route: { kind: 'view-mode', value: 'editor-only' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: '1', display: '⌘1' },
-  },
-  [APP_COMMAND_IDS.viewEditorList]: {
-    route: { kind: 'view-mode', value: 'editor-list' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: '2', display: '⌘2' },
-  },
-  [APP_COMMAND_IDS.viewAll]: {
-    route: { kind: 'view-mode', value: 'all' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: '3', display: '⌘3' },
-  },
-  [APP_COMMAND_IDS.viewToggleProperties]: {
-    route: { kind: 'handler', handler: 'onToggleInspector' },
-    menuOwned: true,
-    preferredShortcutQaMode: 'renderer-shortcut-event',
-    shortcut: { combo: 'command-or-ctrl-shift', key: 'i', code: 'KeyI', display: '⌘⇧I' },
-  },
-  [APP_COMMAND_IDS.viewToggleAiChat]: {
-    route: { kind: 'handler', handler: 'onToggleAIChat' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl-shift', key: 'l', code: 'KeyL', display: '⌘⇧L' },
-  },
-  [APP_COMMAND_IDS.viewToggleBacklinks]: {
-    route: { kind: 'handler', handler: 'onToggleInspector' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.viewCommandPalette]: {
-    route: { kind: 'handler', handler: 'onCommandPalette' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: 'k', code: 'KeyK', display: '⌘K' },
-  },
-  [APP_COMMAND_IDS.viewZoomIn]: {
-    route: { kind: 'handler', handler: 'onZoomIn' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: '=', aliases: ['+'], display: '⌘=' },
-  },
-  [APP_COMMAND_IDS.viewZoomOut]: {
-    route: { kind: 'handler', handler: 'onZoomOut' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: '-', display: '⌘-' },
-  },
-  [APP_COMMAND_IDS.viewZoomReset]: {
-    route: { kind: 'handler', handler: 'onZoomReset' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: '0', display: '⌘0' },
-  },
-  [APP_COMMAND_IDS.viewGoBack]: {
-    route: { kind: 'handler', handler: 'onGoBack' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: 'ArrowLeft', code: 'ArrowLeft', display: '⌘←' },
-  },
-  [APP_COMMAND_IDS.viewGoForward]: {
-    route: { kind: 'handler', handler: 'onGoForward' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: 'ArrowRight', code: 'ArrowRight', display: '⌘→' },
-  },
-  [APP_COMMAND_IDS.goAllNotes]: {
-    route: { kind: 'filter', value: 'all' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.goArchived]: {
-    route: { kind: 'filter', value: 'archived' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.goChanges]: {
-    route: { kind: 'filter', value: 'changes' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.goInbox]: {
-    route: { kind: 'filter', value: 'inbox' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.noteToggleOrganized]: {
-    route: { kind: 'active-tab-handler', handler: 'onToggleOrganized' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: 'e', code: 'KeyE', display: '⌘E' },
-  },
-  [APP_COMMAND_IDS.noteToggleFavorite]: {
-    route: { kind: 'active-tab-handler', handler: 'onToggleFavorite' },
-    menuOwned: false,
-    shortcut: { combo: 'command-or-ctrl', key: 'd', code: 'KeyD', display: '⌘D' },
-  },
-  [APP_COMMAND_IDS.noteArchive]: {
-    route: { kind: 'active-tab-handler', handler: 'onArchiveNote' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.noteDelete]: {
-    route: { kind: 'active-tab-handler', handler: 'onDeleteNote' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl', key: 'Backspace', aliases: ['Delete'], display: '⌘⌫' },
-  },
-  [APP_COMMAND_IDS.noteOpenInNewWindow]: {
-    route: { kind: 'handler', handler: 'onOpenInNewWindow' },
-    menuOwned: true,
-    shortcut: { combo: 'command-or-ctrl-shift', key: 'o', code: 'KeyO', display: '⌘⇧O' },
-  },
-  [APP_COMMAND_IDS.noteRestoreDeleted]: {
-    route: { kind: 'handler', handler: 'onRestoreDeletedNote' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.vaultOpen]: {
-    route: { kind: 'handler', handler: 'onOpenVault' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.vaultRemove]: {
-    route: { kind: 'handler', handler: 'onRemoveActiveVault' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.vaultRestoreGettingStarted]: {
-    route: { kind: 'handler', handler: 'onRestoreGettingStarted' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.vaultAddRemote]: {
-    route: { kind: 'handler', handler: 'onAddRemote' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.vaultCommitPush]: {
-    route: { kind: 'handler', handler: 'onCommitPush' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.vaultPull]: {
-    route: { kind: 'handler', handler: 'onPull' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.vaultResolveConflicts]: {
-    route: { kind: 'handler', handler: 'onResolveConflicts' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.vaultViewChanges]: {
-    route: { kind: 'handler', handler: 'onViewChanges' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.vaultInstallMcp]: {
-    route: { kind: 'handler', handler: 'onInstallMcp' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.vaultReload]: {
-    route: { kind: 'handler', handler: 'onReloadVault' },
-    menuOwned: true,
-  },
-  [APP_COMMAND_IDS.vaultRepair]: {
-    route: { kind: 'handler', handler: 'onRepairVault' },
-    menuOwned: true,
-  },
+type PlatformLabel = string | {
+  macos?: string
+  windows?: string
+  linux?: string
+  default: string
 }
+
+type AppCommandMenuManifestItem =
+  | { kind: 'separator' }
+  | {
+      kind: 'command'
+      command: AppCommandKey
+      id?: string
+      label: PlatformLabel
+      accelerator?: string | null
+      enabled?: boolean
+    }
+  | {
+      kind: 'menu-event'
+      id: string
+      label: PlatformLabel
+      accelerator?: string | null
+      enabled?: boolean
+    }
+
+interface AppCommandMenuManifestSection {
+  label: string
+  items: AppCommandMenuManifestItem[]
+}
+
+export type AppCommandMenuItem =
+  | { kind: 'separator' }
+  | {
+      kind: 'command'
+      commandId: string
+      menuItemId: string
+      label: string
+      shortcut?: string
+      enabled?: boolean
+    }
+
+type AppCommandMenuStateGroupReference =
+  | { command: AppCommandKey }
+  | { id: string }
+
+type AppCommandMenuStateGroupName = keyof typeof appCommandManifest.menuStateGroups
+
+const APP_COMMAND_MANIFEST_COMMANDS = appCommandManifest.commands as Record<AppCommandKey, AppCommandManifestDefinition>
+const APP_COMMAND_MANIFEST_MENUS = appCommandManifest.menus as AppCommandMenuManifestSection[]
+const APP_COMMAND_MANIFEST_APP_MENU = appCommandManifest.appMenu as AppCommandMenuManifestItem[]
+const APP_COMMAND_MANIFEST_STATE_GROUPS = appCommandManifest.menuStateGroups as Record<
+  AppCommandMenuStateGroupName,
+  AppCommandMenuStateGroupReference[]
+>
+
+const MENU_LABEL_KEYS = {
+  File: 'menu.file',
+  Edit: 'menu.edit',
+  View: 'menu.view',
+  Go: 'menu.go',
+  Note: 'menu.note',
+  Vault: 'menu.vault',
+  Window: 'menu.window',
+  'New Note': 'command.note.newNote',
+  'New Type': 'command.note.newType',
+  'Quick Open': 'menu.file.quickOpen',
+  'Quick Open (Cmd+O)': 'menu.file.quickOpenCmdO',
+  'Quick Open (Ctrl+O)': 'menu.file.quickOpenCtrlO',
+  Save: 'menu.file.save',
+  Undo: 'command.note.undo',
+  Redo: 'command.note.redo',
+  'Paste without Formatting': 'menu.edit.pasteWithoutFormatting',
+  'Find in Note': 'command.note.findInNote',
+  'Replace in Note': 'command.note.replaceInNote',
+  'Find in Vault': 'menu.edit.findInVault',
+  'Toggle Note List Search': 'menu.edit.toggleNoteListSearch',
+  'Toggle Diff Mode': 'command.view.toggleDiff',
+  'Editor Only': 'command.view.editorOnly',
+  'Editor + Notes': 'command.view.editorNoteList',
+  'All Panels': 'menu.view.allPanels',
+  'Toggle Properties Panel': 'command.view.toggleProperties',
+  'Toggle AI Panel': 'command.view.toggleAiPanel',
+  'Zoom In': 'menu.view.zoomIn',
+  'Zoom Out': 'menu.view.zoomOut',
+  'Actual Size': 'menu.view.actualSize',
+  'Command Palette': 'menu.view.commandPalette',
+  'All Notes': 'menu.go.allNotes',
+  Archived: 'menu.go.archived',
+  Changes: 'menu.go.changes',
+  Inbox: 'menu.go.inbox',
+  'Go Back': 'command.navigation.goBack',
+  'Go Forward': 'command.navigation.goForward',
+  'Toggle Organized': 'menu.note.toggleOrganized',
+  'Archive Note': 'command.note.archiveNote',
+  'Delete Note': 'command.note.deleteNote',
+  'Restore Deleted Note': 'command.note.restoreDeleted',
+  'Open in New Window': 'command.note.openNewWindow',
+  'Export Note as PDF': 'command.note.exportPdf',
+  'Toggle Raw Editor': 'command.view.toggleRaw',
+  'Toggle Table of Contents': 'menu.note.toggleTableOfContents',
+  'Toggle Backlinks': 'command.view.toggleBacklinks',
+  'Open Vault…': 'command.settings.openVault',
+  'Remove Vault from List': 'command.settings.removeVault',
+  'Restore Getting Started': 'command.settings.restoreGettingStarted',
+  'Add Remote…': 'menu.vault.addRemote',
+  'Commit & Push': 'command.git.commitPush',
+  'Pull from Remote': 'command.git.pull',
+  'Resolve Conflicts': 'command.git.resolveConflicts',
+  'View Pending Changes': 'command.git.viewChanges',
+  'Reload Vault': 'command.settings.reloadVault',
+  'Repair Vault': 'command.settings.repairVault',
+  'Set Up External AI Tools…': 'command.settings.setupExternalAi',
+} as const
+
+export type AppCommandMenuLabelKey = (typeof MENU_LABEL_KEYS)[keyof typeof MENU_LABEL_KEYS]
+const MENU_LABEL_KEY_BY_LABEL = new Map<string, AppCommandMenuLabelKey>(Object.entries(MENU_LABEL_KEYS))
+export type AppCommandMenuTranslator = (key: AppCommandMenuLabelKey) => string
+
+export const APP_COMMAND_IDS = Object.fromEntries(
+  Object.entries(APP_COMMAND_MANIFEST_COMMANDS).map(([key, command]) => [key, command.id]),
+) as { readonly [K in AppCommandKey]: string }
+
+export type AppCommandId = (typeof APP_COMMAND_IDS)[AppCommandKey]
 
 const APP_COMMAND_SET = new Set<string>(Object.values(APP_COMMAND_IDS))
 
+function toShortcutDefinition(
+  shortcut: AppCommandManifestShortcutDefinition | undefined,
+): AppCommandShortcutDefinition | undefined {
+  if (!shortcut) return undefined
+
+  return {
+    combo: shortcut.combo,
+    key: shortcut.key,
+    aliases: shortcut.aliases,
+    code: shortcut.code,
+    display: shortcut.display,
+    macosAlternateEvents: shortcut.macosAlternateEvents,
+  }
+}
+
+export const APP_COMMAND_DEFINITIONS = Object.fromEntries(
+  Object.values(APP_COMMAND_MANIFEST_COMMANDS).map((command) => [
+    command.id,
+    {
+      route: command.route,
+      menuOwned: command.menuOwned,
+      shortcut: toShortcutDefinition(command.shortcut),
+      preferredShortcutQaMode: command.preferredShortcutQaMode,
+    },
+  ]),
+) as Record<AppCommandId, AppCommandDefinition>
+
+function resolvePlatformLabel(label: PlatformLabel): string {
+  if (typeof label === 'string') return label
+  if (isMac() && label.macos) return label.macos
+  return label.default
+}
+
+function localizeMenuLabel(label: string, t: AppCommandMenuTranslator | undefined): string {
+  const key = MENU_LABEL_KEY_BY_LABEL.get(label)
+  if (!key) return label
+  if (!t) return label
+  return t(key)
+}
+
+function formatAcceleratorDisplay(accelerator: string): string {
+  const commandPrefix = isMac() ? '⌘' : 'Ctrl+'
+  const commandShiftPrefix = isMac() ? '⌘⇧' : 'Ctrl+Shift+'
+
+  return accelerator
+    .replaceAll('CmdOrCtrl+Shift+', commandShiftPrefix)
+    .replaceAll('CmdOrCtrl+', commandPrefix)
+    .replaceAll('Backspace', isMac() ? '⌫' : 'Backspace')
+    .replaceAll('Delete', isMac() ? '⌦' : 'Delete')
+    .replaceAll('Left', isMac() ? '←' : 'Left')
+    .replaceAll('Right', isMac() ? '→' : 'Right')
+    .replaceAll('Enter', isMac() ? '↵' : 'Enter')
+}
+
+function menuShortcutForCommand(
+  item: Extract<AppCommandMenuManifestItem, { kind: 'command' }>,
+  command: AppCommandManifestDefinition,
+): string | undefined {
+  if (typeof item.accelerator === 'string') return formatAcceleratorDisplay(item.accelerator)
+  if (command.shortcut) return formatShortcutDisplay(command.shortcut)
+  return undefined
+}
+
+function toMenuItem(item: AppCommandMenuManifestItem, t?: AppCommandMenuTranslator): AppCommandMenuItem {
+  if (item.kind === 'separator') return { kind: 'separator' }
+
+  if (item.kind === 'menu-event') {
+    const label = resolvePlatformLabel(item.label)
+    return {
+      kind: 'command',
+      commandId: item.id,
+      menuItemId: item.id,
+      label: localizeMenuLabel(label, t),
+      shortcut: typeof item.accelerator === 'string'
+        ? formatAcceleratorDisplay(item.accelerator)
+        : undefined,
+      enabled: item.enabled,
+    }
+  }
+
+  const command = Reflect.get(APP_COMMAND_MANIFEST_COMMANDS, item.command) as AppCommandManifestDefinition
+  const label = resolvePlatformLabel(item.label)
+  return {
+    kind: 'command',
+    commandId: command.id,
+    menuItemId: item.id ?? command.id,
+    label: localizeMenuLabel(label, t),
+    shortcut: menuShortcutForCommand(item, command),
+    enabled: item.enabled,
+  }
+}
+
+function menuCommandIds(items: AppCommandMenuItem[]): string[] {
+  return items.flatMap(item => item.kind === 'command' ? [item.commandId] : [])
+}
+
+export function getAppCommandMenuSections(t?: AppCommandMenuTranslator) {
+  return APP_COMMAND_MANIFEST_MENUS.map(section => ({
+    label: localizeMenuLabel(section.label, t),
+    items: section.items.map(item => toMenuItem(item, t)),
+  }))
+}
+
+export const APP_COMMAND_MENU_SECTIONS = getAppCommandMenuSections()
+
+const APP_COMMAND_APP_MENU_ITEMS = APP_COMMAND_MANIFEST_APP_MENU.map(item => toMenuItem(item))
+
+export const APP_COMMAND_MENU_STATE_GROUPS = Object.fromEntries(
+  Object.entries(APP_COMMAND_MANIFEST_STATE_GROUPS).map(([name, references]) => [
+    name,
+    references.map(reference => 'command' in reference
+      ? (Reflect.get(APP_COMMAND_MANIFEST_COMMANDS, reference.command) as AppCommandManifestDefinition).id
+      : reference.id),
+  ]),
+) as Record<AppCommandMenuStateGroupName, string[]>
+
 const NATIVE_MENU_COMMAND_SET = new Set<string>(
-  (Object.entries(APP_COMMAND_DEFINITIONS) as Array<[AppCommandId, AppCommandDefinition]>)
-    .filter(([, definition]) => definition.menuOwned)
-    .map(([id]) => id),
+  [
+    ...APP_COMMAND_MENU_SECTIONS.flatMap(section => menuCommandIds(section.items)),
+    ...menuCommandIds(APP_COMMAND_APP_MENU_ITEMS),
+  ].filter(id => APP_COMMAND_SET.has(id)),
 )
 
-const MANUAL_NATIVE_ACCELERATOR_QA_COMMAND_SET = new Set<AppCommandId>([
-  APP_COMMAND_IDS.appSettings,
-  APP_COMMAND_IDS.fileNewNote,
-  APP_COMMAND_IDS.fileQuickOpen,
-  APP_COMMAND_IDS.fileSave,
-  APP_COMMAND_IDS.editFindInNote,
-  APP_COMMAND_IDS.editFindInVault,
-  APP_COMMAND_IDS.viewToggleAiChat,
-  APP_COMMAND_IDS.viewCommandPalette,
-  APP_COMMAND_IDS.noteToggleOrganized,
-  APP_COMMAND_IDS.noteToggleFavorite,
-])
+const MANUAL_NATIVE_ACCELERATOR_QA_COMMAND_SET = new Set<AppCommandId>(
+  Object.values(APP_COMMAND_MANIFEST_COMMANDS)
+    .filter(command => command.shortcut?.requiresManualNativeAcceleratorQa)
+    .map(command => command.id),
+)
 
 const shortcutKeyMaps = {
   'command-or-ctrl': new Map<string, AppCommandId>(),
@@ -378,26 +387,51 @@ const shortcutCodeMaps = {
   'command-shift': new Map<string, AppCommandId>(),
 } satisfies Record<AppCommandShortcutCombo, Map<string, AppCommandId>>
 
+const macosAlternateShortcutMap = new Map<string, AppCommandId>()
+
 const COMMAND_ONLY_COMBOS: readonly AppCommandShortcutCombo[] = ['command-or-ctrl']
 const COMMAND_SHIFT_COMBOS: readonly AppCommandShortcutCombo[] = ['command-shift', 'command-or-ctrl-shift']
 const COMMAND_OR_CTRL_SHIFT_COMBOS: readonly AppCommandShortcutCombo[] = ['command-or-ctrl-shift']
 const NO_SHORTCUT_COMBOS: readonly AppCommandShortcutCombo[] = []
 
 function normalizeShortcutKey(key: string): string {
-  return key.length === 1 ? key.toLowerCase() : key
+  if (key.length === 1) return key.toLowerCase()
+  return key
 }
 
-for (const [id, definition] of Object.entries(APP_COMMAND_DEFINITIONS) as Array<[AppCommandId, AppCommandDefinition]>) {
-  const shortcut = definition.shortcut
-  if (!shortcut) continue
-  shortcutKeyMaps[shortcut.combo].set(normalizeShortcutKey(shortcut.key), id)
+function alternateShortcutSignature(event: AppCommandShortcutAlternateEvent): string {
+  return [event.altKey, event.ctrlKey, event.metaKey, event.shiftKey, normalizeShortcutKey(event.key)].join(':')
+}
+
+function isPlatformRedoAlternate(event: ShortcutEventLike): boolean {
+  const signature = `${isMac()}:${event.altKey}:${event.ctrlKey}:${event.metaKey}:${event.shiftKey}:${normalizeShortcutKey(event.key)}`
+  return signature === 'false:false:true:false:false:y'
+}
+
+function registerShortcutDefinition(id: AppCommandId, shortcut: AppCommandShortcutDefinition): void {
+  const shortcutKeyMap = Reflect.get(shortcutKeyMaps, shortcut.combo) as Map<string, AppCommandId>
+  shortcutKeyMap.set(normalizeShortcutKey(shortcut.key), id)
   for (const alias of shortcut.aliases ?? []) {
-    shortcutKeyMaps[shortcut.combo].set(normalizeShortcutKey(alias), id)
+    shortcutKeyMap.set(normalizeShortcutKey(alias), id)
   }
   if (shortcut.code) {
-    shortcutCodeMaps[shortcut.combo].set(shortcut.code, id)
+    const shortcutCodeMap = Reflect.get(shortcutCodeMaps, shortcut.combo) as Map<string, AppCommandId>
+    shortcutCodeMap.set(shortcut.code, id)
+  }
+  for (const event of shortcut.macosAlternateEvents ?? []) {
+    macosAlternateShortcutMap.set(alternateShortcutSignature(event), id)
   }
 }
+
+function registerShortcutDefinitions(): void {
+  for (const [id, definition] of Object.entries(APP_COMMAND_DEFINITIONS) as Array<[AppCommandId, AppCommandDefinition]>) {
+    if (definition.shortcut) {
+      registerShortcutDefinition(id, definition.shortcut)
+    }
+  }
+}
+
+registerShortcutDefinitions()
 
 export function isAppCommandId(value: string): value is AppCommandId {
   return APP_COMMAND_SET.has(value)
@@ -410,7 +444,7 @@ export function isNativeMenuCommandId(value: string): value is AppCommandId {
 export function getDeterministicShortcutQaDefinition(
   id: AppCommandId,
 ): AppCommandDeterministicQaDefinition | null {
-  const definition = APP_COMMAND_DEFINITIONS[id]
+  const definition = Reflect.get(APP_COMMAND_DEFINITIONS, id) as AppCommandDefinition
   if (!definition.shortcut) return null
 
   return {
@@ -427,7 +461,7 @@ export function getShortcutEventInit(
   id: AppCommandId,
   options: AppCommandShortcutEventOptions = {},
 ): AppCommandShortcutEventInit | null {
-  const shortcut = APP_COMMAND_DEFINITIONS[id].shortcut
+  const shortcut = (Reflect.get(APP_COMMAND_DEFINITIONS, id) as AppCommandDefinition).shortcut
   if (!shortcut) return null
 
   const useControl = options.preferControl ?? false
@@ -444,17 +478,29 @@ export function getShortcutEventInit(
   }
 }
 
-export function shortcutCombosForEvent({
-  altKey,
-  ctrlKey,
-  metaKey,
-  shiftKey,
-}: Pick<ShortcutEventLike, 'altKey' | 'ctrlKey' | 'metaKey' | 'shiftKey'>): readonly AppCommandShortcutCombo[] {
-  if (altKey || (!metaKey && !ctrlKey)) return NO_SHORTCUT_COMBOS
-  if (isMac() && ctrlKey) return NO_SHORTCUT_COMBOS
-  if (shiftKey) {
-    return metaKey && !ctrlKey ? COMMAND_SHIFT_COMBOS : COMMAND_OR_CTRL_SHIFT_COMBOS
+interface ShortcutModifierState {
+  altKey: boolean
+  ctrlKey: boolean
+  metaKey: boolean
+  shiftKey: boolean
+}
+
+function shiftedShortcutCombos(metaKey: boolean, ctrlKey: boolean): readonly AppCommandShortcutCombo[] {
+  if (!metaKey) return COMMAND_OR_CTRL_SHIFT_COMBOS
+  if (ctrlKey) return COMMAND_OR_CTRL_SHIFT_COMBOS
+  return COMMAND_SHIFT_COMBOS
+}
+
+export function shortcutCombosForEvent(event: ShortcutModifierState): readonly AppCommandShortcutCombo[] {
+  const { altKey, ctrlKey, metaKey, shiftKey } = event
+  if (altKey) return NO_SHORTCUT_COMBOS
+  if (!metaKey) {
+    if (!ctrlKey) return NO_SHORTCUT_COMBOS
   }
+  if (isMac()) {
+    if (ctrlKey) return NO_SHORTCUT_COMBOS
+  }
+  if (shiftKey) return shiftedShortcutCombos(metaKey, ctrlKey)
   return COMMAND_ONLY_COMBOS
 }
 
@@ -463,19 +509,41 @@ export function findShortcutCommandId(
   key: string,
   code?: string,
 ): AppCommandId | null {
+  const keyMatch = (Reflect.get(shortcutKeyMaps, combo) as Map<string, AppCommandId>).get(normalizeShortcutKey(key))
+  if (keyMatch) return keyMatch
+
   if (code) {
-    const codeMatch = shortcutCodeMaps[combo].get(code)
+    const codeMatch = (Reflect.get(shortcutCodeMaps, combo) as Map<string, AppCommandId>).get(code)
     if (codeMatch) return codeMatch
   }
-  return shortcutKeyMaps[combo].get(normalizeShortcutKey(key)) ?? null
+
+  return null
 }
 
-export function findShortcutCommandIdForEvent(event: ShortcutEventLike): AppCommandId | null {
+function findDesktopShortcutCommandIdForEvent(event: ShortcutEventLike): AppCommandId | null {
+  if (isPlatformRedoAlternate(event)) return APP_COMMAND_IDS.editRedo
+
+  if (isMac()) {
+    const alternateCommandId = macosAlternateShortcutMap.get(alternateShortcutSignature(event))
+    if (alternateCommandId) return alternateCommandId
+  }
+
   for (const combo of shortcutCombosForEvent(event)) {
     const commandId = findShortcutCommandId(combo, event.key, event.code)
     if (commandId) return commandId
   }
   return null
+}
+
+/** The web build leaves browser-owned shortcuts to the browser and adds ⌥⌘ ones (TOL-194). */
+function findWebShortcutCommandIdForEvent(event: ShortcutEventLike): AppCommandId | null {
+  const webCommand = findWebShortcutCommand(event, isMac())
+  if (webCommand !== null && isAppCommandId(webCommand)) return webCommand
+  return webSafeDesktopCommand(findDesktopShortcutCommandIdForEvent(event))
+}
+
+export function findShortcutCommandIdForEvent(event: ShortcutEventLike): AppCommandId | null {
+  return isWebBuild() ? findWebShortcutCommandIdForEvent(event) : findDesktopShortcutCommandIdForEvent(event)
 }
 
 export function formatShortcutDisplay(
@@ -494,6 +562,7 @@ export function formatShortcutDisplay(
 }
 
 export function getAppCommandShortcutDisplay(id: AppCommandId): string | undefined {
-  const shortcut = APP_COMMAND_DEFINITIONS[id].shortcut
-  return shortcut ? formatShortcutDisplay(shortcut) : undefined
+  const shortcut = (Reflect.get(APP_COMMAND_DEFINITIONS, id) as AppCommandDefinition).shortcut
+  const display = shortcut ? formatShortcutDisplay(shortcut) : undefined
+  return isWebBuild() ? webShortcutDisplay(id, display, isMac()) : display
 }

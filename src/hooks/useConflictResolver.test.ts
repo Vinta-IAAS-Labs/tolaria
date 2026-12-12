@@ -43,31 +43,37 @@ describe('useConflictResolver', () => {
     expect(result.current.allResolved).toBe(false)
   })
 
-  it('resolves a file with ours strategy', async () => {
+  it.each([
+    { file: 'note.md', index: 0, strategy: 'ours' as const },
+    { file: 'plan.md', index: 1, strategy: 'theirs' as const },
+  ])('resolves a file with $strategy strategy', async ({ file, index, strategy }) => {
     const { result } = renderResolver()
 
     await act(async () => {
-      await result.current.resolveFile('note.md', 'ours')
+      await result.current.resolveFile(file, strategy)
     })
 
     expect(mockInvokeFn).toHaveBeenCalledWith('git_resolve_conflict', {
-      vaultPath: '/vault', file: 'note.md', strategy: 'ours',
+      vaultPath: '/vault', file, strategy,
     })
-    expect(result.current.fileStates[0].resolution).toBe('ours')
-    expect(result.current.allResolved).toBe(false) // plan.md still unresolved
+    expect(result.current.fileStates[index].resolution).toBe(strategy)
   })
 
-  it('resolves a file with theirs strategy', async () => {
-    const { result } = renderResolver()
+  it('ignores a previous repository result after opening a new conflict dialog', async () => {
+    let finishResolution = () => {}
+    const resolution = new Promise<void>((resolve) => { finishResolution = resolve })
+    mockInvokeFn.mockReturnValueOnce(resolution)
+    const { result } = renderResolver(['note.md'])
 
-    await act(async () => {
-      await result.current.resolveFile('plan.md', 'theirs')
-    })
+    act(() => { void result.current.resolveFile('note.md', 'ours') })
+    act(() => { result.current.initFiles(['note.md'], '/other-vault') })
+    await act(async () => { finishResolution(); await resolution })
 
-    expect(mockInvokeFn).toHaveBeenCalledWith('git_resolve_conflict', {
-      vaultPath: '/vault', file: 'plan.md', strategy: 'theirs',
+    expect(result.current.fileStates[0].resolution).toBeNull()
+    await act(async () => { await result.current.resolveFile('note.md', 'theirs') })
+    expect(mockInvokeFn).toHaveBeenLastCalledWith('git_resolve_conflict', {
+      vaultPath: '/other-vault', file: 'note.md', strategy: 'theirs',
     })
-    expect(result.current.fileStates[1].resolution).toBe('theirs')
   })
 
   it('marks allResolved when all files are resolved', async () => {

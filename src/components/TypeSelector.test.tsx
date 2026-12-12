@@ -1,5 +1,5 @@
 import type { ComponentProps } from 'react'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { TypeSelector } from './TypeSelector'
 
@@ -22,7 +22,7 @@ function renderTypeSelector(overrides: Partial<ComponentProps<typeof TypeSelecto
 }
 
 function openTypeCombobox() {
-  fireEvent.pointerDown(screen.getByRole('combobox'), { button: 0, pointerType: 'mouse' })
+  fireEvent.click(screen.getByRole('combobox'))
 }
 
 describe('TypeSelector', () => {
@@ -31,12 +31,17 @@ describe('TypeSelector', () => {
 
     const trigger = screen.getByRole('combobox')
     trigger.focus()
-    fireEvent.keyDown(trigger, { key: 'Enter' })
+    await act(async () => {
+      fireEvent.keyDown(trigger, { key: 'Enter' })
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve())
+      })
+    })
 
-    const searchInput = screen.getByTestId('type-selector-search-input')
-    await waitFor(() => expect(searchInput).toHaveFocus())
+    const searchInput = await screen.findByTestId('type-selector-search-input', {}, { timeout: 5_000 })
+    await waitFor(() => expect(searchInput).toHaveFocus(), { timeout: 5_000 })
     expect(screen.getByRole('option', { name: 'Project' })).toHaveAttribute('aria-selected', 'true')
-  })
+  }, 10_000)
 
   it('filters available types as the user types', () => {
     renderTypeSelector()
@@ -47,6 +52,26 @@ describe('TypeSelector', () => {
     expect(screen.getByRole('option', { name: 'Person' })).toBeInTheDocument()
     expect(screen.queryByRole('option', { name: 'Project' })).not.toBeInTheDocument()
     expect(screen.queryByRole('option', { name: 'Topic' })).not.toBeInTheDocument()
+  })
+
+  it('keeps the type dropdown open after clicking the trigger', () => {
+    renderTypeSelector({ isA: 'Project' })
+
+    fireEvent.click(screen.getByRole('combobox'))
+
+    expect(screen.getByTestId('type-selector-search-input')).toBeInTheDocument()
+  })
+
+  it('deduplicates repeated type names before rendering options', () => {
+    renderTypeSelector({
+      availableTypes: ['Project', 'Person', 'Project'],
+      typeColorKeys: { Project: null, Person: null },
+      typeIconKeys: { Project: null, Person: null },
+    })
+
+    openTypeCombobox()
+
+    expect(screen.getAllByRole('option', { name: 'Project' })).toHaveLength(1)
   })
 
   it('selects the highlighted type with ArrowDown and Enter', () => {

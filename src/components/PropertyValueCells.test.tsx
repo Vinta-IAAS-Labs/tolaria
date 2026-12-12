@@ -8,7 +8,7 @@ const { createDropdownModule, createPrimarySecondaryActions } = vi.hoisted(() =>
   ) => (
     <div data-testid={containerTestId}>
       {actions.map(({ testId, label, onClick }) => (
-        <button key={testId} data-testid={testId} onClick={onClick}>
+        <button type="button" key={testId} data-testid={testId} onClick={onClick}>
           {label}
         </button>
       ))}
@@ -38,7 +38,7 @@ const { createDropdownModule, createPrimarySecondaryActions } = vi.hoisted(() =>
 
 vi.mock('./EditableValue', () => ({
   EditableValue: ({ value, onSave }: { value: string; onSave: (value: string) => void }) => (
-    <button data-testid="editable-value" onClick={() => onSave(`${value}-saved`)}>
+    <button type="button" data-testid="editable-value" onClick={() => onSave(`${value}-saved`)}>
       {value}
     </button>
   ),
@@ -51,12 +51,12 @@ vi.mock('./EditableValue', () => ({
     label: string
     onSave: (items: string[]) => void
   }) => (
-    <button data-testid="tag-pill-list" onClick={() => onSave([...items, 'gamma'])}>
+    <button type="button" data-testid="tag-pill-list" onClick={() => onSave([...items, 'gamma'])}>
       {label}:{items.join(',')}
     </button>
   ),
   UrlValue: ({ value, onSave }: { value: string; onSave: (value: string) => void }) => (
-    <button data-testid="url-value" onClick={() => onSave('https://saved.example')}>
+    <button type="button" data-testid="url-value" onClick={() => onSave('https://saved.example')}>
       {value}
     </button>
   ),
@@ -80,7 +80,7 @@ vi.mock('./TagsDropdown', () =>
 
 vi.mock('./ColorInput', () => ({
   ColorEditableValue: ({ value, onSave }: { value: string; onSave: (value: string) => void }) => (
-    <button data-testid="color-value" onClick={() => onSave('#00ff00')}>
+    <button type="button" data-testid="color-value" onClick={() => onSave('#00ff00')}>
       {value}
     </button>
   ),
@@ -88,7 +88,7 @@ vi.mock('./ColorInput', () => ({
 
 vi.mock('./IconEditableValue', () => ({
   IconEditableValue: ({ value, onSave }: { value: string; onSave: (value: string) => void }) => (
-    <button data-testid="icon-value" onClick={() => onSave('sparkles')}>
+    <button type="button" data-testid="icon-value" onClick={() => onSave('sparkles')}>
       {value}
     </button>
   ),
@@ -96,7 +96,7 @@ vi.mock('./IconEditableValue', () => ({
 
 vi.mock('@/components/ui/calendar', () => ({
   Calendar: ({ onSelect }: { onSelect: (value: Date) => void }) => (
-    <button
+    <button type="button"
       data-testid="date-picker-calendar"
       onClick={() => onSelect(new Date(2026, 3, 22))}
     >
@@ -115,6 +115,7 @@ vi.mock('@/components/ui/popover', () => ({
 }))
 
 import { DisplayModeSelector, SmartPropertyValueCell } from './PropertyValueCells'
+import { AppPreferencesProvider } from '../hooks/useAppPreferences'
 
 describe('PropertyValueCells', () => {
   it('shows the relationship icon and resets to auto mode when the auto option is selected', () => {
@@ -135,6 +136,19 @@ describe('PropertyValueCells', () => {
     fireEvent.click(screen.getByTestId('display-mode-option-number'))
 
     expect(onSelect).toHaveBeenCalledWith('Related to', null)
+  })
+
+  it('shows the relationship icon for has-prefixed relationship properties', () => {
+    render(
+      <DisplayModeSelector
+        propKey="has_part"
+        currentMode="text"
+        autoMode="text"
+        onSelect={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByTestId('display-mode-icon-relationship')).toBeInTheDocument()
   })
 
   it('selects explicit display modes from the menu', () => {
@@ -265,19 +279,23 @@ describe('PropertyValueCells', () => {
     expect(onStartEdit).toHaveBeenCalledWith(null)
 
     rerender(
-      <SmartPropertyValueCell
-        propKey="Due"
-        value="2026-04-20"
-        displayMode="date"
-        isEditing={true}
-        vaultStatuses={[]}
-        vaultTags={[]}
-        onStartEdit={onStartEdit}
-        onSave={onSave}
-        onSaveList={onSaveList}
-      />,
+      <AppPreferencesProvider dateDisplayFormat="european">
+        <SmartPropertyValueCell
+          propKey="Due"
+          value="2026-04-20"
+          displayMode="date"
+          isEditing={true}
+          vaultStatuses={[]}
+          vaultTags={[]}
+          onStartEdit={onStartEdit}
+          onSave={onSave}
+          onSaveList={onSaveList}
+        />
+      </AppPreferencesProvider>,
     )
 
+    expect(screen.getByTestId('date-display')).toHaveTextContent('20/4/2026')
+    expect(screen.getByTestId('date-picker-input')).toHaveValue('2026-04-20')
     fireEvent.click(screen.getByTestId('date-picker-calendar'))
     expect(onSave).toHaveBeenCalledWith('Due', '2026-04-22')
 

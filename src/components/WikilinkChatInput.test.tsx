@@ -130,6 +130,12 @@ function updateEditorText(text: string) {
   fireEvent.input(editor)
 }
 
+async function waitForCompositionFlush() {
+  await act(async () => {
+    await Promise.resolve()
+  })
+}
+
 function clickFirstSuggestion() {
   const rows = screen.getByTestId('wikilink-menu').querySelectorAll('[class*="cursor-pointer"]')
   expect(rows.length).toBeGreaterThan(0)
@@ -336,9 +342,13 @@ describe('WikilinkChatInput', () => {
     firstEditor.appendChild(document.createTextNode('안'))
     fireEvent.input(firstEditor)
     fireEvent.compositionEnd(firstEditor)
+    await waitForCompositionFlush()
 
     await waitFor(() => {
       expect(onDraftChange).toHaveBeenLastCalledWith('안')
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId('agent-input').textContent).toBe('안')
     })
 
     const secondEditor = screen.getByTestId('agent-input') as HTMLDivElement
@@ -347,6 +357,7 @@ describe('WikilinkChatInput', () => {
     secondEditor.appendChild(document.createTextNode('녕'))
     fireEvent.input(secondEditor)
     fireEvent.compositionEnd(secondEditor)
+    await waitForCompositionFlush()
 
     await waitFor(() => {
       expect(onDraftChange).toHaveBeenLastCalledWith('안녕')
@@ -354,12 +365,94 @@ describe('WikilinkChatInput', () => {
     expect(screen.getByTestId('agent-input').textContent).toBe('안녕')
   })
 
+  it('lets Korean composition commit text reach the native input pipeline', async () => {
+    const onDraftChange = vi.fn()
+    render(<Controlled onDraftChange={onDraftChange} />)
+
+    const editor = screen.getByTestId('agent-input') as HTMLDivElement
+    editor.focus()
+
+    fireEvent.compositionStart(editor)
+    editor.textContent = '안녕하세'
+    setSelection(editor, '안녕하세'.length)
+    fireEvent.input(editor)
+    fireEvent.compositionEnd(editor)
+
+    const commitEvent = new Event('beforeinput', {
+      bubbles: true,
+      cancelable: true,
+    })
+    Object.defineProperties(commitEvent, {
+      data: { value: '요' },
+      inputType: { value: 'insertText' },
+      isComposing: { value: false },
+    })
+
+    fireEvent(editor, commitEvent)
+
+    expect(commitEvent.defaultPrevented).toBe(false)
+    expect(onDraftChange).not.toHaveBeenCalled()
+
+    editor.textContent = '안녕하세요'
+    setSelection(editor, '안녕하세요'.length)
+    fireEvent.input(editor)
+    await waitForCompositionFlush()
+
+    await waitFor(() => {
+      expect(onDraftChange).toHaveBeenLastCalledWith('안녕하세요')
+    })
+    expect(screen.getByTestId('agent-input').textContent).toBe('안녕하세요')
+  })
+
+  it('lets late Korean composition commits use the native input pipeline after composition settles', async () => {
+    const onDraftChange = vi.fn()
+    render(<Controlled onDraftChange={onDraftChange} />)
+
+    const editor = screen.getByTestId('agent-input') as HTMLDivElement
+    editor.focus()
+
+    fireEvent.compositionStart(editor)
+    editor.textContent = '안녕하세'
+    setSelection(editor, '안녕하세'.length)
+    fireEvent.compositionEnd(editor)
+    fireEvent.input(editor)
+    await waitForCompositionFlush()
+
+    await waitFor(() => {
+      expect(onDraftChange).toHaveBeenLastCalledWith('안녕하세')
+    })
+
+    const settledEditor = screen.getByTestId('agent-input') as HTMLDivElement
+    const commitEvent = new Event('beforeinput', {
+      bubbles: true,
+      cancelable: true,
+    })
+    Object.defineProperties(commitEvent, {
+      data: { value: '요' },
+      inputType: { value: 'insertText' },
+      isComposing: { value: false },
+    })
+
+    fireEvent(settledEditor, commitEvent)
+
+    expect(commitEvent.defaultPrevented).toBe(false)
+
+    settledEditor.textContent = '안녕하세요'
+    setSelection(settledEditor, '안녕하세요'.length)
+    fireEvent.input(settledEditor)
+
+    await waitFor(() => {
+      expect(onDraftChange).toHaveBeenLastCalledWith('안녕하세요')
+    })
+    expect(screen.getByTestId('agent-input').textContent).toBe('안녕하세요')
+  })
+
   it('does not steal focus back if it was moved elsewhere during composition end', async () => {
     const onDraftChange = vi.fn()
     render(
       <>
         <Controlled onDraftChange={onDraftChange} />
-        <button data-testid="other-target">Other</button>
+        <button type="button" data-testid="other-target">Other</button>
       </>,
     )
     const initialEditor = screen.getByTestId('agent-input') as HTMLDivElement
@@ -400,6 +493,30 @@ describe('WikilinkChatInput', () => {
     removeAllRanges.mockRestore()
   })
 
+  it('does not remount while Windows IME composition updates are active', async () => {
+    const onDraftChange = vi.fn()
+    render(<Controlled onDraftChange={onDraftChange} />)
+    const initialEditor = screen.getByTestId('agent-input') as HTMLDivElement
+    initialEditor.focus()
+
+    fireEvent.compositionUpdate(initialEditor)
+    initialEditor.textContent = 'ni'
+    setSelection(initialEditor, 2)
+    fireEvent.input(initialEditor)
+
+    expect(onDraftChange).not.toHaveBeenCalled()
+    expect(screen.getByTestId('agent-input')).toBe(initialEditor)
+
+    initialEditor.textContent = '你'
+    setSelection(initialEditor, 1)
+    fireEvent.compositionEnd(initialEditor)
+
+    await waitFor(() => {
+      expect(onDraftChange).toHaveBeenCalledWith('你')
+    })
+    expect(screen.getByTestId('agent-input').textContent).toBe('你')
+  })
+
   it('lets committed composed characters reach the native input pipeline once', () => {
     const onDraftChange = vi.fn()
     render(<Controlled onDraftChange={onDraftChange} />)
@@ -416,14 +533,35 @@ describe('WikilinkChatInput', () => {
     fireEvent.input(editor)
     expect(onDraftChange).toHaveBeenLastCalledWith(portugueseText)
 
-    const cjkKey = createEvent.keyDown(editor, { key: '你' })
-    fireEvent(editor, cjkKey)
+    const updatedEditor = screen.getByTestId('agent-input')
+    const cjkKey = createEvent.keyDown(updatedEditor, { key: '你' })
+    fireEvent(updatedEditor, cjkKey)
     expect(cjkKey.defaultPrevented).toBe(false)
 
-    editor.textContent = `${portugueseText}你`
-    setSelection(editor, portugueseText.length + 1)
-    fireEvent.input(editor)
+    updatedEditor.textContent = `${portugueseText}你`
+    setSelection(updatedEditor, portugueseText.length + 1)
+    fireEvent.input(updatedEditor)
     expect(onDraftChange).toHaveBeenLastCalledWith(`${portugueseText}你`)
+  })
+
+  it('remounts after native DOM input so React does not diff a mutated contentEditable tree', async () => {
+    const onDraftChange = vi.fn()
+    render(<Controlled onDraftChange={onDraftChange} />)
+    const initialEditor = screen.getByTestId('agent-input') as HTMLDivElement
+    initialEditor.focus()
+
+    initialEditor.textContent = 'follow up after edit'
+    setSelection(initialEditor, 'follow up after edit'.length)
+    fireEvent.input(initialEditor)
+
+    await waitFor(() => {
+      expect(onDraftChange).toHaveBeenLastCalledWith('follow up after edit')
+    })
+
+    const remountedEditor = screen.getByTestId('agent-input') as HTMLDivElement
+    expect(remountedEditor).not.toBe(initialEditor)
+    expect(remountedEditor.textContent).toBe('follow up after edit')
+    expect(document.activeElement).toBe(remountedEditor)
   })
 
   it('deletes an inline chip with a single Backspace', () => {
@@ -435,6 +573,39 @@ describe('WikilinkChatInput', () => {
     fireEvent.keyDown(editor, { key: 'Backspace' })
 
     expect(screen.queryByTestId('inline-wikilink-chip')).toBeNull()
+  })
+
+  it('handles Command+Backspace as a stable delete-to-line-start edit', () => {
+    const onDraftChange = vi.fn()
+    render(<Controlled onDraftChange={onDraftChange} />)
+    updateEditorText('first line\nsecond line')
+    onDraftChange.mockClear()
+
+    const editor = screen.getByTestId('agent-input')
+    setSelection(editor, 'first line\nsecond'.length)
+    const commandBackspace = createEvent.keyDown(editor, { key: 'Backspace', metaKey: true })
+    fireEvent(editor, commandBackspace)
+
+    expect(commandBackspace.defaultPrevented).toBe(true)
+    expect(onDraftChange).toHaveBeenCalledWith('first line\n line')
+    expect(screen.getByTestId('agent-input')).toHaveFocus()
+  })
+
+  it('lets non-Command modified delete shortcuts reach the browser editor pipeline', () => {
+    const onDraftChange = vi.fn()
+    render(<Controlled onDraftChange={onDraftChange} />)
+    updateEditorText('delete the previous words')
+    onDraftChange.mockClear()
+
+    const editor = screen.getByTestId('agent-input')
+    const optionBackspace = createEvent.keyDown(editor, { key: 'Backspace', altKey: true })
+    fireEvent(editor, optionBackspace)
+    const controlDelete = createEvent.keyDown(editor, { key: 'Delete', ctrlKey: true })
+    fireEvent(editor, controlDelete)
+
+    expect(optionBackspace.defaultPrevented).toBe(false)
+    expect(controlDelete.defaultPrevented).toBe(false)
+    expect(onDraftChange).not.toHaveBeenCalled()
   })
 
   it('submits serialized wikilink text and resolved references', () => {
@@ -457,6 +628,91 @@ describe('WikilinkChatInput', () => {
     fireEvent.keyDown(screen.getByTestId('agent-input'), { key: 'Enter', shiftKey: true })
 
     expect(onSend).not.toHaveBeenCalled()
+  })
+
+  it('inserts one controlled newline on Shift+Enter without duplicating the draft', () => {
+    const onDraftChange = vi.fn()
+    render(<Controlled onDraftChange={onDraftChange} />)
+
+    updateEditorText('first line')
+    fireEvent.keyDown(screen.getByTestId('agent-input'), { key: 'Enter', shiftKey: true })
+
+    expect(onDraftChange).toHaveBeenLastCalledWith('first line\n')
+    expect(screen.getByTestId('agent-input').textContent).toBe('first line\n\u200B')
+
+    fireEvent.keyDown(screen.getByTestId('agent-input'), { key: 'Enter', shiftKey: true })
+
+    expect(onDraftChange).toHaveBeenLastCalledWith('first line\n\n')
+    expect(screen.getByTestId('agent-input').textContent).toBe('first line\n\n\u200B')
+  })
+
+  it('renders a caret anchor after a trailing newline so the first line break is visible', () => {
+    render(<Controlled />)
+
+    updateEditorText('first line')
+    fireEvent.keyDown(screen.getByTestId('agent-input'), { key: 'Enter', shiftKey: true })
+
+    // Without an anchor after the trailing "\n", pre-wrap never renders the
+    // empty last line, so the first Shift+Enter looks like a no-op.
+    expect(screen.getByTestId('agent-input').textContent).toBe('first line\n\u200B')
+  })
+
+  it('keeps a long draft anchored when Ctrl+Enter inserts a line break', () => {
+    const onDraftChange = vi.fn()
+    const onSend = vi.fn()
+    render(<Controlled onDraftChange={onDraftChange} onSend={onSend} />)
+
+    const longDraft = Array.from({ length: 24 }, (_, index) => `line ${index + 1}`).join('\n')
+    updateEditorText(longDraft)
+    const editor = screen.getByTestId('agent-input') as HTMLDivElement
+    editor.scrollTop = 72
+    onDraftChange.mockClear()
+
+    fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true })
+
+    const remountedEditor = screen.getByTestId('agent-input') as HTMLDivElement
+    expect(onSend).not.toHaveBeenCalled()
+    expect(onDraftChange).toHaveBeenLastCalledWith(`${longDraft}\n`)
+    expect(remountedEditor).not.toBe(editor)
+    expect(remountedEditor.scrollTop).toBe(72)
+    expect(remountedEditor).toHaveFocus()
+  })
+
+  it('inserts one controlled newline from native insertLineBreak beforeinput', () => {
+    const onDraftChange = vi.fn()
+    render(<Controlled onDraftChange={onDraftChange} />)
+
+    updateEditorText('first line')
+    const editor = screen.getByTestId('agent-input')
+    const beforeInputEvent = new Event('beforeinput', {
+      bubbles: true,
+      cancelable: true,
+    })
+    Object.defineProperty(beforeInputEvent, 'inputType', {
+      value: 'insertLineBreak',
+    })
+
+    fireEvent(editor, beforeInputEvent)
+
+    expect(beforeInputEvent.defaultPrevented).toBe(true)
+    expect(onDraftChange).toHaveBeenLastCalledWith('first line\n')
+    expect(screen.getByTestId('agent-input').textContent).toBe('first line\n\u200B')
+  })
+
+  it('submits a multi-line draft with normal Enter after Shift+Enter', () => {
+    const onSend = vi.fn()
+    render(<Controlled onSend={onSend} />)
+
+    updateEditorText('first line')
+    fireEvent.keyDown(screen.getByTestId('agent-input'), { key: 'Enter', shiftKey: true })
+
+    const editor = screen.getByTestId('agent-input')
+    editor.textContent = 'first line\nsecond line'
+    setSelection(editor, 'first line\nsecond line'.length)
+    fireEvent.input(editor)
+    fireEvent.keyDown(screen.getByTestId('agent-input'), { key: 'Enter' })
+
+    expect(onSend).toHaveBeenCalledWith('first line\nsecond line', [])
   })
 
   it('marks the editor disabled when disabled is true', () => {
@@ -549,6 +805,7 @@ describe('WikilinkChatInput', () => {
   it('treats missing inputType as a non-insert beforeinput event', () => {
     expect(() => isInsertBeforeInput({} as InputEvent)).not.toThrow()
     expect(isInsertBeforeInput({} as InputEvent)).toBe(false)
+    expect(isInsertBeforeInput({ inputType: 42 })).toBe(false)
     expect(isInsertBeforeInput({ inputType: 'insertFromPaste' } as InputEvent)).toBe(true)
   })
 
@@ -562,6 +819,26 @@ describe('WikilinkChatInput', () => {
     })
 
     expect(() => fireEvent(editor, beforeInputEvent)).not.toThrow()
+
+    updateEditorText('still works')
+    expect(editor.textContent).toContain('still works')
+  })
+
+  it('ignores beforeinput events with non-string inputType instead of calling startsWith', () => {
+    render(<Controlled />)
+
+    const editor = screen.getByTestId('agent-input')
+    const startsWith = vi.fn(() => true)
+    const beforeInputEvent = new Event('beforeinput', {
+      bubbles: true,
+      cancelable: true,
+    })
+    Object.defineProperty(beforeInputEvent, 'inputType', {
+      value: { startsWith },
+    })
+
+    expect(() => fireEvent(editor, beforeInputEvent)).not.toThrow()
+    expect(startsWith).not.toHaveBeenCalled()
 
     updateEditorText('still works')
     expect(editor.textContent).toContain('still works')

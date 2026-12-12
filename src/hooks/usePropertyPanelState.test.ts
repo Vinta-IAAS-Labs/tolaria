@@ -73,6 +73,7 @@ describe('usePropertyPanelState', () => {
     const entries = [
       makeEntry({ title: 'Topic', isA: 'Type', color: '#334455', icon: 'book' }),
       makeEntry({ title: 'Project', isA: 'Type', color: '#112233', icon: 'rocket' }),
+      makeEntry({ path: '/other-vault/project.md', title: 'Project', isA: 'Type', color: '#556677', icon: 'briefcase' }),
       makeEntry({
         title: 'Alpha',
         status: 'Doing',
@@ -120,6 +121,116 @@ describe('usePropertyPanelState', () => {
       ['Count', 3],
       ['Custom', 'value'],
     ])
+  })
+
+  it('collects scalar vault values for every custom tags field', () => {
+    initDisplayModeOverrides({ Relationship: 'tags', Interests: 'tags' })
+    const entries = [
+      makeEntry({
+        title: 'Ada',
+        properties: {
+          Relationship: 'Friend',
+          Interests: 'Reading',
+          Department: 'Research',
+        },
+      }),
+      makeEntry({
+        title: 'Grace',
+        properties: {
+          Relationship: ['Colleague'],
+          Interests: ['Compilers'],
+        },
+      }),
+    ]
+
+    const { result } = renderHook(() =>
+      usePropertyPanelState({
+        entries,
+        entryIsA: 'People',
+        frontmatter: {},
+      }),
+    )
+
+    expect(result.current.vaultTagsByKey).toEqual({
+      Interests: ['Compilers', 'Reading'],
+      Relationship: ['Colleague', 'Friend'],
+    })
+  })
+
+  it('derives missing instance property placeholders from its type entry', () => {
+    const entries = [
+      makeEntry({
+        title: 'Book',
+        isA: 'Type',
+        properties: {
+          has_part: 'Chapter',
+          'start date': null,
+          Rating: 5,
+        },
+      }),
+      makeEntry({
+        title: 'Dune',
+        isA: 'Book',
+        properties: {
+          Rating: 4,
+        },
+      }),
+    ]
+
+    const { result } = renderHook(() =>
+      usePropertyPanelState({
+        entries,
+        entryIsA: 'Book',
+        frontmatter: {
+          Rating: 4,
+        },
+      }),
+    )
+
+    expect(result.current.propertyEntries).toEqual([
+      ['Rating', 4],
+    ])
+    expect(result.current.typeDerivedPropertyEntries).toEqual([
+      ['start date', null],
+    ])
+  })
+
+  it('keeps Type-declared arrays multi-valued before an instance has values', () => {
+    const onUpdateProperty = vi.fn()
+    const entries = [
+      makeEntry({
+        title: 'Book',
+        isA: 'Type',
+        properties: {
+          Projects: [],
+          Genres: ['science fiction', 'classic'],
+          Owner: 'Luca',
+        },
+      }),
+    ]
+
+    const { result } = renderHook(() =>
+      usePropertyPanelState({
+        entries,
+        entryIsA: 'Book',
+        frontmatter: {},
+        onUpdateProperty,
+      }),
+    )
+
+    expect(result.current.propertyEntries).toEqual([
+      ['Projects', []],
+      ['Genres', []],
+    ])
+    expect(result.current.typeDerivedPropertyEntries).toEqual([
+      ['Owner', 'Luca'],
+    ])
+
+    act(() => {
+      result.current.handleSaveList('Projects', ['Tolaria'])
+    })
+
+    expect(onUpdateProperty).toHaveBeenCalledWith('Projects', ['Tolaria'])
   })
 
   it('saves scalar and list properties through the correct handlers', () => {

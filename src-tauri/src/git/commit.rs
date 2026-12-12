@@ -1,4 +1,4 @@
-use super::git_command;
+use super::{ensure_author_config, git_command_at, GitWorkspace};
 use std::path::Path;
 
 struct CommitFailure {
@@ -9,23 +9,16 @@ struct CommitFailure {
 /// Commit all changes with a message.
 pub fn git_commit(vault_path: &str, message: &str) -> Result<String, String> {
     let vault = Path::new(vault_path);
+    let workspace = GitWorkspace::resolve(vault)?
+        .ok_or_else(|| "Vault is not inside a Git work tree".to_string())?;
 
-    // Stage all changes
-    let add = git_command()
-        .args(["add", "-A"])
-        .current_dir(vault)
-        .output()
-        .map_err(|e| format!("Failed to run git add: {}", e))?;
+    stage_vault_changes(&workspace)?;
+    ensure_author_config(workspace.git_root())?;
 
-    if !add.status.success() {
-        let stderr = String::from_utf8_lossy(&add.stderr);
-        return Err(format!("git add failed: {}", stderr));
-    }
-
-    match run_commit(vault, message, false) {
+    match run_commit(&workspace, message, false) {
         Ok(stdout) => Ok(stdout),
         Err(failure) if is_commit_signing_failure(&failure.detail()) => {
-            run_commit(vault, message, true).map_err(|retry_failure| {
+            run_commit(&workspace, message, true).map_err(|retry_failure| {
                 format!(
                     "git commit signing failed; retried without signing but git commit still failed: {}",
                     retry_failure.detail()
@@ -36,15 +29,45 @@ pub fn git_commit(vault_path: &str, message: &str) -> Result<String, String> {
     }
 }
 
-fn run_commit(vault: &Path, message: &str, disable_signing: bool) -> Result<String, CommitFailure> {
-    let mut command = git_command();
+fn stage_vault_changes(workspace: &GitWorkspace) -> Result<(), String> {
+    let add = git_command_at(workspace.git_root())
+        .and_then(|mut command| {
+            command
+                .args(["add", "-A", "--", workspace.vault_pathspec()])
+                .output()
+        })
+        .map_err(|e| format!("Failed to run git add: {e}"))?;
+
+    if !add.status.success() {
+        let stderr = String::from_utf8_lossy(&add.stderr);
+        return Err(format!("git add failed: {}", stderr));
+    }
+
+    Ok(())
+}
+
+fn run_commit(
+    workspace: &GitWorkspace,
+    message: &str,
+    disable_signing: bool,
+) -> Result<String, CommitFailure> {
+    let mut command = git_command_at(workspace.git_root()).map_err(|e| CommitFailure {
+        stdout: String::new(),
+        stderr: format!("Failed to run git commit: {}", e),
+    })?;
     if disable_signing {
         command.args(["-c", "commit.gpgsign=false"]);
     }
 
     let commit = command
-        .args(["commit", "-m", message])
-        .current_dir(vault)
+        .args([
+            "commit",
+            "--only",
+            "-m",
+            message,
+            "--",
+            workspace.vault_pathspec(),
+        ])
         .output()
         .map_err(|e| CommitFailure {
             stdout: String::new(),
@@ -85,10 +108,34 @@ fn is_commit_signing_failure(detail: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::git_command;
     use super::*;
-    use crate::git::tests::setup_git_repo;
+    use crate::git::git_command;
+    use crate::git::tests::{setup_git_repo, GitConfigEnvGuard};
     use std::fs;
+    use std::path::Path;
+
+    fn unset_local_author_config(vault: &Path) {
+        for key in ["user.name", "user.email"] {
+            let status = git_command()
+                .args(["config", "--local", "--unset-all", key])
+                .current_dir(vault)
+                .status()
+                .unwrap();
+            assert!(status.success(), "failed to unset {key}");
+        }
+    }
+
+    fn local_config_value(vault: &Path, key: &str) -> Option<String> {
+        let output = git_command()
+            .args(["config", "--local", key])
+            .current_dir(vault)
+            .output()
+            .unwrap();
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
 
     #[test]
     fn test_git_commit() {
@@ -111,6 +158,74 @@ mod tests {
     }
 
     #[test]
+    fn test_git_commit_sets_missing_local_author_identity() {
+        let _env = GitConfigEnvGuard::isolated();
+
+        let dir = setup_git_repo();
+        let vault = dir.path();
+        unset_local_author_config(vault);
+
+        fs::write(vault.join("identity-fallback.md"), "# Identity fallback\n").unwrap();
+
+        let result = git_commit(vault.to_str().unwrap(), "Commit without local identity");
+        assert!(
+            result.is_ok(),
+            "commit should set local fallback identity: {result:?}"
+        );
+
+        assert_eq!(
+            local_config_value(vault, "user.name").as_deref(),
+            Some("Tolaria")
+        );
+        assert_eq!(
+            local_config_value(vault, "user.email").as_deref(),
+            Some("vault@tolaria.default")
+        );
+
+        let author = git_command()
+            .args(["log", "-1", "--format=%an <%ae>"])
+            .current_dir(vault)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&author.stdout).trim(),
+            "Tolaria <vault@tolaria.default>"
+        );
+    }
+
+    #[test]
+    fn test_git_commit_respects_global_author_identity() {
+        let _env =
+            GitConfigEnvGuard::with_global_identity(Some(("Global User", "global@test.com")));
+
+        let dir = setup_git_repo();
+        let vault = dir.path();
+        unset_local_author_config(vault);
+
+        fs::write(vault.join("global-identity.md"), "# Global identity\n").unwrap();
+
+        let result = git_commit(vault.to_str().unwrap(), "Commit with global identity");
+        assert!(
+            result.is_ok(),
+            "commit should use the global identity: {result:?}"
+        );
+
+        // The global identity resolves, so no local override is written.
+        assert_eq!(local_config_value(vault, "user.name"), None);
+        assert_eq!(local_config_value(vault, "user.email"), None);
+
+        let author = git_command()
+            .args(["log", "-1", "--format=%an <%ae>"])
+            .current_dir(vault)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&author.stdout).trim(),
+            "Global User <global@test.com>"
+        );
+    }
+
+    #[test]
     fn test_commit_nothing_to_commit_returns_error() {
         let dir = setup_git_repo();
         let vault = dir.path();
@@ -127,6 +242,59 @@ mod tests {
             result.unwrap_err().contains("nothing to commit"),
             "Error should mention 'nothing to commit'"
         );
+    }
+
+    #[test]
+    fn nested_vault_commit_preserves_outside_repository_changes() {
+        let dir = setup_git_repo();
+        let repository = dir.path();
+        let vault = repository.join("docs");
+        fs::create_dir(&vault).unwrap();
+        fs::create_dir(repository.join("src")).unwrap();
+        fs::write(vault.join("guide.md"), "# Guide\n").unwrap();
+        fs::write(repository.join("src/staged.txt"), "original\n").unwrap();
+        fs::write(repository.join("src/unstaged.txt"), "original\n").unwrap();
+        git_command()
+            .args(["add", "-A"])
+            .current_dir(repository)
+            .output()
+            .unwrap();
+        git_command()
+            .args(["commit", "-m", "initial"])
+            .current_dir(repository)
+            .output()
+            .unwrap();
+
+        fs::write(vault.join("guide.md"), "# Guide\n\nUpdated.\n").unwrap();
+        fs::write(repository.join("src/staged.txt"), "staged outside\n").unwrap();
+        git_command()
+            .args(["add", "src/staged.txt"])
+            .current_dir(repository)
+            .output()
+            .unwrap();
+        fs::write(repository.join("src/unstaged.txt"), "unstaged outside\n").unwrap();
+
+        git_commit(vault.to_str().unwrap(), "update nested vault").unwrap();
+
+        let committed = git_command()
+            .args(["show", "--pretty=format:", "--name-only", "HEAD"])
+            .current_dir(repository)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&committed.stdout).trim(),
+            "docs/guide.md"
+        );
+
+        let status = git_command()
+            .args(["status", "--porcelain=v1"])
+            .current_dir(repository)
+            .output()
+            .unwrap();
+        let status = String::from_utf8_lossy(&status.stdout);
+        assert!(status.contains("M  src/staged.txt"), "{status}");
+        assert!(status.contains(" M src/unstaged.txt"), "{status}");
+        assert!(!status.contains("docs/guide.md"), "{status}");
     }
 
     #[test]

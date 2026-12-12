@@ -1,5 +1,5 @@
 import { useMemo, useState, useCallback } from 'react'
-import type { VaultEntry } from '../types'
+import type { VaultEntry, VaultPropertyValue } from '../types'
 import type { FrontmatterValue } from '../components/Inspector'
 import type { ParsedFrontmatter } from '../utils/frontmatter'
 import {
@@ -10,16 +10,19 @@ import {
   removeDisplayModeOverride,
 } from '../utils/propertyTypes'
 import { containsWikilinks } from '../components/DynamicPropertiesPanel'
-import { canonicalSystemMetadataKey, isSystemMetadataKey } from '../utils/systemMetadata'
+import { canonicalFrontmatterKey, canonicalSystemMetadataKey, isSystemMetadataKey } from '../utils/systemMetadata'
+import { isRelationshipKey } from '../utils/relationshipKeys'
 
 // Keys to skip showing in Properties (handled by dedicated UI or internal)
 // Compared case-insensitively via isVisibleProperty()
 const SKIP_KEYS = new Set(['aliases', 'workspace', 'title', 'type', 'is_a', 'is a', '_archived', 'archived', 'archived_at', '_favorite', '_favorite_index', '_organized'])
 
+type PropertyEntry = [string, FrontmatterValue]
+
 function coerceValue(raw: string): FrontmatterValue {
   if (raw.toLowerCase() === 'true') return true
   if (raw.toLowerCase() === 'false') return false
-  if (!isNaN(Number(raw)) && raw.trim() !== '') return Number(raw)
+  if (!Number.isNaN(Number(raw)) && raw.trim() !== '') return Number(raw)
   return raw
 }
 
@@ -48,20 +51,50 @@ function reconcileListUpdate(
   else onUpdate(key, newItems)
 }
 
-function deriveTypeInfo(entries: VaultEntry[] | undefined, entryIsA: string | null) {
+function saveListProperty({
+  key,
+  newItems,
+  typeArrayKeys,
+  onUpdate,
+  onDelete,
+}: {
+  key: string
+  newItems: string[]
+  typeArrayKeys: ReadonlySet<string>
+  onUpdate: (key: string, value: FrontmatterValue) => void
+  onDelete?: (key: string) => void
+}) {
+  if (newItems.length > 0 && typeArrayKeys.has(canonicalFrontmatterKey(key))) {
+    onUpdate(key, newItems)
+    return
+  }
+  reconcileListUpdate(newItems, onUpdate, onDelete, key)
+}
+
+function collectTypeMetadata(entries: VaultEntry[] | undefined) {
   const typeEntries = (entries ?? []).filter(e => e.isA === 'Type')
+  const availableTypes = new Set<string>()
   const typeColorKeys: Record<string, string | null> = {}
   const typeIconKeys: Record<string, string | null> = {}
   for (const e of typeEntries) {
-    typeColorKeys[e.title] = e.color ?? null
-    typeIconKeys[e.title] = e.icon ?? null
+    if (availableTypes.has(e.title)) continue
+    availableTypes.add(e.title)
+    Reflect.set(typeColorKeys, e.title, e.color ?? null)
+    Reflect.set(typeIconKeys, e.title, e.icon ?? null)
   }
   return {
-    availableTypes: typeEntries.map(e => e.title).sort((a, b) => a.localeCompare(b)),
-    customColorKey: entryIsA ? (typeColorKeys[entryIsA] ?? null) : null,
+    availableTypes: Array.from(availableTypes).sort((a, b) => a.localeCompare(b)),
     typeColorKeys,
     typeIconKeys,
   }
+}
+
+function deriveTypeInfo(entries: VaultEntry[] | undefined, entryIsA: string | null) {
+  const metadata = collectTypeMetadata(entries)
+  const customColorKey = entryIsA
+    ? ((Reflect.get(metadata.typeColorKeys, entryIsA) as string | null | undefined) ?? null)
+    : null
+  return { ...metadata, customColorKey }
 }
 
 function collectVaultStatuses(entries: VaultEntry[] | undefined): string[] {
@@ -72,13 +105,16 @@ function collectVaultStatuses(entries: VaultEntry[] | undefined): string[] {
   return Array.from(seen).sort((a, b) => a.localeCompare(b))
 }
 
-function collectAllVaultTags(entries: VaultEntry[] | undefined): Record<string, string[]> {
+function collectAllVaultTags(
+  entries: VaultEntry[] | undefined,
+  displayOverrides: Record<string, PropertyDisplayMode>,
+): Record<string, string[]> {
   if (!entries) return {}
   const tagsByKey = new Map<string, Set<string>>()
   for (const entry of entries) {
     if (!entry.properties) continue
     for (const [key, value] of Object.entries(entry.properties)) {
-      addTagValues(tagsByKey, key, value)
+      addTagValues(tagsByKey, key, value, displayOverrides)
     }
   }
   return toSortedTagRecord(tagsByKey)
@@ -88,8 +124,12 @@ function isVisibleProperty([key, value]: [string, FrontmatterValue]): boolean {
   return !isHiddenPropertyKey(key) && !containsWikilinks(value)
 }
 
-function buildVisiblePropertyEntries(frontmatter: ParsedFrontmatter): [string, FrontmatterValue][] {
-  const result: [string, FrontmatterValue][] = []
+function frontmatterValueFromVaultProperty(value: VaultPropertyValue): FrontmatterValue {
+  return Array.isArray(value) ? value.map(String) : value
+}
+
+function buildVisiblePropertyEntries(frontmatter: ParsedFrontmatter): PropertyEntry[] {
+  const result: PropertyEntry[] = []
   const seen = new Set<string>()
 
   for (const [key, value] of Object.entries(frontmatter)) {
@@ -104,8 +144,87 @@ function buildVisiblePropertyEntries(frontmatter: ParsedFrontmatter): [string, F
   return result
 }
 
-function addTagValues(tagsByKey: Map<string, Set<string>>, key: string, value: unknown) {
-  if (!Array.isArray(value)) return
+function findTypeEntry(entries: VaultEntry[] | undefined, entryIsA: string | null): VaultEntry | undefined {
+  if (!entryIsA || entryIsA === 'Type') return undefined
+  return entries?.find((entry) => entry.isA === 'Type' && entry.title === entryIsA)
+}
+
+function isRelationshipSchemaKey(key: string): boolean {
+  return isRelationshipKey(key)
+}
+
+function buildExistingFrontmatterKeys(frontmatter: ParsedFrontmatter): Set<string> {
+  return new Set(Object.keys(frontmatter).map(canonicalFrontmatterKey))
+}
+
+function shouldSkipTypeDerivedKey(key: string, existingKeys: ReadonlySet<string>, seen: ReadonlySet<string>): boolean {
+  const canonicalKey = canonicalFrontmatterKey(key)
+  return existingKeys.has(canonicalKey) || seen.has(canonicalKey) || isRelationshipSchemaKey(key)
+}
+
+function buildTypeDerivedPropertyEntries({
+  entries,
+  entryIsA,
+  frontmatter,
+}: {
+  entries: VaultEntry[] | undefined
+  entryIsA: string | null
+  frontmatter: ParsedFrontmatter
+}): PropertyEntry[] {
+  const typeEntry = findTypeEntry(entries, entryIsA)
+  if (!typeEntry) return []
+
+  const existingKeys = buildExistingFrontmatterKeys(frontmatter)
+  const result: PropertyEntry[] = []
+  const seen = new Set<string>()
+
+  for (const [key, value] of Object.entries(typeEntry.properties ?? {})) {
+    const canonicalKey = canonicalFrontmatterKey(key)
+    if (shouldSkipTypeDerivedKey(key, existingKeys, seen)) continue
+    const propertyValue = frontmatterValueFromVaultProperty(value)
+    if (!isVisibleProperty([key, propertyValue])) continue
+    seen.add(canonicalKey)
+    result.push([key, propertyValue])
+  }
+
+  return result
+}
+
+function typeArraySchemaKeys(entries: VaultEntry[] | undefined, entryIsA: string | null): Set<string> {
+  const typeEntry = findTypeEntry(entries, entryIsA)
+  if (!typeEntry) return new Set()
+
+  return new Set(
+    Object.entries(typeEntry.properties ?? {})
+      .filter(([, value]) => Array.isArray(value))
+      .map(([key]) => canonicalFrontmatterKey(key)),
+  )
+}
+
+function splitTypeDerivedPropertyEntries(entries: PropertyEntry[]) {
+  const arrayEntries: PropertyEntry[] = []
+  const placeholderEntries: PropertyEntry[] = []
+
+  for (const [key, value] of entries) {
+    if (Array.isArray(value)) arrayEntries.push([key, []])
+    else placeholderEntries.push([key, value])
+  }
+
+  return { arrayEntries, placeholderEntries }
+}
+
+function addTagValues(
+  tagsByKey: Map<string, Set<string>>,
+  key: string,
+  value: VaultPropertyValue,
+  displayOverrides: Record<string, PropertyDisplayMode>,
+) {
+  const values = Array.isArray(value)
+    ? value
+    : getEffectiveDisplayMode(key, value, displayOverrides) === 'tags' && value !== null
+      ? [value]
+      : []
+  if (values.length === 0) return
 
   let set = tagsByKey.get(key)
   if (!set) {
@@ -113,7 +232,7 @@ function addTagValues(tagsByKey: Map<string, Set<string>>, key: string, value: u
     tagsByKey.set(key, set)
   }
 
-  for (const tag of value) {
+  for (const tag of values) {
     set.add(String(tag))
   }
 }
@@ -121,7 +240,7 @@ function addTagValues(tagsByKey: Map<string, Set<string>>, key: string, value: u
 function toSortedTagRecord(tagsByKey: Map<string, Set<string>>): Record<string, string[]> {
   const result: Record<string, string[]> = {}
   for (const [key, set] of tagsByKey) {
-    result[key] = Array.from(set).sort((a, b) => a.localeCompare(b))
+    Reflect.set(result, key, Array.from(set).sort((a, b) => a.localeCompare(b)))
   }
   return result
 }
@@ -162,7 +281,7 @@ function saveScalarProperty({
   onUpdateProperty: (key: string, value: FrontmatterValue) => void
   onDeleteProperty?: (key: string) => void
 }) {
-  const currentValue = frontmatter[key] ?? null
+  const currentValue = (Reflect.get(frontmatter, key) as FrontmatterValue | undefined) ?? null
   const displayMode = getEffectiveDisplayMode(key, currentValue, displayOverrides)
   if (displayMode !== 'number') {
     onUpdateProperty(key, coerceValue(newValue))
@@ -195,8 +314,23 @@ export function usePropertyPanelState(deps: PropertyPanelDeps) {
 
   const { availableTypes, customColorKey, typeColorKeys, typeIconKeys } = useMemo(() => deriveTypeInfo(entries, entryIsA), [entries, entryIsA])
   const vaultStatuses = useMemo(() => collectVaultStatuses(entries), [entries])
-  const vaultTagsByKey = useMemo(() => collectAllVaultTags(entries), [entries])
-  const propertyEntries = useMemo(() => buildVisiblePropertyEntries(frontmatter), [frontmatter])
+  const vaultTagsByKey = useMemo(
+    () => collectAllVaultTags(entries, displayOverrides),
+    [displayOverrides, entries],
+  )
+  const typeArrayKeys = useMemo(() => typeArraySchemaKeys(entries, entryIsA), [entries, entryIsA])
+  const derivedPropertyEntries = useMemo(
+    () => buildTypeDerivedPropertyEntries({ entries, entryIsA, frontmatter }),
+    [entries, entryIsA, frontmatter],
+  )
+  const { arrayEntries, placeholderEntries: typeDerivedPropertyEntries } = useMemo(
+    () => splitTypeDerivedPropertyEntries(derivedPropertyEntries),
+    [derivedPropertyEntries],
+  )
+  const propertyEntries = useMemo(
+    () => [...buildVisiblePropertyEntries(frontmatter), ...arrayEntries],
+    [arrayEntries, frontmatter],
+  )
 
   const handleSaveValue = useCallback((key: string, newValue: string) => {
     setEditingKey(null)
@@ -204,10 +338,22 @@ export function usePropertyPanelState(deps: PropertyPanelDeps) {
     saveScalarProperty({ key, newValue, frontmatter, displayOverrides, onUpdateProperty, onDeleteProperty })
   }, [displayOverrides, frontmatter, onDeleteProperty, onUpdateProperty])
 
+  const handleSaveTypeDerivedValue = useCallback((key: string, newValue: string) => {
+    setEditingKey(null)
+    if (!onUpdateProperty || newValue.trim() === '') return
+    saveScalarProperty({ key, newValue, frontmatter, displayOverrides, onUpdateProperty, onDeleteProperty })
+  }, [displayOverrides, frontmatter, onDeleteProperty, onUpdateProperty])
+
   const handleSaveList = useCallback((key: string, newItems: string[]) => {
     if (!onUpdateProperty) return
-    reconcileListUpdate(newItems, onUpdateProperty, onDeleteProperty, key)
-  }, [onUpdateProperty, onDeleteProperty])
+    saveListProperty({
+      key,
+      newItems,
+      typeArrayKeys,
+      onUpdate: onUpdateProperty,
+      onDelete: onDeleteProperty,
+    })
+  }, [onUpdateProperty, onDeleteProperty, typeArrayKeys])
 
   const handleAdd = useCallback((rawKey: string, rawValue: string, mode: PropertyDisplayMode) => {
     if (!rawKey.trim() || !onAddProperty) return
@@ -226,7 +372,7 @@ export function usePropertyPanelState(deps: PropertyPanelDeps) {
 
   return {
     editingKey, setEditingKey, showAddDialog, setShowAddDialog, displayOverrides,
-    availableTypes, customColorKey, typeColorKeys, typeIconKeys, vaultStatuses, vaultTagsByKey, propertyEntries,
-    handleSaveValue, handleSaveList, handleAdd, handleDisplayModeChange,
+    availableTypes, customColorKey, typeColorKeys, typeIconKeys, vaultStatuses, vaultTagsByKey, propertyEntries, typeDerivedPropertyEntries,
+    handleSaveValue, handleSaveTypeDerivedValue, handleSaveList, handleAdd, handleDisplayModeChange,
   }
 }

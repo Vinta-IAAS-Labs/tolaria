@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, act, waitFor } from '@testing-library/react'
-import type { VaultEntry, ModifiedFile, GitCommit } from '../types'
+import type { VaultEntry, ModifiedFile, GitCommit, FolderNode } from '../types'
 import { useVaultLoader, resolveNoteStatus } from './useVaultLoader'
 
 const mockEntries: VaultEntry[] = [
@@ -11,6 +11,8 @@ const mockEntries: VaultEntry[] = [
     archived: false,
     modifiedAt: 1700000000, createdAt: 1700000000, fileSize: 100,
     snippet: '', wordCount: 0, relationships: {}, icon: null, color: null, order: null, template: null, sort: null, outgoingLinks: [],
+    sidebarLabel: null, view: null, visible: null, organized: false, favorite: false, favoriteIndex: null,
+    listPropertiesDisplay: [], properties: {}, hasH1: false,
   },
 ]
 
@@ -41,12 +43,13 @@ const defaultMockHandlers: Record<string, MockCommandHandler> = {
 }
 
 function defaultMockInvoke(cmd: string, args?: Record<string, unknown>) {
-  const handler = defaultMockHandlers[cmd]
+  const handler = Reflect.get(defaultMockHandlers, cmd) as ((args?: Record<string, unknown>) => unknown) | undefined
   return Promise.resolve(handler ? handler(args) : null)
 }
 
 let mockIsTauri = false
 const backendInvokeFn = vi.fn(defaultMockInvoke)
+const EMPTY_ARRAY_COMMANDS = new Set(['get_modified_files', 'list_vault_folders', 'list_views'])
 
 function isVaultLoadCommand(cmd: string) {
   return cmd === 'list_vault' || cmd === 'reload_vault'
@@ -74,6 +77,25 @@ function buildVaultLoaderMock(options: {
     if (cmd === 'git_push' && pushResult) return Promise.resolve(pushResult)
     return defaultMockInvoke(cmd, args)
   }) as typeof defaultMockInvoke
+}
+
+function entryAt(path: string, title: string, metadata: Partial<VaultEntry> = {}): VaultEntry {
+  return {
+    ...mockEntries[0],
+    path,
+    filename: path.split('/').pop() ?? 'note.md',
+    title,
+    ...metadata,
+  }
+}
+
+function mockCachedStartupEntries(cachedPath: string, freshPath: string, metadata: Partial<VaultEntry> = {}) {
+  backendInvokeFn.mockImplementation(((cmd: string) => {
+    if (cmd === 'list_vault') return Promise.resolve([entryAt(cachedPath, 'Cached', metadata)])
+    if (cmd === 'reload_vault') return Promise.resolve([entryAt(freshPath, 'Fresh', metadata)])
+    if (EMPTY_ARRAY_COMMANDS.has(cmd)) return Promise.resolve([])
+    return Promise.resolve(null)
+  }) as typeof defaultMockInvoke)
 }
 
 function buildReloadVaultPathMock(loads: Record<string, Promise<VaultEntry[]>>) {
@@ -144,12 +166,62 @@ describe('useVaultLoader', () => {
     mockIsTauri = false
     backendInvokeFn.mockReset()
     backendInvokeFn.mockImplementation(defaultMockInvoke)
+    window.history.replaceState({}, '', '/')
   })
 
   it('loads entries on mount', async () => {
     const { result } = await renderVaultLoader()
 
     expect(result.current.entries[0].title).toBe('Hello')
+  })
+
+  it('normalizes missing entry and view string metadata from vault load', async () => {
+    backendInvokeFn.mockImplementation(((cmd: string) => {
+      if (isVaultLoadCommand(cmd)) {
+        return Promise.resolve([
+          {
+            path: '/vault/note/missing-title.md',
+            filename: undefined,
+            title: undefined,
+            aliases: undefined,
+            outgoingLinks: undefined,
+            relationships: undefined,
+            properties: undefined,
+          },
+        ])
+      }
+      if (cmd === 'list_views') return Promise.resolve([{ filename: undefined, definition: {} }])
+      if (cmd === 'get_modified_files') return Promise.resolve([])
+      if (cmd === 'list_vault_folders') return Promise.resolve([])
+      return Promise.resolve(null)
+    }) as typeof defaultMockInvoke)
+
+    const { result } = renderHook(() => useVaultLoader('/vault'))
+
+    await waitForEntries(result)
+    await waitFor(() => {
+      expect(result.current.views).toHaveLength(1)
+    })
+
+    expect(result.current.entries[0]).toMatchObject({
+      path: '/vault/note/missing-title.md',
+      filename: 'missing-title.md',
+      title: 'missing-title',
+      aliases: [],
+      outgoingLinks: [],
+      relationships: {},
+      properties: {},
+    })
+    expect(result.current.views[0]).toMatchObject({
+      filename: 'view-1.yml',
+      definition: {
+        name: 'View 1',
+        icon: null,
+        color: null,
+        sort: null,
+        filters: { all: [] },
+      },
+    })
   })
 
   it('reports initial vault loading until the note scan resolves', async () => {
@@ -172,6 +244,35 @@ describe('useVaultLoader', () => {
     })
 
     await waitFor(() => {
+      expect(result.current.isLoading).toBe(false)
+    })
+  })
+
+  it('loads folders while the initial note scan is still pending', async () => {
+    const entriesLoad = createDeferred<VaultEntry[]>()
+    const folders: FolderNode[] = [{ name: 'Projects', path: 'Projects', children: [] }]
+    backendInvokeFn.mockImplementation(((cmd: string) => {
+      if (isVaultLoadCommand(cmd)) return entriesLoad.promise
+      if (cmd === 'get_modified_files') return Promise.resolve([])
+      if (cmd === 'list_vault_folders') return Promise.resolve(folders)
+      if (cmd === 'list_views') return Promise.resolve([])
+      return Promise.resolve(null)
+    }) as typeof defaultMockInvoke)
+
+    const { result } = renderHook(() => useVaultLoader('/vault'))
+
+    await waitFor(() => {
+      expect(result.current.folders).toEqual(folders)
+    })
+    expect(result.current.isLoading).toBe(true)
+
+    await act(async () => {
+      entriesLoad.resolve(mockEntries)
+      await entriesLoad.promise
+    })
+
+    await waitFor(() => {
+      expect(result.current.entries).toEqual(mockEntries)
       expect(result.current.isLoading).toBe(false)
     })
   })
@@ -201,34 +302,95 @@ describe('useVaultLoader', () => {
     warnSpy.mockRestore()
   })
 
-  it('loads initial vault entries from a fresh reload in Tauri mode', async () => {
+  it('loads initial main-window vault entries from the cached listing in Tauri mode', async () => {
     await enableTauriMode()
+    mockCachedStartupEntries('/vault/cached.md', '/vault/fresh.md', { isA: 'Type' })
+
+    const { result } = renderHook(() => useVaultLoader('/vault'))
+
+    await waitFor(() => {
+      expect(result.current.entries.map((entry) => entry.title)).toEqual(['Cached'])
+    })
+    const issuedCommands = backendInvokeFn.mock.calls.map(([command]) => command)
+    expect(issuedCommands).toContain('list_vault')
+    expect(issuedCommands).not.toContain('reload_vault')
+  })
+
+  it('uses cached initial vault entries in Tauri note-window mode', async () => {
+    await enableTauriMode()
+    window.history.replaceState(
+      {},
+      '',
+      '/?window=note&path=%2Fvault%2Fnote%2Fhello.md&vault=%2Fvault&title=Hello',
+    )
+    mockCachedStartupEntries('/vault/note/cached.md', '/vault/note/fresh.md')
+
+    const { result } = renderHook(() => useVaultLoader('/vault'))
+
+    await waitFor(() => {
+      expect(result.current.entries.map((entry) => entry.title)).toEqual(['Cached'])
+    })
+    const issuedCommands = backendInvokeFn.mock.calls.map(([command]) => command)
+    expect(issuedCommands).toContain('list_vault')
+    expect(issuedCommands).not.toContain('reload_vault')
+  })
+
+  it('uses cached active mounted workspace entries on startup in Tauri mode', async () => {
+    await enableTauriMode()
+    const brian = { label: 'Brian', path: '/brian', alias: 'brian', available: true, mounted: true }
+    const laputa = { label: 'Laputa', path: '/laputa', alias: 'laputa', available: true, mounted: true }
+    const vaults = [laputa, brian]
+    const laputaStartupResponses: Partial<Record<string, VaultEntry[]>> = {
+      reload_vault: [
+        { ...mockEntries[0], path: '/laputa/note/fresh.md', filename: 'fresh.md', title: 'Fresh' },
+      ],
+      list_vault: [
+        { ...mockEntries[0], path: '/laputa/note/cached.md', filename: 'cached.md', title: 'Cached' },
+      ],
+    }
+
+    backendInvokeFn.mockImplementation(((cmd: string, args?: Record<string, unknown>) => {
+      const response = args?.path === '/laputa' ? laputaStartupResponses[cmd] : undefined
+      if (response) return Promise.resolve(response)
+      if (EMPTY_ARRAY_COMMANDS.has(cmd)) return Promise.resolve([])
+      return Promise.resolve(null)
+    }) as typeof defaultMockInvoke)
+
+    const { result } = renderHook(() => useVaultLoader('/laputa', vaults, '/laputa', vaults))
+
+    await waitFor(() => {
+      expect(result.current.entries.map((entry) => entry.title)).toEqual(['Cached'])
+    })
+
+    const laputaLoadCommands = backendInvokeFn.mock.calls
+      .filter(([, args]) => args?.path === '/laputa')
+      .map(([command]) => command)
+    expect(laputaLoadCommands).toContain('list_vault')
+    expect(laputaLoadCommands).not.toContain('reload_vault')
+  })
+
+  it('marks the vault unavailable when the initial load finds a missing active vault', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     backendInvokeFn.mockImplementation(((cmd: string) => {
-      if (cmd === 'list_vault') {
-        return Promise.resolve([
-          { ...mockEntries[0], path: '/vault/stale.md', filename: 'stale.md', title: 'Stale', isA: 'Type' },
-        ])
-      }
-      if (cmd === 'reload_vault') {
-        return Promise.resolve([
-          { ...mockEntries[0], path: '/vault/journal.md', filename: 'journal.md', title: 'Journal', isA: 'Type' },
-          { ...mockEntries[0], path: '/vault/2026-03-11.md', filename: '2026-03-11.md', title: 'March 11', isA: 'Journal' },
-        ])
-      }
-      if (cmd === 'get_modified_files') return Promise.resolve([])
-      if (cmd === 'list_vault_folders') return Promise.resolve([])
-      if (cmd === 'list_views') return Promise.resolve([])
+      if (isVaultLoadCommand(cmd)) return Promise.reject(new Error('No such file or directory'))
+      if (cmd === 'check_vault_exists') return Promise.resolve(false)
+      if (cmd === 'get_modified_files') return Promise.resolve(mockModifiedFiles)
+      if (cmd === 'list_vault_folders') return Promise.reject(new Error('Active vault is not available'))
+      if (cmd === 'list_views') return Promise.reject(new Error('Active vault is not available'))
       return Promise.resolve(null)
     }) as typeof defaultMockInvoke)
 
     const { result } = renderHook(() => useVaultLoader('/vault'))
 
     await waitFor(() => {
-      expect(result.current.entries.map((entry) => entry.title)).toEqual(['Journal', 'March 11'])
+      expect(result.current.unavailableVaultPath).toBe('/vault')
     })
-    const issuedCommands = backendInvokeFn.mock.calls.map(([command]) => command)
-    expect(issuedCommands).toContain('reload_vault')
-    expect(issuedCommands).not.toContain('list_vault')
+    expect(result.current.entries).toEqual([])
+    expect(result.current.folders).toEqual([])
+    expect(result.current.views).toEqual([])
+    expect(result.current.modifiedFiles).toEqual([])
+
+    warnSpy.mockRestore()
   })
 
   it('ignores stale reload_vault results after the vault path changes', async () => {
@@ -305,10 +467,12 @@ describe('useVaultLoader', () => {
 
     it('is a no-op for non-existent paths', async () => {
       const { result } = await renderVaultLoader()
+      const entriesBefore = result.current.entries
 
       act(() => { result.current.removeEntry('/vault/note/nonexistent.md') })
 
       expect(result.current.entries).toHaveLength(1)
+      expect(result.current.entries).toBe(entriesBefore)
     })
   })
 
@@ -323,6 +487,15 @@ describe('useVaultLoader', () => {
       })
 
       expect(result.current.entries).toHaveLength(0)
+    })
+
+    it('preserves entries reference when none of the paths exist', async () => {
+      const { result } = await renderVaultLoader()
+      const entriesBefore = result.current.entries
+
+      act(() => { result.current.removeEntries(['/vault/note/nonexistent.md']) })
+
+      expect(result.current.entries).toBe(entriesBefore)
     })
   })
 
@@ -343,6 +516,32 @@ describe('useVaultLoader', () => {
       act(() => { result.current.updateEntry('/vault/note/nonexistent.md', { archived: true }) })
 
       expect(result.current.entries).toBe(entriesBefore)
+    })
+
+    it('keeps entry metadata safe when a stale reload patch has undefined fields', async () => {
+      const { result } = await renderVaultLoader()
+
+      act(() => {
+        result.current.updateEntry('/vault/note/hello.md', {
+          title: undefined,
+          filename: undefined,
+          aliases: undefined,
+          outgoingLinks: undefined,
+          relationships: undefined,
+          properties: undefined,
+          snippet: undefined,
+        } as unknown as Partial<VaultEntry>)
+      })
+
+      expect(result.current.entries[0]).toEqual(expect.objectContaining({
+        title: 'hello',
+        filename: 'hello.md',
+        aliases: [],
+        outgoingLinks: [],
+        relationships: {},
+        properties: {},
+        snippet: '',
+      }))
     })
   })
 
@@ -465,6 +664,25 @@ describe('useVaultLoader', () => {
       act(() => { result.current.clearUnsaved('/vault/note/draft.md') })
 
       expect(result.current.getNoteStatus('/vault/note/draft.md')).toBe('new')
+    })
+
+    it('keeps unsaved state stable when repeated edits do not change tracked paths', async () => {
+      const { result } = await renderVaultLoader()
+      const path = '/vault/note/draft.md'
+
+      act(() => { result.current.trackUnsaved(path) })
+      const trackedPaths = result.current.unsavedPaths
+
+      act(() => { result.current.trackUnsaved(path) })
+
+      expect(result.current.unsavedPaths).toBe(trackedPaths)
+
+      act(() => { result.current.clearUnsaved(path) })
+      const clearedPaths = result.current.unsavedPaths
+
+      act(() => { result.current.clearUnsaved(path) })
+
+      expect(result.current.unsavedPaths).toBe(clearedPaths)
     })
 
     it('tracks and clears pendingSave states separately from unsaved/new markers', async () => {
@@ -653,14 +871,72 @@ describe('useVaultLoader', () => {
   })
 
   describe('loadModifiedFiles', () => {
+    it('coalesces overlapping modified-file refreshes while git status is in flight', async () => {
+      const firstStatus = createDeferred<ModifiedFile[]>()
+      const secondStatus = createDeferred<ModifiedFile[]>()
+      let statusCalls = 0
+      backendInvokeFn.mockImplementation(((cmd: string) => {
+        if (isVaultLoadCommand(cmd)) return Promise.resolve(mockEntries)
+        if (cmd === 'list_vault_folders' || cmd === 'list_views') return Promise.resolve([])
+        if (cmd === 'get_modified_files') {
+          statusCalls += 1
+          return statusCalls === 1 ? firstStatus.promise : secondStatus.promise
+        }
+        return Promise.resolve(null)
+      }) as typeof defaultMockInvoke)
+
+      const { result } = renderHook(() => useVaultLoader('/vault'))
+      await waitForEntries(result)
+
+      await act(async () => {
+        void result.current.loadModifiedFiles()
+        void result.current.loadModifiedFiles()
+        await Promise.resolve()
+      })
+
+      expect(statusCalls).toBe(1)
+
+      await act(async () => {
+        firstStatus.resolve([])
+        await Promise.resolve()
+      })
+
+      await waitFor(() => {
+        expect(statusCalls).toBe(2)
+      })
+
+      await act(async () => {
+        secondStatus.resolve(mockModifiedFiles)
+        await Promise.resolve()
+      })
+
+      await waitForModifiedFiles(result)
+    })
+
     it('refreshes modified files list', async () => {
-      const { result } = await renderVaultLoader()
+      let statusCalls = 0
+      backendInvokeFn.mockImplementation(((cmd: string) => {
+        if (isVaultLoadCommand(cmd)) return Promise.resolve(mockEntries)
+        if (cmd === 'list_vault_folders' || cmd === 'list_views') return Promise.resolve([])
+        if (cmd === 'get_modified_files') {
+          statusCalls += 1
+          return Promise.resolve(statusCalls === 1 ? [] : mockModifiedFiles)
+        }
+        return Promise.resolve(null)
+      }) as typeof defaultMockInvoke)
+
+      const { result } = renderHook(() => useVaultLoader('/vault'))
+      await waitForEntries(result)
+      await waitFor(() => {
+        expect(statusCalls).toBe(1)
+      })
 
       await act(async () => {
         await result.current.loadModifiedFiles()
       })
 
-      expect(result.current.modifiedFiles).toHaveLength(1)
+      await waitForModifiedFiles(result)
+      expect(statusCalls).toBe(2)
     })
 
     it('captures backend errors when modified files cannot be loaded', async () => {
@@ -703,9 +979,125 @@ describe('useVaultLoader', () => {
         title: 'Renamed',
       }))
     })
+
+    it('normalizes stale replacement metadata during reload-heavy note switching', async () => {
+      const { result } = await renderVaultLoader()
+
+      act(() => {
+        result.current.replaceEntry('/vault/note/hello.md', {
+          path: '/vault/note/reloaded.md',
+          title: undefined,
+          filename: undefined,
+          aliases: undefined,
+          outgoingLinks: undefined,
+          relationships: undefined,
+          properties: undefined,
+          snippet: undefined,
+        } as unknown as Partial<VaultEntry> & { path: string })
+      })
+
+      expect(result.current.entries[0]).toEqual(expect.objectContaining({
+        path: '/vault/note/reloaded.md',
+        filename: 'reloaded.md',
+        title: 'reloaded',
+        aliases: [],
+        outgoingLinks: [],
+        relationships: {},
+        properties: {},
+        snippet: '',
+      }))
+    })
+
+    it('preserves entries reference when the old path does not exist', async () => {
+      const { result } = await renderVaultLoader()
+      const entriesBefore = result.current.entries
+
+      act(() => {
+        result.current.replaceEntry('/vault/note/nonexistent.md', {
+          path: '/vault/note/renamed.md',
+          filename: 'renamed.md',
+        })
+      })
+
+      expect(result.current.entries).toBe(entriesBefore)
+    })
   })
 
   describe('reloadVault', () => {
+    it('reports reload progress while reload_vault is pending', async () => {
+      const reload = createDeferred<VaultEntry[]>()
+      backendInvokeFn.mockImplementation(((cmd: string) => {
+        if (cmd === 'list_vault') return Promise.resolve(mockEntries)
+        if (cmd === 'reload_vault') return reload.promise
+        if (cmd === 'get_modified_files') return Promise.resolve([])
+        if (cmd === 'list_vault_folders') return Promise.resolve([])
+        if (cmd === 'list_views') return Promise.resolve([])
+        return Promise.resolve(null)
+      }) as typeof defaultMockInvoke)
+
+      const { result } = await renderVaultLoader()
+
+      let pendingReload: Promise<VaultEntry[]> | null = null
+      act(() => {
+        pendingReload = result.current.reloadVault()
+      })
+
+      expect(result.current.isReloading).toBe(true)
+
+      await act(async () => {
+        reload.resolve(mockEntries)
+        await pendingReload!
+      })
+
+      expect(result.current.isReloading).toBe(false)
+    })
+
+    it('serializes overlapping vault reloads and runs one trailing reload', async () => {
+      const firstReload = createDeferred<VaultEntry[]>()
+      const secondReload = createDeferred<VaultEntry[]>()
+      let reloadCalls = 0
+      backendInvokeFn.mockImplementation(((cmd: string) => {
+        if (cmd === 'list_vault') return Promise.resolve(mockEntries)
+        if (cmd === 'reload_vault') {
+          reloadCalls += 1
+          return reloadCalls === 1 ? firstReload.promise : secondReload.promise
+        }
+        if (cmd === 'get_modified_files' || cmd === 'list_vault_folders' || cmd === 'list_views') return Promise.resolve([])
+        return Promise.resolve(null)
+      }) as typeof defaultMockInvoke)
+
+      const { result } = await renderVaultLoader()
+
+      let firstReloadPromise: Promise<VaultEntry[]> | undefined
+      await act(async () => {
+        firstReloadPromise = result.current.reloadVault()
+        void result.current.reloadVault()
+        await Promise.resolve()
+      })
+
+      expect(reloadCalls).toBe(1)
+
+      await act(async () => {
+        firstReload.resolve([mockEntries[0]])
+        await firstReloadPromise
+      })
+
+      await waitFor(() => {
+        expect(reloadCalls).toBe(2)
+      })
+
+      await act(async () => {
+        secondReload.resolve([
+          { ...mockEntries[0], path: '/vault/note/trailing.md', filename: 'trailing.md', title: 'Trailing' },
+        ])
+        await Promise.resolve()
+      })
+
+      await waitFor(() => {
+        expect(result.current.entries[0]?.title).toBe('Trailing')
+      })
+    })
+
     it('refreshes entries from reload_vault and reloads modified files', async () => {
       const reloadedEntry = {
         ...mockEntries[0],
@@ -755,6 +1147,46 @@ describe('useVaultLoader', () => {
 
       expect(entries).toEqual([])
       expect(result.current.entries).toEqual(mockEntries)
+      warnSpy.mockRestore()
+    })
+
+    it('clears stale entries and marks the vault unavailable when the active vault disappears', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const initialViews = [{
+        filename: 'work.yml',
+        definition: {
+          name: 'Work',
+          icon: null,
+          color: null,
+          order: null,
+          sort: null,
+          filters: { all: [] },
+        },
+      }]
+      backendInvokeFn.mockImplementation(((cmd: string) => {
+        if (cmd === 'list_vault') return Promise.resolve(mockEntries)
+        if (cmd === 'reload_vault') return Promise.reject(new Error('No such file or directory'))
+        if (cmd === 'check_vault_exists') return Promise.resolve(false)
+        if (cmd === 'get_modified_files') return Promise.resolve(mockModifiedFiles)
+        if (cmd === 'list_vault_folders') return Promise.resolve([{ name: 'note', path: '/vault/note', children: [] }])
+        if (cmd === 'list_views') return Promise.resolve(initialViews)
+        return Promise.resolve(null)
+      }) as typeof defaultMockInvoke)
+
+      const { result } = await renderVaultLoader()
+      await waitFor(() => expect(result.current.views).toHaveLength(1))
+
+      let entries: VaultEntry[] = []
+      await act(async () => {
+        entries = await result.current.reloadVault()
+      })
+
+      expect(entries).toEqual([])
+      expect(result.current.entries).toEqual([])
+      expect(result.current.folders).toEqual([])
+      expect(result.current.views).toEqual([])
+      expect(result.current.modifiedFiles).toEqual([])
+      expect(result.current.unavailableVaultPath).toBe('/vault')
       warnSpy.mockRestore()
     })
   })
@@ -819,77 +1251,84 @@ describe('useVaultLoader', () => {
 
 describe('resolveNoteStatus', () => {
   const mf = (path: string, status: string): ModifiedFile => ({ path, relativePath: path.replace('/vault/', ''), status })
+  const status = (
+    path: string,
+    newPaths: Set<string>,
+    modifiedFiles: ModifiedFile[],
+    pendingSavePaths?: Set<string>,
+    unsavedPaths?: Set<string>,
+  ) => resolveNoteStatus({ path, newPaths, modifiedFiles, pendingSavePaths, unsavedPaths })
 
   it('returns new when path is in newPaths (not yet on disk)', () => {
-    expect(resolveNoteStatus('/vault/x.md', new Set(['/vault/x.md']), [])).toBe('new')
+    expect(status('/vault/x.md', new Set(['/vault/x.md']), [])).toBe('new')
   })
 
   it('returns new for untracked files in git', () => {
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [mf('/vault/x.md', 'untracked')])).toBe('new')
+    expect(status('/vault/x.md', new Set(), [mf('/vault/x.md', 'untracked')])).toBe('new')
   })
 
   it('returns new for added files in git', () => {
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [mf('/vault/x.md', 'added')])).toBe('new')
+    expect(status('/vault/x.md', new Set(), [mf('/vault/x.md', 'added')])).toBe('new')
   })
 
   it('returns modified for git-modified files', () => {
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [mf('/vault/x.md', 'modified')])).toBe('modified')
+    expect(status('/vault/x.md', new Set(), [mf('/vault/x.md', 'modified')])).toBe('modified')
   })
 
   it('returns clean for files not in git status', () => {
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [])).toBe('clean')
+    expect(status('/vault/x.md', new Set(), [])).toBe('clean')
   })
 
   it('returns modified for deleted files so deleted previews keep diff affordances', () => {
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [mf('/vault/x.md', 'deleted')])).toBe('modified')
+    expect(status('/vault/x.md', new Set(), [mf('/vault/x.md', 'deleted')])).toBe('modified')
   })
 
   it('returns clean for unsupported git statuses', () => {
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [mf('/vault/x.md', 'renamed')])).toBe('clean')
+    expect(status('/vault/x.md', new Set(), [mf('/vault/x.md', 'renamed')])).toBe('clean')
   })
 
   it('newPaths takes priority over git modified', () => {
-    expect(resolveNoteStatus('/vault/x.md', new Set(['/vault/x.md']), [mf('/vault/x.md', 'modified')])).toBe('new')
+    expect(status('/vault/x.md', new Set(['/vault/x.md']), [mf('/vault/x.md', 'modified')])).toBe('new')
   })
 
   it('pendingSave takes priority over new status', () => {
     const pendingSave = new Set(['/vault/x.md'])
-    expect(resolveNoteStatus('/vault/x.md', new Set(['/vault/x.md']), [], pendingSave)).toBe('pendingSave')
+    expect(status('/vault/x.md', new Set(['/vault/x.md']), [], pendingSave)).toBe('pendingSave')
   })
 
   it('pendingSave takes priority over modified status', () => {
     const pendingSave = new Set(['/vault/x.md'])
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [mf('/vault/x.md', 'modified')], pendingSave)).toBe('pendingSave')
+    expect(status('/vault/x.md', new Set(), [mf('/vault/x.md', 'modified')], pendingSave)).toBe('pendingSave')
   })
 
   it('pendingSave takes priority over clean status', () => {
     const pendingSave = new Set(['/vault/x.md'])
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [], pendingSave)).toBe('pendingSave')
+    expect(status('/vault/x.md', new Set(), [], pendingSave)).toBe('pendingSave')
   })
 
   it('without pendingSavePaths parameter, behavior is unchanged', () => {
     // Omitting the optional parameter should produce the same results as before
-    expect(resolveNoteStatus('/vault/x.md', new Set(['/vault/x.md']), [])).toBe('new')
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [mf('/vault/x.md', 'modified')])).toBe('modified')
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [])).toBe('clean')
+    expect(status('/vault/x.md', new Set(['/vault/x.md']), [])).toBe('new')
+    expect(status('/vault/x.md', new Set(), [mf('/vault/x.md', 'modified')])).toBe('modified')
+    expect(status('/vault/x.md', new Set(), [])).toBe('clean')
   })
 
   it('empty pendingSavePaths set does not affect other statuses', () => {
     const emptyPending = new Set<string>()
-    expect(resolveNoteStatus('/vault/x.md', new Set(['/vault/x.md']), [], emptyPending)).toBe('new')
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [mf('/vault/x.md', 'modified')], emptyPending)).toBe('modified')
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [], emptyPending)).toBe('clean')
+    expect(status('/vault/x.md', new Set(['/vault/x.md']), [], emptyPending)).toBe('new')
+    expect(status('/vault/x.md', new Set(), [mf('/vault/x.md', 'modified')], emptyPending)).toBe('modified')
+    expect(status('/vault/x.md', new Set(), [], emptyPending)).toBe('clean')
   })
 
   it('unsaved takes priority over all other statuses', () => {
     const unsaved = new Set(['/vault/x.md'])
-    expect(resolveNoteStatus('/vault/x.md', new Set(['/vault/x.md']), [], undefined, unsaved)).toBe('unsaved')
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [mf('/vault/x.md', 'modified')], undefined, unsaved)).toBe('unsaved')
-    expect(resolveNoteStatus('/vault/x.md', new Set(['/vault/x.md']), [], new Set(['/vault/x.md']), unsaved)).toBe('unsaved')
+    expect(status('/vault/x.md', new Set(['/vault/x.md']), [], undefined, unsaved)).toBe('unsaved')
+    expect(status('/vault/x.md', new Set(), [mf('/vault/x.md', 'modified')], undefined, unsaved)).toBe('unsaved')
+    expect(status('/vault/x.md', new Set(['/vault/x.md']), [], new Set(['/vault/x.md']), unsaved)).toBe('unsaved')
   })
 
   it('without unsavedPaths parameter, behavior is unchanged', () => {
-    expect(resolveNoteStatus('/vault/x.md', new Set(['/vault/x.md']), [])).toBe('new')
-    expect(resolveNoteStatus('/vault/x.md', new Set(), [mf('/vault/x.md', 'modified')])).toBe('modified')
+    expect(status('/vault/x.md', new Set(['/vault/x.md']), [])).toBe('new')
+    expect(status('/vault/x.md', new Set(), [mf('/vault/x.md', 'modified')])).toBe('modified')
   })
 })

@@ -1,10 +1,10 @@
+import { CalendarBlank as CalendarIcon, Check, X } from '@phosphor-icons/react'
 import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Calendar } from '@/components/ui/calendar'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { CalendarIcon, Check, X } from 'lucide-react'
 import {
   type PropertyDisplayMode,
   formatDateValue,
@@ -13,11 +13,12 @@ import {
 import { StatusPill, StatusDropdown } from './StatusDropdown'
 import { DISPLAY_MODE_OPTIONS, DISPLAY_MODE_ICONS } from '../utils/propertyTypes'
 import { translate, type AppLocale } from '../lib/i18n'
+import { useDateDisplayFormat } from '../hooks/useAppPreferences'
 
 function parseDateValue(value: string): Date | undefined {
   const iso = toISODate(value)
-  const d = new Date(iso + 'T00:00:00')
-  return isNaN(d.getTime()) ? undefined : d
+  const d = new Date(`${iso}T00:00:00`)
+  return Number.isNaN(d.getTime()) ? undefined : d
 }
 
 function dateToISO(day: Date): string {
@@ -43,7 +44,7 @@ function canSubmitProperty({ key, value, displayMode }: { key: string; value: st
 function AddBooleanInput({ value, locale, onChange }: { value: string; locale: AppLocale; onChange: (v: string) => void }) {
   const boolVal = value.toLowerCase() === 'true'
   return (
-    <button
+    <button type="button"
       className="h-[26px] min-w-[60px] flex-1 rounded border border-border bg-muted px-1.5 text-[12px] text-secondary-foreground transition-colors hover:bg-accent"
       onClick={() => onChange(boolVal ? 'false' : 'true')}
       data-testid="add-property-boolean-toggle"
@@ -53,13 +54,22 @@ function AddBooleanInput({ value, locale, onChange }: { value: string; locale: A
   )
 }
 
-function AddDateInput({ value, locale, onChange }: { value: string; locale: AppLocale; onChange: (v: string) => void }) {
+function AddDateInput({
+  value,
+  locale,
+  onChange,
+}: {
+  value: string
+  locale: AppLocale
+  onChange: (v: string) => void
+}) {
+  const dateDisplayFormat = useDateDisplayFormat()
   const selectedDate = value ? parseDateValue(value) : undefined
-  const formatted = value ? formatDateValue(value) : ''
+  const formatted = value ? formatDateValue(value, dateDisplayFormat, locale) : ''
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <button
+        <button type="button"
           className="inline-flex h-[26px] min-w-[60px] flex-1 cursor-pointer items-center gap-1 rounded border border-border bg-muted px-1.5 text-[12px] transition-colors hover:bg-accent"
           data-testid="add-property-date-trigger"
         >
@@ -69,7 +79,7 @@ function AddDateInput({ value, locale, onChange }: { value: string; locale: AppL
           </span>
         </button>
       </PopoverTrigger>
-      <PopoverContent className="w-auto p-0" align="start" side="left">
+      <PopoverContent className="w-auto p-0" align="start" side="bottom">
         <Calendar
           mode="single"
           selected={selectedDate}
@@ -85,7 +95,7 @@ function AddStatusInput({ value, onChange, vaultStatuses }: { value: string; onC
   const [showDropdown, setShowDropdown] = useState(false)
   return (
     <span className="relative inline-flex min-w-[60px] flex-1 items-center">
-      <button
+      <button type="button"
         className="inline-flex h-[26px] min-w-[60px] flex-1 cursor-pointer items-center gap-1 rounded border border-border bg-muted px-1.5 text-[12px] transition-colors hover:bg-accent"
         onClick={() => setShowDropdown(true)}
         data-testid="add-property-status-trigger"

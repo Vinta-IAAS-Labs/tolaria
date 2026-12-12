@@ -1,4 +1,5 @@
-import { test, expect } from '@playwright/test'
+import { test, expect, type Page } from '@playwright/test'
+import { sendShortcut } from './helpers'
 
 type MockHandlers = Record<string, (args?: unknown) => unknown>
 type MockWindow = Window & {
@@ -41,7 +42,7 @@ const slowVaultEntries = [
   },
 ]
 
-test('slow vault open shows the app shell skeleton until notes load @smoke', async ({ page }) => {
+async function installSlowVaultMock(page: Page): Promise<void> {
   await page.addInitScript((entries) => {
     localStorage.setItem('tolaria_welcome_dismissed', '1')
     localStorage.setItem('tolaria:ai-agents-onboarding-dismissed', '1')
@@ -95,17 +96,45 @@ test('slow vault open shows the app shell skeleton until notes load @smoke', asy
       },
     })
   }, slowVaultEntries)
+}
 
-  await page.goto('/', { waitUntil: 'domcontentloaded' })
-
-  await expect(page.getByTestId('vault-loading-skeleton')).toBeVisible()
+async function expectUnifiedShellWhileVaultLoads(page: Page): Promise<void> {
+  await expect(page.getByTestId('startup-shell-fallback')).toBeVisible({ timeout: 5_000 })
+  await expect(page.getByTestId('vault-loading-skeleton')).not.toBeVisible()
+  await expect(page.getByTestId('sidebar-loading-favorites')).not.toBeVisible()
+  await expect(page.getByTestId('sidebar-loading-views')).not.toBeVisible()
+  await expect(page.getByTestId('sidebar-loading-types')).not.toBeVisible()
+  await expect(page.getByTestId('sidebar-loading-folders')).not.toBeVisible()
+  await expect(page.getByTestId('note-list-loading-skeleton')).not.toBeVisible()
+  await expect(page.getByTestId('breadcrumb-title-skeleton')).not.toBeVisible()
+  await expect(page.getByTestId('editor-content-skeleton')).not.toBeVisible()
   await expect(page.getByText('Select a note to start editing')).not.toBeVisible()
+  await expect(page.getByTestId('status-vault-reloading')).not.toBeVisible()
+}
 
+async function resolveVaultScan(page: Page): Promise<void> {
   await page.evaluate(() => {
     (window as MockWindow).__resolveVaultScan?.()
   })
+}
 
+async function expectLoadedVaultSearch(page: Page): Promise<void> {
+  await expect(page.getByTestId('note-list-container')).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByTestId('startup-shell-fallback')).not.toBeVisible()
   await expect(page.getByTestId('vault-loading-skeleton')).not.toBeVisible()
-  await expect(page.getByTestId('note-list-container')).toBeVisible()
+  await expect(page.getByTestId('status-vault-reloading')).not.toBeVisible()
   await expect(page.getByText('Large Vault Note')).toBeVisible()
+
+  await sendShortcut(page, 'p', ['Control'])
+  await expect(page.getByTestId('quick-open-palette')).toBeVisible({ timeout: 5_000 })
+  await expect(page.getByTestId('quick-open-palette').getByText('Large Vault Note')).toBeVisible()
+}
+
+test('slow vault open keeps one startup shell visible while notes load', async ({ page }) => {
+  await installSlowVaultMock(page)
+  await page.goto('/', { waitUntil: 'domcontentloaded' })
+  await expect(page.locator('#tolaria-boot-diagnostics')).toHaveCount(0)
+  await expectUnifiedShellWhileVaultLoads(page)
+  await resolveVaultScan(page)
+  await expectLoadedVaultSearch(page)
 })

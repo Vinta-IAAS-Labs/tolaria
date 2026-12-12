@@ -5,10 +5,10 @@ import { saveSortPreferences } from '../../utils/noteListHelpers'
 import {
   useChangeStatusResolver,
   useListPropertyPicker,
-  useMultiSelectKeyboard,
   useNoteListInteractions,
   useNoteListSearch,
   useNoteListSort,
+  useVisibleNotesSync,
 } from './noteListHooks'
 
 const localStorageMock = (() => {
@@ -63,7 +63,7 @@ vi.mock('../../hooks/useNoteListKeyboard', () => ({
 }))
 
 vi.mock('../../hooks/useTabManagement', () => ({
-  prefetchNoteContent: (path: string) => prefetchNoteContentMock(path),
+  prefetchNoteContent: (entry: VaultEntry) => prefetchNoteContentMock(entry),
 }))
 
 vi.mock('./noteListUtils', async () => {
@@ -217,6 +217,32 @@ describe('noteListHooks extra', () => {
     expect(result.current.sortPrefs.__list__).toEqual({ option: 'title', direction: 'asc' })
   })
 
+  it('uses shorthand type sort fields as custom properties', () => {
+    const typeDocument = makeEntry({
+      path: '/vault/types/memory.md',
+      filename: 'memory.md',
+      title: 'Memory',
+      isA: 'Type',
+      sort: 'date:desc',
+    })
+    const memoryEntry = makeEntry({
+      isA: 'Memory',
+      properties: { date: '2026-05-06' },
+    })
+
+    const { result } = renderHook(() =>
+      useNoteListSort({
+        entries: [typeDocument, memoryEntry],
+        selection: { kind: 'sectionGroup', type: 'Memory', label: 'Memory' },
+        modifiedPathSet: new Set<string>(),
+        modifiedSuffixes: [],
+      }),
+    )
+
+    expect(result.current.listSort).toBe('property:date')
+    expect(result.current.listDirection).toBe('desc')
+  })
+
   it('prefers selected view sort config and persists list sort changes back to the view definition', () => {
     const onUpdateViewDefinition = vi.fn()
     const view: ViewFile = {
@@ -251,63 +277,31 @@ describe('noteListHooks extra', () => {
     expect(onUpdateViewDefinition).toHaveBeenCalledWith(view.filename, { sort: 'modified:desc' })
   })
 
-  it('handles keyboard shortcuts for multi-select flows and ignores select-all in focused inputs', () => {
-    const onArchive = vi.fn()
-    const onDelete = vi.fn()
+  it('keeps bare custom-property saved view sorts visible when entries are missing the property', () => {
+    const view: ViewFile = {
+      filename: 'priority.view',
+      definition: {
+        name: 'Priority',
+        icon: null,
+        color: null,
+        sort: 'priority:asc',
+        filters: { all: [] },
+      },
+    }
 
-    multiSelectState.isMultiSelecting = true
-    renderHook(() => useMultiSelectKeyboard(multiSelectState as never, false, onArchive, onDelete))
+    const { result } = renderHook(() =>
+      useNoteListSort({
+        entries: [makeEntry({ title: 'Alpha', properties: {} })],
+        selection: { kind: 'view', filename: view.filename },
+        modifiedPathSet: new Set<string>(),
+        modifiedSuffixes: [],
+        views: [view],
+      }),
+    )
 
-    act(() => {
-      window.dispatchEvent(new KeyboardEvent('keydown', {
-        key: 'Escape',
-        bubbles: true,
-        cancelable: true,
-      }))
-    })
-    expect(multiSelectState.clear).toHaveBeenCalled()
-
-    const input = document.createElement('input')
-    document.body.appendChild(input)
-    input.focus()
-
-    act(() => {
-      window.dispatchEvent(new KeyboardEvent('keydown', {
-        key: 'a',
-        metaKey: true,
-        bubbles: true,
-        cancelable: true,
-      }))
-    })
-    expect(multiSelectState.selectAll).not.toHaveBeenCalled()
-
-    input.blur()
-    input.remove()
-
-    act(() => {
-      window.dispatchEvent(new KeyboardEvent('keydown', {
-        key: 'a',
-        metaKey: true,
-        bubbles: true,
-        cancelable: true,
-      }))
-      window.dispatchEvent(new KeyboardEvent('keydown', {
-        key: 'e',
-        metaKey: true,
-        bubbles: true,
-        cancelable: true,
-      }))
-      window.dispatchEvent(new KeyboardEvent('keydown', {
-        key: 'Delete',
-        metaKey: true,
-        bubbles: true,
-        cancelable: true,
-      }))
-    })
-
-    expect(multiSelectState.selectAll).toHaveBeenCalledOnce()
-    expect(onArchive).toHaveBeenCalledOnce()
-    expect(onDelete).toHaveBeenCalledOnce()
+    expect(result.current.listSort).toBe('property:priority')
+    expect(result.current.listDirection).toBe('asc')
+    expect(result.current.customProperties).toContain('priority')
   })
 
   it('matches change status by relative path suffix and returns undefined outside the changes view', () => {
@@ -435,12 +429,11 @@ describe('noteListHooks extra', () => {
     const { result } = renderHook(() =>
       useNoteListInteractions({
         searched: [deletedEntry, liveEntry],
-        searchedGroups: [],
+        visibleEntries: [deletedEntry, liveEntry],
         selectedNotePath: deletedEntry.path,
         selection: { kind: 'filter', filter: 'changes' },
         noteListFilter: 'open',
         isChangesView: true,
-        entityEntry: null,
         searchVisible: false,
         toggleSearch: vi.fn(),
         onReplaceActiveTab,
@@ -475,8 +468,8 @@ describe('noteListHooks extra', () => {
     expect(onOpenDeletedNote).toHaveBeenCalledWith(deletedEntry)
     expect(onReplaceActiveTab).toHaveBeenCalledWith(liveEntry)
     expect(onAutoTriggerDiff).toHaveBeenCalledOnce()
-    expect(prefetchNoteContentMock).toHaveBeenCalledWith(liveEntry.path)
-    expect(prefetchNoteContentMock).not.toHaveBeenCalledWith(imageEntry.path)
+    expect(prefetchNoteContentMock).toHaveBeenCalledWith(liveEntry)
+    expect(prefetchNoteContentMock).not.toHaveBeenCalledWith(imageEntry)
 
     vi.useRealTimers()
   })
@@ -499,12 +492,11 @@ describe('noteListHooks extra', () => {
     const { result } = renderHook(() =>
       useNoteListInteractions({
         searched: [deletedEntry, liveEntry],
-        searchedGroups: [],
+        visibleEntries: [deletedEntry, liveEntry],
         selectedNotePath: liveEntry.path,
         selection: { kind: 'filter', filter: 'changes' },
         noteListFilter: 'open',
         isChangesView: true,
-        entityEntry: null,
         searchVisible: false,
         toggleSearch: vi.fn(),
         onReplaceActiveTab,
@@ -530,3 +522,30 @@ describe('noteListHooks extra', () => {
     expect(onOpenDeletedNote).toHaveBeenCalledWith(deletedEntry)
   })
 })
+
+describe("shared visible note order", () => {
+	it("keeps neighborhood order stable and filters deleted entries only for app consumers", () => {
+		const entity = makeEntry({ path: "/vault/entity.md" });
+		const first = makeEntry({ path: "/vault/first.md" });
+		const deleted = makeDeletedEntry();
+		const visibleNotesRef = { current: [] as VaultEntry[] };
+		const options = {
+			visibleNotesRef,
+			isEntityView: true,
+			entityEntry: entity,
+			searched: [first],
+			searchedGroups: [{ entries: [deleted, first] }],
+		};
+		const hook = renderHook((props) => useVisibleNotesSync(props), {
+			initialProps: options,
+		});
+		const order = hook.result.current;
+		expect(order).toEqual([entity, deleted, first]);
+		expect(visibleNotesRef.current).toEqual([entity, first]);
+		hook.rerender({ ...options });
+		expect(hook.result.current).toBe(order);
+		hook.rerender({ ...options, isEntityView: false });
+		expect(hook.result.current).toBe(options.searched);
+		expect(visibleNotesRef.current).toEqual([first]);
+	});
+});

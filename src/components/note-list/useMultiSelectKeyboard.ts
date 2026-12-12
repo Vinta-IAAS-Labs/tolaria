@@ -1,17 +1,28 @@
 import { useEffect } from 'react'
+import type { RefObject } from 'react'
 import type { MultiSelectState } from '../../hooks/useMultiSelect'
+import { isEditingSurfaceFocused } from '../../utils/editingSurfaceFocus'
 
 interface UseMultiSelectKeyboardOptions {
   multiSelect: MultiSelectState
   isEntityView: boolean
+  containerRef: RefObject<HTMLElement | null>
   onBulkOrganize?: () => void
   onBulkDelete?: () => void
   enableActionShortcuts?: boolean
 }
 
-function isInputFocused(): boolean {
-  const el = document.activeElement
-  return el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || !!(el as HTMLElement)?.isContentEditable
+function isInputHtmlElementFocused(): boolean {
+  const activeHTMLElement = document.activeElement
+  if (!(activeHTMLElement instanceof HTMLElement)) return false
+
+  return activeHTMLElement.tagName === 'INPUT'
+    || activeHTMLElement.tagName === 'TEXTAREA'
+    || activeHTMLElement.isContentEditable
+}
+
+function isFocusOwnedByEditor(): boolean {
+  return isInputHtmlElementFocused() || isEditingSurfaceFocused()
 }
 
 function usesCommandModifier(event: KeyboardEvent): boolean {
@@ -24,10 +35,30 @@ function clearSelectionOnEscape(event: KeyboardEvent, multiSelect: MultiSelectSt
   multiSelect.clear()
 }
 
-function selectVisibleNotes(event: KeyboardEvent, multiSelect: MultiSelectState, isEntityView: boolean) {
-  if (event.key !== 'a' || !(event.metaKey || event.ctrlKey) || isEntityView || isInputFocused()) return
+function noteListHasFocus(containerRef: RefObject<HTMLElement | null>): boolean {
+  const container = containerRef.current
+  return container?.contains(document.activeElement) ?? false
+}
+
+// Cmd+A belongs to whatever has focus: only a focused note list selects its notes (TOL-495).
+function canSelectVisibleNotes(
+  event: KeyboardEvent,
+  options: Pick<UseMultiSelectKeyboardOptions, 'isEntityView' | 'containerRef'>,
+): boolean {
+  return event.key === 'a'
+    && usesCommandModifier(event)
+    && !options.isEntityView
+    && !isInputHtmlElementFocused()
+    && noteListHasFocus(options.containerRef)
+}
+
+function selectVisibleNotes(
+  event: KeyboardEvent,
+  options: Pick<UseMultiSelectKeyboardOptions, 'multiSelect' | 'isEntityView' | 'containerRef'>,
+) {
+  if (!canSelectVisibleNotes(event, options)) return
   event.preventDefault()
-  multiSelect.selectAll()
+  options.multiSelect.selectAll()
 }
 
 function canRunBulkShortcut(
@@ -38,7 +69,8 @@ function canRunBulkShortcut(
     options.enableActionShortcuts
     && !event.defaultPrevented
     && options.multiSelect.isMultiSelecting
-    && usesCommandModifier(event),
+    && usesCommandModifier(event)
+    && !isFocusOwnedByEditor(),
   )
 }
 
@@ -72,7 +104,7 @@ export function useMultiSelectKeyboard(options: UseMultiSelectKeyboardOptions) {
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       clearSelectionOnEscape(event, options.multiSelect)
-      selectVisibleNotes(event, options.multiSelect, options.isEntityView)
+      selectVisibleNotes(event, options)
       runBulkShortcut(event, options)
     }
 

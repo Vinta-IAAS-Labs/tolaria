@@ -1,8 +1,53 @@
+use chrono::Datelike;
 use serde::Serialize;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 use tauri::{ipc::Channel, AppHandle, Runtime, Url};
 use tauri_plugin_updater::UpdaterExt;
+mod timeout;
+use timeout::timeout_updater_check;
 
+const ALPHA_UPDATER_ENDPOINT: &str = "https://tolaria.md/alpha/latest.json";
 const RELEASES_BASE_URL: &str = "https://refactoringhq.github.io/tolaria";
+const POISONED_STABLE_RECOVERY_FLOOR: &str = "2026.8.19";
+const UPDATER_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+pub const SYSTEM_PACKAGE_UPDATE_MESSAGE: &str = "system-package-updates-use-package-manager";
+
+fn system_package_update_required() -> bool {
+    let is_linux = cfg!(target_os = "linux");
+    let is_appimage = std::env::var_os("APPIMAGE").is_some();
+    let is_system_package = is_linux
+        && !is_appimage
+        && std::fs::read_link("/proc/self/exe")
+            .is_ok_and(|executable| package_manager_owns_executable(&executable));
+    requires_package_manager_update(is_linux, is_appimage, is_system_package)
+}
+
+fn package_manager_owns_executable(executable: &Path) -> bool {
+    ["dpkg-query", "rpm"].into_iter().any(|manager| {
+        let mut command = Command::new(manager);
+        if manager == "dpkg-query" {
+            command.arg("--search");
+        } else {
+            command.arg("-qf");
+        }
+        command
+            .arg(executable)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+fn requires_package_manager_update(
+    is_linux: bool,
+    is_appimage: bool,
+    is_system_package: bool,
+) -> bool {
+    is_linux && !is_appimage && is_system_package
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,20 +93,104 @@ impl ReleaseChannel {
         }
     }
 
-    fn updater_endpoint(self) -> Result<Url, String> {
-        let endpoint = format!("{}/{}/latest.json", RELEASES_BASE_URL, self.as_str());
-        Url::parse(&endpoint).map_err(|e| format!("Invalid updater endpoint: {e}"))
+    fn updater_endpoints(self) -> Result<Vec<Url>, String> {
+        let endpoint = match self {
+            Self::Alpha => ALPHA_UPDATER_ENDPOINT.to_string(),
+            Self::Stable => format!("{}/{}/latest.json", RELEASES_BASE_URL, self.as_str()),
+        };
+        Url::parse(&endpoint)
+            .map_err(|e| format!("Invalid updater endpoint: {e}"))
+            .map(|primary| {
+                let mut endpoints = vec![primary];
+                if self == Self::Alpha {
+                    if let Ok(fallback) =
+                        Url::parse(&format!("{}/alpha/latest.json", RELEASES_BASE_URL))
+                    {
+                        endpoints.push(fallback);
+                    }
+                }
+                endpoints
+            })
     }
+}
+
+fn parse_calendar_date(value: &str) -> Option<(i32, u32, u32)> {
+    let mut parts = value.split('.');
+    let year = parts.next()?.parse().ok()?;
+    let month = parts.next()?.parse().ok()?;
+    let day = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    Some((year, month, day))
+}
+
+fn calendar_version_date(version: &str) -> Option<chrono::NaiveDate> {
+    let core = version.split_once('-').map_or(version, |(value, _)| value);
+    let (year, month, day) = parse_calendar_date(core)?;
+    chrono::NaiveDate::from_ymd_opt(year, month, day)
+}
+
+fn should_recover_poisoned_calendar_version(
+    current_version: &str,
+    remote_version: &str,
+    today: chrono::NaiveDate,
+) -> bool {
+    let Some(current_date) = calendar_version_date(current_version) else {
+        return false;
+    };
+    let Some(remote_date) = calendar_version_date(remote_version) else {
+        return false;
+    };
+    let tomorrow = today.succ_opt().unwrap_or(today);
+    let recovery_floor = calendar_version_date(POISONED_STABLE_RECOVERY_FLOOR)
+        .expect("the stable recovery floor must be a valid calendar version");
+    let stable_recovery =
+        current_date.year() == 2027 && remote_date.year() == 2026 && remote_date >= recovery_floor;
+
+    (stable_recovery || (current_date > tomorrow && remote_date >= today))
+        && remote_date <= tomorrow
+}
+
+fn should_install_update(
+    current_version: &str,
+    remote_version: &str,
+    remote_is_semver_newer: bool,
+    today: chrono::NaiveDate,
+) -> bool {
+    remote_is_semver_newer
+        || should_recover_poisoned_calendar_version(current_version, remote_version, today)
 }
 
 fn build_updater<R: Runtime>(
     app_handle: &AppHandle<R>,
-    release_channel: ReleaseChannel,
+    endpoints: Vec<Url>,
 ) -> Result<tauri_plugin_updater::Updater, String> {
-    app_handle
+    build_updater_with_timeout(app_handle, endpoints, UPDATER_HTTP_TIMEOUT)
+}
+
+fn build_updater_with_timeout<R: Runtime>(
+    app_handle: &AppHandle<R>,
+    endpoints: Vec<Url>,
+    request_timeout: Duration,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    let builder = app_handle
         .updater_builder()
-        .endpoints(vec![release_channel.updater_endpoint()?])
-        .map_err(|e| format!("Failed to configure updater endpoint: {e}"))?
+        .version_comparator(|current, release| {
+            let remote_is_semver_newer = release.version > current;
+            should_install_update(
+                &current.to_string(),
+                &release.version.to_string(),
+                remote_is_semver_newer,
+                chrono::Utc::now().date_naive(),
+            )
+        })
+        .timeout(request_timeout)
+        .endpoints(endpoints)
+        .map_err(|e| format!("Failed to configure updater endpoint: {e}"))?;
+
+    builder
         .build()
         .map_err(|e| format!("Failed to build updater: {e}"))
 }
@@ -75,41 +204,24 @@ fn to_update_metadata(update: tauri_plugin_updater::Update) -> AppUpdateMetadata
     }
 }
 
-pub async fn check_for_app_update<R: Runtime>(
-    app_handle: AppHandle<R>,
-    release_channel: Option<String>,
-) -> Result<Option<AppUpdateMetadata>, String> {
-    let channel = ReleaseChannel::from_settings_value(release_channel.as_deref());
-    let updater = build_updater(&app_handle, channel)?;
-    let update = updater
-        .check()
-        .await
-        .map_err(|e| format!("Failed to check for updates: {e}"))?;
-
-    Ok(update.map(to_update_metadata))
-}
-
-pub async fn download_and_install_app_update<R: Runtime>(
-    app_handle: AppHandle<R>,
-    release_channel: Option<String>,
-    expected_version: String,
-    on_event: Channel<AppUpdateDownloadEvent>,
+fn ensure_expected_update_version(
+    update: &tauri_plugin_updater::Update,
+    expected_version: &str,
 ) -> Result<(), String> {
-    let channel = ReleaseChannel::from_settings_value(release_channel.as_deref());
-    let updater = build_updater(&app_handle, channel)?;
-    let update = updater
-        .check()
-        .await
-        .map_err(|e| format!("Failed to refresh update metadata: {e}"))?
-        .ok_or_else(|| "No update is currently available".to_string())?;
-
-    if update.version != expected_version {
-        return Err(format!(
-            "Expected update version {}, found {}",
-            expected_version, update.version
-        ));
+    if update.version == expected_version {
+        return Ok(());
     }
 
+    Err(format!(
+        "Expected update version {}, found {}",
+        expected_version, update.version
+    ))
+}
+
+async fn install_update(
+    update: tauri_plugin_updater::Update,
+    on_event: Channel<AppUpdateDownloadEvent>,
+) -> Result<(), String> {
     let mut started = false;
     update
         .download_and_install(
@@ -129,51 +241,60 @@ pub async fn download_and_install_app_update<R: Runtime>(
         .map_err(|e| format!("Failed to download and install update: {e}"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::ReleaseChannel;
+async fn refreshed_update(
+    updater: tauri_plugin_updater::Updater,
+    expected_version: &str,
+) -> Result<tauri_plugin_updater::Update, String> {
+    let update = timeout_updater_check(|| updater.check(), UPDATER_HTTP_TIMEOUT)
+        .await
+        .map_err(|_| "Update check timed out".to_string())?
+        .map_err(|e| format!("Failed to refresh update metadata: {e}"))?
+        .ok_or_else(|| "No update is currently available".to_string())?;
 
-    #[test]
-    fn release_channel_defaults_to_stable() {
-        assert_eq!(
-            ReleaseChannel::from_settings_value(None),
-            ReleaseChannel::Stable
-        );
-        assert_eq!(
-            ReleaseChannel::from_settings_value(Some("stable")),
-            ReleaseChannel::Stable
-        );
-        assert_eq!(
-            ReleaseChannel::from_settings_value(Some("beta")),
-            ReleaseChannel::Stable
-        );
-        assert_eq!(
-            ReleaseChannel::from_settings_value(Some("invalid")),
-            ReleaseChannel::Stable
-        );
-    }
-
-    #[test]
-    fn release_channel_accepts_alpha() {
-        assert_eq!(
-            ReleaseChannel::from_settings_value(Some("alpha")),
-            ReleaseChannel::Alpha
-        );
-        assert_eq!(
-            ReleaseChannel::from_settings_value(Some("  alpha  ")),
-            ReleaseChannel::Alpha
-        );
-    }
-
-    #[test]
-    fn release_channel_endpoints_match_expected_paths() {
-        assert_eq!(
-            ReleaseChannel::Alpha.updater_endpoint().unwrap().as_str(),
-            "https://refactoringhq.github.io/tolaria/alpha/latest.json"
-        );
-        assert_eq!(
-            ReleaseChannel::Stable.updater_endpoint().unwrap().as_str(),
-            "https://refactoringhq.github.io/tolaria/stable/latest.json"
-        );
-    }
+    ensure_expected_update_version(&update, expected_version)?;
+    Ok(update)
 }
+
+pub async fn check_for_app_update<R: Runtime>(
+    app_handle: AppHandle<R>,
+    release_channel: Option<String>,
+) -> Result<Option<AppUpdateMetadata>, String> {
+    if system_package_update_required() {
+        return Err(SYSTEM_PACKAGE_UPDATE_MESSAGE.to_string());
+    }
+    timeout_updater_check(
+        || async {
+            let channel = ReleaseChannel::from_settings_value(release_channel.as_deref());
+            let updater = build_updater(&app_handle, channel.updater_endpoints()?)?;
+            let update = updater
+                .check()
+                .await
+                .map_err(|e| format!("Failed to check for updates: {e}"))?;
+
+            Ok(update.map(to_update_metadata))
+        },
+        UPDATER_HTTP_TIMEOUT,
+    )
+    .await
+    .map_err(|_| "Update check timed out".to_string())?
+}
+
+pub async fn download_and_install_app_update<R: Runtime>(
+    app_handle: AppHandle<R>,
+    release_channel: Option<String>,
+    expected_version: String,
+    on_event: Channel<AppUpdateDownloadEvent>,
+) -> Result<(), String> {
+    if system_package_update_required() {
+        return Err(SYSTEM_PACKAGE_UPDATE_MESSAGE.to_string());
+    }
+    let channel = ReleaseChannel::from_settings_value(release_channel.as_deref());
+    let updater = build_updater(&app_handle, channel.updater_endpoints()?)?;
+    let update = refreshed_update(updater, &expected_version).await?;
+
+    install_update(update, on_event).await
+}
+
+#[cfg(test)]
+#[path = "app_updater/tests.rs"]
+mod tests;

@@ -1,6 +1,7 @@
 import type { NoteStatus, VaultEntry } from '../../types'
 import { extractH1TitleFromContent } from '../../utils/noteTitle'
-import { countWords } from '../../utils/wikilinks'
+import { noteDisplaysAsSheet } from '../../utils/noteFormat'
+import { isHtmlFileEntry } from '../../utils/filePreview'
 
 export interface EditorContentTab {
   entry: VaultEntry
@@ -17,7 +18,9 @@ interface EditorContentStateInput {
 interface VisibilityState {
   effectiveRawMode: boolean
   isDeletedPreview: boolean
+  isHtmlPreview: boolean
   isNonMarkdownText: boolean
+  isSheet: boolean
   showEditor: boolean
 }
 
@@ -41,7 +44,9 @@ export interface EditorContentState {
   isArchived: boolean
   hasH1: boolean
   isDeletedPreview: boolean
+  isHtmlPreview: boolean
   isNonMarkdownText: boolean
+  isSheet: boolean
   effectiveRawMode: boolean
   showEditor: boolean
   path: string
@@ -61,6 +66,15 @@ function resolveHasH1(activeTab: EditorContentTab | null, freshEntry: VaultEntry
   return contentHasTopLevelH1(activeTab) || freshEntry?.hasH1 === true || activeTab?.entry.hasH1 === true
 }
 
+function resolveIsSheet(activeTab: EditorContentTab | null, freshEntry: VaultEntry | undefined): boolean {
+  if (!activeTab) return false
+  return noteDisplaysAsSheet({
+    content: activeTab.content,
+    display: freshEntry?.display ?? activeTab.entry.display,
+    fileKind: activeTab.entry.fileKind,
+  })
+}
+
 function deriveVisibilityState(input: {
   activeTab: EditorContentTab | null
   freshEntry: VaultEntry | undefined
@@ -72,15 +86,24 @@ function deriveVisibilityState(input: {
     rawMode,
   } = input
   const isDeletedPreview = !!activeTab && !freshEntry
-  const isNonMarkdownText = activeTab?.entry.fileKind === 'text'
+  const isSheet = resolveIsSheet(activeTab, freshEntry)
+  const isHtmlPreview = !!activeTab && isHtmlFileEntry(activeTab.entry)
+  const isNonMarkdownText = activeTab?.entry.fileKind === 'text' && !isSheet && !isHtmlPreview
   const effectiveRawMode = rawMode || isNonMarkdownText
 
   return {
     isDeletedPreview,
+    isHtmlPreview,
     isNonMarkdownText,
+    isSheet,
     effectiveRawMode,
     showEditor: !effectiveRawMode,
   }
+}
+
+function resolveWordCount(activeTab: EditorContentTab | null, freshEntry: VaultEntry | undefined): number {
+  if (freshEntry) return freshEntry.wordCount
+  return activeTab?.entry.wordCount ?? 0
 }
 
 export function deriveEditorContentState(input: EditorContentStateInput): EditorContentState {
@@ -99,6 +122,6 @@ export function deriveEditorContentState(input: EditorContentStateInput): Editor
     hasH1,
     ...visibilityState,
     path: activeTab?.entry.path ?? '',
-    wordCount: activeTab ? countWords(activeTab.content) : 0,
+    wordCount: resolveWordCount(activeTab, freshEntry),
   }
 }

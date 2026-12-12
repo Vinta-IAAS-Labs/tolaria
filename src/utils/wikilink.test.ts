@@ -4,6 +4,7 @@ import {
   wikilinkTarget,
   wikilinkDisplay,
   resolveEntry,
+  wikilinkHeadingParts,
   relativePathStem,
   slugifyWikilinkTarget,
   canonicalWikilinkTargetForEntry,
@@ -71,6 +72,24 @@ describe('resolveEntry', () => {
     expect(resolveEntry(entries, 'project/my-project')).toBe(project)
   })
 
+  it('ignores a #heading part when resolving the note', () => {
+    expect(resolveEntry(entries, 'My Project#Next steps')).toBe(project)
+    expect(resolveEntry(entries, 'person/alice#Contact|Reach Alice')).toBe(alice)
+    expect(resolveEntry(entries, '#Contact')).toBeUndefined()
+  })
+
+  it('keeps resolving note titles that contain #', () => {
+    const csharp = makeEntry({ path: '/vault/c-notes.md', filename: 'c-notes.md', title: 'C# Notes' })
+    const issue = makeEntry({ path: '/vault/issue-12.md', filename: 'issue-12.md', title: 'Issue #12' })
+    const withHashTitles = [...entries, csharp, issue]
+
+    expect(resolveEntry(withHashTitles, 'C# Notes')).toBe(csharp)
+    expect(resolveEntry(withHashTitles, 'Issue #12|the issue')).toBe(issue)
+    expect(wikilinkHeadingParts(withHashTitles, 'C# Notes')).toEqual({ noteTarget: 'C# Notes', heading: null })
+    expect(wikilinkHeadingParts(withHashTitles, 'C# Notes#Setup')).toEqual({ noteTarget: 'C# Notes', heading: 'Setup' })
+    expect(wikilinkHeadingParts(withHashTitles, 'My Project#Next steps')).toEqual({ noteTarget: 'My Project', heading: 'Next steps' })
+  })
+
   it('handles pipe syntax: uses target part for lookup', () => {
     expect(resolveEntry(entries, 'person/alice|Alice S.')).toBe(alice)
     expect(resolveEntry(entries, 'Alice|A')).toBe(alice)
@@ -112,11 +131,85 @@ describe('resolveEntry', () => {
     expect(resolveEntry([adr, flat], 'docs/adr/0031-foo')).toBe(adr)
   })
 
+  it('resolves path-style targets against Windows entry paths', () => {
+    const archivedAdr = makeEntry({
+      path: 'C:\\Users\\lrfno\\Documents\\Tolaria Vault\\archive\\0031-foo.md',
+      filename: '0031-foo.md',
+      title: '0031 Foo',
+    })
+    const currentAdr = makeEntry({
+      path: 'C:\\Users\\lrfno\\Documents\\Tolaria Vault\\docs\\adr\\0031-foo.md',
+      filename: '0031-foo.md',
+      title: '0031 Foo',
+    })
+
+    expect(resolveEntry([archivedAdr, currentAdr], 'docs/adr/0031-foo')).toBe(currentAdr)
+  })
+
+  it('resolves Windows path-style targets that contain underscores and extensions', () => {
+    const topic = makeEntry({
+      path: 'C:\\Users\\lrfno\\Documents\\Tolaria Vault\\project\\02_notes\\00_topic.md',
+      filename: '00_topic.md',
+      title: '00 Topic',
+    })
+
+    expect(resolveEntry([topic], 'project/02_notes/00_topic.md')).toBe(topic)
+    expect(resolveEntry([topic], 'project/02_notes/00_topic.md|00-00-topic')).toBe(topic)
+  })
+
   it('disambiguates same-name files in different subfolders via path', () => {
     const alpha = makeEntry({ path: '/vault/projects/alpha.md', filename: 'alpha.md', title: 'Alpha' })
     const alphaArchived = makeEntry({ path: '/vault/archive/alpha.md', filename: 'alpha.md', title: 'Alpha' })
     expect(resolveEntry([alpha, alphaArchived], 'projects/alpha')).toBe(alpha)
     expect(resolveEntry([alpha, alphaArchived], 'archive/alpha')).toBe(alphaArchived)
+  })
+
+  it('resolves full-path wikilinks to non-Markdown duplicate filenames', () => {
+    const yamlA = makeEntry({ path: '/vault/a/file.yml', filename: 'file.yml', title: 'file.yml', fileKind: 'text' })
+    const yamlB = makeEntry({ path: '/vault/b/file.yml', filename: 'file.yml', title: 'file.yml', fileKind: 'text' })
+    const pdfA = makeEntry({ path: '/vault/a/document.pdf', filename: 'document.pdf', title: 'document.pdf', fileKind: 'binary' })
+    const pdfB = makeEntry({ path: '/vault/b/document.pdf', filename: 'document.pdf', title: 'document.pdf', fileKind: 'binary' })
+    const targetA = makeEntry({ path: '/vault/a/target.md', filename: 'target.md', title: 'Target' })
+    const targetB = makeEntry({ path: '/vault/b/target.md', filename: 'target.md', title: 'Target' })
+    const duplicateEntries = [yamlA, yamlB, pdfA, pdfB, targetA, targetB]
+
+    expect(resolveEntry(duplicateEntries, 'b/file.yml')).toBe(yamlB)
+    expect(resolveEntry(duplicateEntries, 'b/document.pdf')).toBe(pdfB)
+    expect(resolveEntry(duplicateEntries, 'b/target.md')).toBe(targetB)
+  })
+
+  it('resolves workspace-prefixed targets inside the matching mounted workspace', () => {
+    const personal = makeEntry({
+      path: '/personal/projects/alpha.md',
+      filename: 'alpha.md',
+      title: 'Alpha',
+      workspace: { id: 'personal', label: 'Personal', alias: 'personal', path: '/personal', shortLabel: 'PE', color: null, icon: null, mounted: true, available: true, defaultForNewNotes: true },
+    })
+    const team = makeEntry({
+      path: '/team/projects/alpha.md',
+      filename: 'alpha.md',
+      title: 'Alpha',
+      workspace: { id: 'team', label: 'Team', alias: 'team', path: '/team', shortLabel: 'TE', color: null, icon: null, mounted: true, available: true, defaultForNewNotes: false },
+    })
+
+    expect(resolveEntry([personal, team], 'team/projects/alpha', personal)).toBe(team)
+  })
+
+  it('prefers local workspace targets when links are unprefixed', () => {
+    const personal = makeEntry({
+      path: '/personal/alpha.md',
+      filename: 'alpha.md',
+      title: 'Alpha',
+      workspace: { id: 'personal', label: 'Personal', alias: 'personal', path: '/personal', shortLabel: 'PE', color: null, icon: null, mounted: true, available: true, defaultForNewNotes: true },
+    })
+    const team = makeEntry({
+      path: '/team/alpha.md',
+      filename: 'alpha.md',
+      title: 'Alpha',
+      workspace: { id: 'team', label: 'Team', alias: 'team', path: '/team', shortLabel: 'TE', color: null, icon: null, mounted: true, available: true, defaultForNewNotes: false },
+    })
+
+    expect(resolveEntry([team, personal], 'alpha', personal)).toBe(personal)
   })
 })
 
@@ -127,6 +220,24 @@ describe('relativePathStem', () => {
 
   it('preserves subdirectory structure', () => {
     expect(relativePathStem('/Users/luca/Vault/docs/adr/0031.md', '/Users/luca/Vault')).toBe('docs/adr/0031')
+  })
+
+  it('normalizes Windows extended-length paths before extracting the vault-relative stem', () => {
+    expect(
+      relativePathStem(
+        '\\\\?\\C:\\Users\\lrfno\\Documents\\tolaria-vault\\application-design-and-build.md',
+        'C:\\Users\\lrfno\\Documents\\tolaria-vault',
+      ),
+    ).toBe('application-design-and-build')
+  })
+
+  it('keeps nested Windows note paths vault-relative with slash separators', () => {
+    expect(
+      relativePathStem(
+        'C:\\Users\\lrfno\\Documents\\Tolaria Vault\\projects\\application-design-and-build.md',
+        'c:/users/lrfno/documents/tolaria vault',
+      ),
+    ).toBe('projects/application-design-and-build')
   })
 
   it('falls back to filename stem when vault path does not match', () => {
@@ -152,6 +263,23 @@ describe('canonicalWikilinkTargetForEntry', () => {
   it('returns a vault-relative path stem', () => {
     const entry = makeEntry({ path: '/vault/projects/alpha.md', filename: 'alpha.md', title: 'Alpha' })
     expect(canonicalWikilinkTargetForEntry(entry, '/vault')).toBe('projects/alpha')
+  })
+
+  it('prefixes cross-workspace targets with the stable alias', () => {
+    const source = makeEntry({
+      path: '/personal/source.md',
+      filename: 'source.md',
+      title: 'Source',
+      workspace: { id: 'personal', label: 'Personal', alias: 'personal', path: '/personal', shortLabel: 'PE', color: null, icon: null, mounted: true, available: true, defaultForNewNotes: true },
+    })
+    const target = makeEntry({
+      path: '/team/projects/alpha.md',
+      filename: 'alpha.md',
+      title: 'Alpha',
+      workspace: { id: 'team', label: 'Team', alias: 'team', path: '/team', shortLabel: 'TE', color: null, icon: null, mounted: true, available: true, defaultForNewNotes: false },
+    })
+
+    expect(canonicalWikilinkTargetForEntry(target, '/personal', source)).toBe('team/projects/alpha')
   })
 })
 

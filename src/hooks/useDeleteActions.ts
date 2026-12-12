@@ -2,6 +2,7 @@ import { startTransition, useCallback, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { isTauri, mockInvoke } from '../mock-tauri'
 import { trackEvent } from '../lib/telemetry'
+import { deleteRemoteNotes, hasRemoteVault } from '../lib/remoteNotes'
 
 interface ConfirmDeleteState {
   title: string
@@ -15,43 +16,78 @@ interface UseDeleteActionsInput {
   onDeselectNote: (path: string) => void
   removeEntry: (path: string) => void
   removeEntries?: (paths: string[]) => void
-  refreshModifiedFiles: () => Promise<unknown> | void
-  reloadVault: () => Promise<unknown> | void
+  resolveVaultPathForPath?: (path: string) => string | null | undefined
+  refreshModifiedFiles: () => Promise<unknown> | undefined
+  reloadVault: () => Promise<unknown> | undefined
   setToastMessage: (msg: string | null) => void
 }
 
-function describeNotes(count: number): string {
-  return count === 1 ? 'note' : `${count} notes`
+interface DeleteCommandBatch {
+  paths: string[]
+  vaultPath?: string
 }
 
-function buildDeleteProgressMessage(count: number): string {
-  return `Deleting ${describeNotes(count)}...`
-}
+const describeNotes = (count: number): string => (
+  count === 1 ? 'note' : `${count} notes`
+)
 
-function buildDeleteSuccessMessage(count: number): string {
-  return count === 1 ? 'Note permanently deleted' : `${count} notes permanently deleted`
-}
+const buildDeleteProgressMessage = (count: number): string => `Deleting ${describeNotes(count)}...`
 
-function buildDeleteFailureMessage(error: unknown, count: number): string {
-  return `Failed to delete ${describeNotes(count)}: ${error}`
-}
+const buildDeleteFailureMessage = (error: unknown, count: number): string => (
+  `Failed to delete ${describeNotes(count)}: ${error}`
+)
 
-function buildPartialDeleteMessage(deletedCount: number, requestedCount: number): string {
+const buildPartialDeleteMessage = (deletedCount: number, requestedCount: number): string => {
   if (deletedCount === 0) {
     return `Failed to delete ${describeNotes(requestedCount)}. The note list was reloaded.`
   }
   return `Deleted ${deletedCount} of ${requestedCount} notes. The note list was reloaded to recover failed items.`
 }
 
-async function runDeleteCommand(paths: string[]): Promise<string[]> {
-  if (isTauri()) return invoke<string[]>('batch_delete_notes_async', { paths })
-  return mockInvoke<string[]>('batch_delete_notes', { paths })
+const deleteCommandArgs = ({ paths, vaultPath }: DeleteCommandBatch): { paths: string[]; vaultPath?: string } => (
+  vaultPath ? { paths, vaultPath } : { paths }
+)
+
+function groupDeletePathsByVault(
+  paths: string[],
+  resolveVaultPathForPath?: (path: string) => string | null | undefined,
+): DeleteCommandBatch[] {
+  if (!resolveVaultPathForPath) return [{ paths }]
+
+  const batches = new Map<string, DeleteCommandBatch>()
+  for (const path of paths) {
+    const vaultPath = resolveVaultPathForPath(path)?.trim() || undefined
+    const key = vaultPath ?? ''
+    const batch = batches.get(key)
+    if (batch) {
+      batch.paths.push(path)
+      continue
+    }
+    batches.set(key, { paths: [path], vaultPath })
+  }
+
+  return [...batches.values()]
+}
+
+async function runDeleteCommand(
+  paths: string[],
+  resolveVaultPathForPath?: (path: string) => string | null | undefined,
+): Promise<string[]> {
+  if (hasRemoteVault()) return deleteRemoteNotes(paths)
+  const batches = groupDeletePathsByVault(paths, resolveVaultPathForPath)
+  const deletedGroups = await Promise.all(batches.map((batch) => (
+    isTauri()
+      ? invoke<string[]>('batch_delete_notes_async', deleteCommandArgs(batch))
+      : mockInvoke<string[]>('batch_delete_notes', deleteCommandArgs(batch))
+  )))
+  return deletedGroups.flat()
 }
 
 function useDeleteRunner({
   onDeselectNote,
   removeEntry,
   removeEntries,
+  resolveVaultPathForPath,
   refreshModifiedFiles,
   reloadVault,
   setToastMessage,
@@ -84,7 +120,7 @@ function useDeleteRunner({
     optimisticallyRemoveEntries(paths)
 
     try {
-      const deletedPaths = await runDeleteCommand(paths)
+      const deletedPaths = await runDeleteCommand(paths, resolveVaultPathForPath)
       const deletedCount = deletedPaths.length
 
       if (deletedCount > 0) {
@@ -107,7 +143,7 @@ function useDeleteRunner({
     } finally {
       setPendingDeleteCount((count) => Math.max(0, count - paths.length))
     }
-  }, [optimisticallyRemoveEntries, reconcileDeleteFailure, refreshModifiedFiles, setToastMessage])
+  }, [optimisticallyRemoveEntries, reconcileDeleteFailure, refreshModifiedFiles, resolveVaultPathForPath, setToastMessage])
 
   const deleteNoteFromDisk = useCallback(async (path: string) => {
     const deletedCount = await deleteNotesFromDisk([path])
@@ -121,10 +157,15 @@ function useDeleteRunner({
   }
 }
 
+function buildDeleteSuccessMessage(count: number): string {
+  return count === 1 ? 'Note permanently deleted' : `${count} notes permanently deleted`
+}
+
 export function useDeleteActions({
   onDeselectNote,
   removeEntry,
   removeEntries,
+  resolveVaultPathForPath,
   refreshModifiedFiles,
   reloadVault,
   setToastMessage,
@@ -138,6 +179,7 @@ export function useDeleteActions({
     onDeselectNote,
     removeEntry,
     removeEntries,
+    resolveVaultPathForPath,
     refreshModifiedFiles,
     reloadVault,
     setToastMessage,

@@ -104,6 +104,40 @@ describe('editorModePosition', () => {
     expect(content.slice(restoreState!.anchor, restoreState!.head).trim()).toBe('Paragraph one')
   })
 
+  it('maps rich wikilink blocks through the shared Markdown serializer', () => {
+    const wikilinkContent = '---\ntitle: Demo\n---\n# Title\n\nSee [[Project Alpha]]'
+    const wikilinkBlocks = [
+      blocks[0],
+      {
+        id: 'link',
+        markdown: 'See Project Alpha',
+        content: [
+          { type: 'text', text: 'See ', styles: {} },
+          { type: 'wikilink', props: { target: 'Project Alpha' } },
+        ],
+      },
+    ]
+    const editor = makeEditor(wikilinkBlocks)
+    editor.getTextCursorPosition = () => ({ block: wikilinkBlocks[1] })
+
+    const restoreState = buildCodeMirrorRestoreState(editor, wikilinkContent, {
+      anchorBlockIndex: 1,
+      headBlockIndex: 1,
+      scrollTop: 24,
+    })
+
+    expect(wikilinkContent.slice(restoreState!.anchor, restoreState!.head)).toBe('See [[Project Alpha]]')
+  })
+
+  it('ignores stale BlockNote cursor positions that no longer have a block', () => {
+    const editor = makeEditor(blocks)
+    editor.getTextCursorPosition = () => (
+      { block: undefined } as unknown as ReturnType<NonNullable<BlockNotePositionEditor['getTextCursorPosition']>>
+    )
+
+    expect(captureRichEditorPositionSnapshot(editor, document)).toBeNull()
+  })
+
   it('restores a raw-editor selection and scroll position through the DOM bridge', () => {
     const dispatch = vi.fn()
     const focus = vi.fn()
@@ -128,6 +162,40 @@ describe('editorModePosition', () => {
     expect(dispatch).toHaveBeenCalledWith({ selection: { anchor: 10, head: 21 } })
     expect(view.scrollDOM.scrollTop).toBe(96)
     expect(focus).toHaveBeenCalled()
+  })
+
+  it('clamps stale raw-editor restore selections to the current document', () => {
+    const shortContent = '# Short'
+    const dispatch = vi.fn((spec: { selection: { anchor: number; head: number } }) => {
+      if (spec.selection.anchor > shortContent.length || spec.selection.head > shortContent.length) {
+        throw new RangeError('Selection points outside of document')
+      }
+    })
+    const view: CodeMirrorViewLike = {
+      state: {
+        doc: { toString: () => shortContent },
+        selection: { main: { anchor: 0, head: 0 } },
+      },
+      scrollDOM: { scrollTop: 0 },
+      dispatch,
+      focus: vi.fn(),
+    }
+    installRawView(view)
+
+    const restored = restoreCodeMirrorView(document, {
+      anchor: 500,
+      head: 800,
+      scrollTop: 12,
+    })
+
+    expect(restored).toBe(true)
+    expect(dispatch).toHaveBeenCalledWith({
+      selection: {
+        anchor: shortContent.length,
+        head: shortContent.length,
+      },
+    })
+    expect(view.scrollDOM.scrollTop).toBe(12)
   })
 
   it('maps a raw-editor cursor back to the nearest BlockNote block', () => {

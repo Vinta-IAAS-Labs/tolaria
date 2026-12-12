@@ -1,48 +1,43 @@
-import {
-  useCallback,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { VaultEntry } from '../types'
 import type { NoteReference } from '../utils/ai-context'
 import { buildTypeEntryMap } from '../utils/typeColors'
-import {
-  deleteInlineSelection,
-  replaceInlineSelection,
-  selectedInlineText,
-} from './inlineWikilinkEdits'
+import { deleteInlineSelection, replaceInlineSelection, selectedInlineText } from './inlineWikilinkEdits'
 import {
   buildInlineWikilinkSegments,
   extractInlineWikilinkReferences,
   findActiveWikilinkQuery,
 } from './inlineWikilinkText'
 import { extractDroppedPathText, formatDroppedPathList } from './inlineWikilinkDropText'
-import {
-  readSelectionRange,
-  serializeInlineNode,
-  type InlineSelectionRange,
-} from './inlineWikilinkDom'
+import { readSelectionRange, serializeInlineNode, type InlineSelectionRange } from './inlineWikilinkDom'
 import {
   buildPendingPasteState,
   type PendingPasteState,
   shouldRecoverPendingPaste,
 } from './inlineWikilinkPasteRecovery'
-import {
-  InlineWikilinkEditorField,
-  InlineWikilinkPaletteLayout,
-  InlineWikilinkSuggestionList,
-} from './InlineWikilinkParts'
+import { InlineWikilinkEditorField, InlineWikilinkPaletteLayout } from './InlineWikilinkParts'
+import { InlineWikilinkSuggestionMenu } from './InlineWikilinkSuggestionMenu'
 import { handleInlineWikilinkKeyDown } from './inlineWikilinkKeydown'
 import { useInlineWikilinkSelection } from './useInlineWikilinkSelection'
 import { useInlineWikilinkSuggestionsState } from './useInlineWikilinkSuggestionsState'
 import { normalizeInlineWikilinkValue } from './inlineWikilinkTokens'
+import { isInsertBeforeInput, isPlainTextBeforeInput } from './inlineWikilinkBeforeInput'
 import {
-  isInsertBeforeInput,
-  isPlainTextBeforeInput,
-} from './inlineWikilinkBeforeInput'
+  collapseSelectionRange,
+  fullSelectionRange,
+  isCommandBackspaceShortcut,
+  isCompositionKeyboardEvent,
+  isLineBreakShortcut,
+  isNativeCompositionBeforeInput,
+  isSelectAllShortcut,
+} from './inlineWikilinkInputEvents'
+import {
+  containsUnsupportedInlineContent,
+  deleteToLineStart,
+  hasUnsupportedClipboardPayload,
+  submitInlineValue,
+} from './inlineWikilinkInputOperations'
+import { restorePendingRemountState } from './inlineWikilinkRemountState'
 import { useNativePathDrop } from './useNativePathDrop'
 
 interface InlineWikilinkInputProps {
@@ -54,9 +49,11 @@ interface InlineWikilinkInputProps {
   submitOnEmpty?: boolean
   disabled?: boolean
   placeholder?: string
+  placeholderClassName?: string
   inputRef?: React.RefObject<HTMLDivElement | null>
   dataTestId?: string
   editorClassName?: string
+  editorStyle?: CSSProperties
   suggestionListVariant?: 'floating' | 'palette'
   suggestionEmptyLabel?: string
   paletteHeader?: ReactNode
@@ -64,111 +61,65 @@ interface InlineWikilinkInputProps {
   paletteFooter?: ReactNode
 }
 
-function collapseSelectionRange(nextSelectionIndex: number) {
-  return {
-    start: nextSelectionIndex,
-    end: nextSelectionIndex,
-  }
-}
-
-function fullSelectionRange(value: string) {
-  return {
-    start: 0,
-    end: value.length,
-  }
-}
-
-function isSelectAllShortcut(event: React.KeyboardEvent<HTMLDivElement>) {
-  return event.key.toLowerCase() === 'a' && (event.metaKey || event.ctrlKey)
-}
-
 export const UNSUPPORTED_INLINE_PASTE_MESSAGE = 'Only text paste is supported in the AI composer right now.'
+const POST_COMPOSITION_TEXT_INPUT_SETTLE_MS = 120
 
-function hasUnsupportedClipboardPayload(clipboardData: DataTransfer) {
-  if (clipboardData.files.length > 0) return true
+function usePostCompositionTextInputSettle() {
+  const isSettlingCompositionRef = useRef(false)
+  const compositionSettleTimerRef = useRef<number | null>(null)
+  const clearCompositionSettleWindow = useCallback(() => {
+    isSettlingCompositionRef.current = false
+    if (compositionSettleTimerRef.current === null) return
 
-  return Array.from(clipboardData.items).some((item) =>
-    item.kind === 'file' || item.type.startsWith('image/'),
+    window.clearTimeout(compositionSettleTimerRef.current)
+    compositionSettleTimerRef.current = null
+  }, [])
+  const startCompositionSettleWindow = useCallback(
+    (onSettled: () => void) => {
+      clearCompositionSettleWindow()
+      isSettlingCompositionRef.current = true
+      compositionSettleTimerRef.current = window.setTimeout(() => {
+        compositionSettleTimerRef.current = null
+        onSettled()
+      }, POST_COMPOSITION_TEXT_INPUT_SETTLE_MS)
+    },
+    [clearCompositionSettleWindow],
   )
+
+  useLayoutEffect(() => () => clearCompositionSettleWindow(), [clearCompositionSettleWindow])
+
+  return {
+    clearCompositionSettleWindow,
+    hasPendingCompositionFlush: () => compositionSettleTimerRef.current !== null,
+    isSettlingCompositionRef,
+    startCompositionSettleWindow,
+  }
 }
 
-function containsUnsupportedInlineContent(editor: HTMLDivElement) {
-  return editor.querySelector('img, picture, video, audio, canvas, figure, iframe, object') !== null
-}
-
-function submitInlineValue({
-  onSubmit,
-  submitOnEmpty,
-  value,
-  references,
-}: {
-  onSubmit?: (text: string, references: NoteReference[]) => void
-  submitOnEmpty: boolean
-  value: string
-  references: NoteReference[]
-}) {
-  if (!onSubmit) return
-  const normalizedValue = normalizeInlineWikilinkValue(value)
-  if (!submitOnEmpty && !normalizedValue.trim()) return
-  onSubmit(normalizedValue, references)
-}
-
-function renderInlineSuggestionList({
-  suggestions,
-  selectedSuggestionIndex,
-  setSuggestionIndex,
-  selectSuggestion,
-  typeEntryMap,
-  suggestionListVariant,
-  suggestionEmptyLabel,
-}: {
-  suggestions: ReturnType<typeof useInlineWikilinkSuggestionsState>['suggestions']
-  selectedSuggestionIndex: number
-  setSuggestionIndex: (index: number) => void
-  selectSuggestion: (index: number) => void
-  typeEntryMap: Record<string, VaultEntry>
-  suggestionListVariant: 'floating' | 'palette'
-  suggestionEmptyLabel: string
-}) {
-  if (suggestions.length === 0) return null
-
-  return (
-    <InlineWikilinkSuggestionList
-      suggestions={suggestions}
-      selectedIndex={selectedSuggestionIndex}
-      onHover={setSuggestionIndex}
-      onSelect={selectSuggestion}
-      typeEntryMap={typeEntryMap}
-      variant={suggestionListVariant}
-      emptyLabel={suggestionEmptyLabel}
-    />
-  )
-}
-
-export function InlineWikilinkInput({
-  entries,
-  value,
-  onChange,
-  onSubmit,
-  onUnsupportedPaste,
-  submitOnEmpty = false,
-  disabled = false,
-  placeholder,
-  inputRef,
-  dataTestId = 'agent-input',
-  editorClassName,
-  suggestionListVariant = 'floating',
-  suggestionEmptyLabel = 'No matching notes',
-  paletteHeader,
-  paletteEmptyState,
-  paletteFooter,
-}: InlineWikilinkInputProps) {
+export function InlineWikilinkInput(options: InlineWikilinkInputProps) {
+  const {
+    entries,
+    value,
+    onChange,
+    onSubmit,
+    onUnsupportedPaste,
+    submitOnEmpty = false,
+    disabled = false,
+    placeholder,
+    placeholderClassName,
+    inputRef,
+    dataTestId = 'agent-input',
+    editorClassName,
+    editorStyle,
+    suggestionListVariant = 'floating',
+    suggestionEmptyLabel = 'No matching notes',
+    paletteHeader,
+    paletteEmptyState,
+    paletteFooter,
+  } = options
   const [renderVersion, forceRender] = useState(0)
   const isComposingRef = useRef(false)
-  const segments = useMemo(
-    () => buildInlineWikilinkSegments(value, entries),
-    [entries, value],
-  )
+  const segments = useMemo(() => buildInlineWikilinkSegments(value, entries), [entries, value])
   const typeEntryMap = useMemo(() => buildTypeEntryMap(entries), [entries])
   const {
     editorRef,
@@ -177,7 +128,6 @@ export function InlineWikilinkInput({
     setSelectionRange,
     setCombinedRef,
     syncSelectionRange,
-    commitValueFromEditor,
     focusSelectionRange,
   } = useInlineWikilinkSelection({
     value,
@@ -189,48 +139,53 @@ export function InlineWikilinkInput({
   const pendingCompositionInputRef = useRef(false)
   const handledFileDropRef = useRef(false)
   const pendingFocusAfterRemountRef = useRef<InlineSelectionRange | null>(null)
+  const pendingScrollTopAfterRemountRef = useRef<number | null>(null)
+  const {
+    clearCompositionSettleWindow,
+    hasPendingCompositionFlush,
+    isSettlingCompositionRef,
+    startCompositionSettleWindow,
+  } = usePostCompositionTextInputSettle()
   useLayoutEffect(() => {
-    const target = pendingFocusAfterRemountRef.current
-    if (!target) return
-    pendingFocusAfterRemountRef.current = null
-    focusSelectionRange(target)
-  }, [focusSelectionRange, renderVersion])
+    void renderVersion
+    restorePendingRemountState(
+      editorRef.current,
+      focusSelectionRange,
+      pendingFocusAfterRemountRef,
+      pendingScrollTopAfterRemountRef,
+    )
+  }, [editorRef, focusSelectionRange, renderVersion])
   const activeQuery = useMemo(
-    () => selectionRange.start === selectionRange.end
-      ? findActiveWikilinkQuery(value, selectionIndex)
-      : null,
+    () => (selectionRange.start === selectionRange.end ? findActiveWikilinkQuery(value, selectionIndex) : null),
     [selectionIndex, selectionRange.end, selectionRange.start, value],
   )
   const references = useMemo(() => extractInlineWikilinkReferences(value, entries), [entries, value])
-  const {
-    suggestions,
-    selectedSuggestionIndex,
-    setSuggestionIndex,
-    selectSuggestion,
-    cycleSuggestions,
-  } = useInlineWikilinkSuggestionsState({
-    activeQueryKey: activeQuery ? `${activeQuery.start}:${activeQuery.query}` : '',
-    entries,
-    query: activeQuery?.query ?? null,
-    value,
-    selectionIndex,
-    onChange,
-    onSelectionIndexChange: (nextSelectionIndex) => setSelectionRange(collapseSelectionRange(nextSelectionIndex)),
-    focusSelectionAt: (nextSelectionIndex) => focusSelectionRange(collapseSelectionRange(nextSelectionIndex)),
-  })
-  const insertTransferText = useCallback((text: string, focusAfterInsert = false) => {
-    const editor = editorRef.current
-    const currentSelectionRange = editor && !focusAfterInsert
-      ? readSelectionRange(editor)
-      : selectionRange
-    const nextState = replaceInlineSelection(value, currentSelectionRange, text)
-    const shouldRestoreFocus = focusAfterInsert || document.activeElement === editor
+  const { suggestions, selectedSuggestionIndex, setSuggestionIndex, selectSuggestion, cycleSuggestions } =
+    useInlineWikilinkSuggestionsState({
+      activeQueryKey: activeQuery ? `${activeQuery.start}:${activeQuery.query}` : '',
+      entries,
+      query: activeQuery?.query ?? null,
+      value,
+      selectionIndex,
+      onChange,
+      onSelectionIndexChange: (nextSelectionIndex) => setSelectionRange(collapseSelectionRange(nextSelectionIndex)),
+      focusSelectionAt: (nextSelectionIndex) => focusSelectionRange(collapseSelectionRange(nextSelectionIndex)),
+    })
+  const insertTransferText = useCallback(
+    (text: string, focusAfterInsert = false) => {
+      const editor = editorRef.current
+      const currentSelectionRange = editor && !focusAfterInsert ? readSelectionRange(editor) : selectionRange
+      const nextState = replaceInlineSelection(value, currentSelectionRange, text)
+      const shouldRestoreFocus = focusAfterInsert || document.activeElement === editor
 
-    onChange(nextState.value)
-    setSelectionRange(nextState.selection)
-    pendingFocusAfterRemountRef.current = shouldRestoreFocus ? nextState.selection : null
-    forceRender((current) => current + 1)
-  }, [editorRef, onChange, selectionRange, setSelectionRange, value])
+      onChange(nextState.value)
+      setSelectionRange(nextState.selection)
+      pendingFocusAfterRemountRef.current = shouldRestoreFocus ? nextState.selection : null
+      pendingScrollTopAfterRemountRef.current = editor?.scrollTop ?? null
+      forceRender((current) => current + 1)
+    },
+    [editorRef, onChange, selectionRange, setSelectionRange, value],
+  )
   const insertNativePathDrop = (paths: string[]) => {
     const droppedPathText = formatDroppedPathList(paths)
     if (!droppedPathText) return
@@ -259,6 +214,25 @@ export function InlineWikilinkInput({
     onChange(nextState.value)
     setSelectionRange(nextState.selection)
   }
+  const deleteContentToLineStart = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!isCommandBackspaceShortcut(event)) return false
+    if (isCompositionKeyboardEvent(event, isComposingRef.current)) return false
+
+    const editor = editorRef.current
+    const currentSelectionRange = editor ? readSelectionRange(editor) : selectionRange
+    const nextState = deleteToLineStart(value, currentSelectionRange)
+
+    event.preventDefault()
+    event.stopPropagation()
+
+    if (!nextState) return true
+
+    onChange(nextState.value)
+    setSelectionRange(nextState.selection)
+    pendingFocusAfterRemountRef.current = nextState.selection
+    forceRender((current) => current + 1)
+    return true
+  }
   const selectAllContent = () => {
     const nextSelection = fullSelectionRange(value)
     setSelectionRange(nextSelection)
@@ -283,39 +257,59 @@ export function InlineWikilinkInput({
     pendingFocusAfterRemountRef.current = nextState.selection
     forceRender((current) => current + 1)
   }
-  const handleBeforeInput = useCallback((nativeEvent: InputEvent) => {
-    if (disabled) return
+  const handleBeforeInput = useCallback(
+    (nativeEvent: InputEvent) => {
+      if (disabled) return
 
-    if (!isInsertBeforeInput(nativeEvent)) return
+      if (!isInsertBeforeInput(nativeEvent)) return
 
-    if (isPlainTextBeforeInput(nativeEvent)) {
-      nativeEvent.preventDefault()
-      insertTransferText(nativeEvent.data)
-      return
-    }
+      if (
+        isNativeCompositionBeforeInput(
+          nativeEvent,
+          isComposingRef.current,
+          pendingCompositionInputRef.current,
+          isSettlingCompositionRef.current,
+        )
+      )
+        return
 
-    const dataTransfer = nativeEvent.dataTransfer
-    if (!dataTransfer || !hasUnsupportedClipboardPayload(dataTransfer)) return
-
-    if (nativeEvent.inputType === 'insertFromDrop' && handledFileDropRef.current) {
-      handledFileDropRef.current = false
-      nativeEvent.preventDefault()
-      return
-    }
-
-    if (nativeEvent.inputType === 'insertFromDrop') {
-      const droppedPathText = extractDroppedPathText(dataTransfer)
-      if (droppedPathText) {
+      if (nativeEvent.inputType === 'insertLineBreak') {
         nativeEvent.preventDefault()
-        insertTransferText(droppedPathText)
+        insertTransferText('\n')
         return
       }
-    }
 
-    nativeEvent.preventDefault()
-    notifyUnsupportedPaste()
-  }, [disabled, insertTransferText, notifyUnsupportedPaste])
+      if (isPlainTextBeforeInput(nativeEvent)) {
+        nativeEvent.preventDefault()
+        insertTransferText(nativeEvent.data)
+        return
+      }
+
+      const dataTransfer = nativeEvent.dataTransfer
+      if (!dataTransfer || !hasUnsupportedClipboardPayload(dataTransfer)) return
+
+      if (nativeEvent.inputType === 'insertFromDrop' && handledFileDropRef.current) {
+        handledFileDropRef.current = false
+        nativeEvent.preventDefault()
+        return
+      }
+
+      if (nativeEvent.inputType === 'insertFromDrop') {
+        const droppedPathText = extractDroppedPathText(dataTransfer)
+        if (droppedPathText) {
+          nativeEvent.preventDefault()
+          insertTransferText(droppedPathText)
+          return
+        }
+      }
+
+      nativeEvent.preventDefault()
+      notifyUnsupportedPaste()
+    },
+    [disabled, insertTransferText, isSettlingCompositionRef, notifyUnsupportedPaste],
+  )
   useLayoutEffect(() => {
+    void renderVersion
     const editor = editorRef.current
     if (!editor) return
 
@@ -376,19 +370,7 @@ export function InlineWikilinkInput({
       }
     }
 
-    commitValueFromEditor()
-  }
-  const flushPendingCompositionInput = () => {
-    if (isComposingRef.current || !pendingCompositionInputRef.current) return
-    pendingCompositionInputRef.current = false
-
-    const editor = editorRef.current
     if (!editor) return
-
-    if (containsUnsupportedInlineContent(editor)) {
-      recoverUnsupportedMutation()
-      return
-    }
 
     const nextValue = normalizeInlineWikilinkValue(serializeInlineNode(editor))
     const nextSelection = readSelectionRange(editor)
@@ -403,28 +385,89 @@ export function InlineWikilinkInput({
     setSelectionRange(clampedSelection)
     forceRender((current) => current + 1)
   }
+  const flushPendingCompositionInput = (compositionEditor?: HTMLDivElement | null) => {
+    if (isComposingRef.current) return
+    const hadPendingInput = pendingCompositionInputRef.current
+    pendingCompositionInputRef.current = false
+
+    const editor = compositionEditor ?? editorRef.current
+    if (!editor) return
+
+    if (containsUnsupportedInlineContent(editor)) {
+      recoverUnsupportedMutation()
+      return
+    }
+
+    const nextValue = normalizeInlineWikilinkValue(serializeInlineNode(editor))
+    if (!hadPendingInput && nextValue === value) return
+
+    const nextSelection = readSelectionRange(editor)
+    const clampedSelection: InlineSelectionRange = {
+      start: Math.min(nextSelection.start, nextValue.length),
+      end: Math.min(nextSelection.end, nextValue.length),
+    }
+    const shouldRestoreFocus = document.activeElement === editor || document.activeElement === editorRef.current
+    pendingFocusAfterRemountRef.current = shouldRestoreFocus ? clampedSelection : null
+    onChange(nextValue)
+    setSelectionRange(clampedSelection)
+    forceRender((current) => current + 1)
+  }
   const handleCompositionStart = () => {
+    clearCompositionSettleWindow()
     isComposingRef.current = true
   }
-  const handleCompositionEnd = () => {
+  const handleCompositionUpdate = () => {
+    isComposingRef.current = true
+  }
+  const handleCompositionEnd = (compositionEditor: HTMLDivElement) => {
     isComposingRef.current = false
-    queueMicrotask(flushPendingCompositionInput)
+    startCompositionSettleWindow(() => flushPendingCompositionInput(compositionEditor))
   }
   const handleInput = () => {
+    if (disabled) return
+
     if (isComposingRef.current) {
       pendingCompositionInputRef.current = true
       return
     }
 
+    if (isSettlingCompositionRef.current && hasPendingCompositionFlush()) {
+      pendingCompositionInputRef.current = true
+      return
+    }
+
+    clearCompositionSettleWindow()
     pendingCompositionInputRef.current = false
     syncValueFromEditor()
   }
-  const submitValue = () =>
-    submitInlineValue({ onSubmit, submitOnEmpty, value, references })
+  const submitValue = () => {
+    const currentValue = editorRef.current
+      ? normalizeInlineWikilinkValue(serializeInlineNode(editorRef.current))
+      : value
+    const currentReferences =
+      currentValue === value ? references : extractInlineWikilinkReferences(currentValue, entries)
+
+    submitInlineValue({
+      onSubmit,
+      submitOnEmpty,
+      value: currentValue,
+      references: currentReferences,
+    })
+  }
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!disabled && isLineBreakShortcut(event, isComposingRef.current)) {
+      event.preventDefault()
+      insertTransferText('\n')
+      return
+    }
+
     if (isSelectAllShortcut(event)) {
       event.preventDefault()
       selectAllContent()
+      return
+    }
+
+    if (!disabled && deleteContentToLineStart(event)) {
       return
     }
 
@@ -448,9 +491,12 @@ export function InlineWikilinkInput({
       disabled={disabled}
       inputRef={setCombinedRef}
       dataTestId={dataTestId}
+      placeholderClassName={placeholderClassName}
       editorClassName={editorClassName}
+      editorStyle={editorStyle}
       onCompositionEnd={handleCompositionEnd}
       onCompositionStart={handleCompositionStart}
+      onCompositionUpdate={handleCompositionUpdate}
       onInput={handleInput}
       onKeyDown={handleKeyDown}
       onCut={cutSelectedContent}
@@ -461,15 +507,17 @@ export function InlineWikilinkInput({
       typeEntryMap={typeEntryMap}
     />
   )
-  const suggestionList = renderInlineSuggestionList({
-    suggestions,
-    selectedSuggestionIndex,
-    setSuggestionIndex,
-    selectSuggestion,
-    typeEntryMap,
-    suggestionListVariant,
-    suggestionEmptyLabel,
-  })
+  const suggestionList = (
+    <InlineWikilinkSuggestionMenu
+      suggestions={suggestions}
+      selectedSuggestionIndex={selectedSuggestionIndex}
+      setSuggestionIndex={setSuggestionIndex}
+      selectSuggestion={selectSuggestion}
+      typeEntryMap={typeEntryMap}
+      suggestionListVariant={suggestionListVariant}
+      suggestionEmptyLabel={suggestionEmptyLabel}
+    />
+  )
   if (suggestionListVariant === 'palette') {
     return (
       <InlineWikilinkPaletteLayout
@@ -481,5 +529,10 @@ export function InlineWikilinkInput({
       />
     )
   }
-  return <div className="relative">{editor}{suggestionList}</div>
+  return (
+    <div className="relative">
+      {editor}
+      {suggestionList}
+    </div>
+  )
 }

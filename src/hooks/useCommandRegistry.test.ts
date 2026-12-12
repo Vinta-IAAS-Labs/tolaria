@@ -1,9 +1,9 @@
-import { describe, it, expect, vi } from 'vitest'
 import { renderHook } from '@testing-library/react'
-import { useCommandRegistry, buildTypeCommands, extractVaultTypes, pluralizeType, groupSortKey } from './useCommandRegistry'
-import type { CommandAction } from './useCommandRegistry'
+import { describe, expect, it, vi } from 'vitest'
 import { NEW_AI_CHAT_EVENT, OPEN_AI_CHAT_EVENT } from '../utils/aiPromptBridge'
 import { formatShortcutDisplay } from './appCommandCatalog'
+import type { CommandAction } from './useCommandRegistry'
+import { buildTypeCommands, extractVaultTypes, groupSortKey, pluralizeType, useCommandRegistry } from './useCommandRegistry'
 
 function makeConfig(overrides: Record<string, unknown> = {}) {
   return {
@@ -14,6 +14,7 @@ function makeConfig(overrides: Record<string, unknown> = {}) {
     onCreateNote: vi.fn(),
     onCreateNoteOfType: vi.fn(),
     onSave: vi.fn(),
+    onPastePlainText: vi.fn(),
     onOpenSettings: vi.fn(),
     onDeleteNote: vi.fn(),
     onArchiveNote: vi.fn(),
@@ -25,8 +26,10 @@ function makeConfig(overrides: Record<string, unknown> = {}) {
     onToggleInspector: vi.fn(),
     onToggleDiff: vi.fn(),
     onToggleRawEditor: vi.fn(),
-    noteLayout: 'centered',
-    onToggleNoteLayout: vi.fn(),
+    noteWidth: 'normal',
+    defaultNoteWidth: 'normal',
+    onSetNoteWidth: vi.fn(),
+    onSetDefaultNoteWidth: vi.fn(),
     onToggleAIChat: vi.fn(),
     onOpenVault: vi.fn(),
     activeNoteModified: false,
@@ -48,6 +51,20 @@ function makeConfig(overrides: Record<string, unknown> = {}) {
 
 function findCommand(commands: CommandAction[], id: string): CommandAction | undefined {
   return commands.find(c => c.id === id)
+}
+
+function expectFolderCommandStates(overrides: Record<string, unknown>, expected: {
+  copy: boolean
+  delete: boolean
+  rename: boolean
+  reveal: boolean
+}) {
+  const { result } = renderHook(() => useCommandRegistry(makeConfig(overrides)))
+
+  expect(findCommand(result.current, 'reveal-selected-folder')?.enabled).toBe(expected.reveal)
+  expect(findCommand(result.current, 'copy-selected-folder-path')?.enabled).toBe(expected.copy)
+  expect(findCommand(result.current, 'rename-folder')?.enabled).toBe(expected.rename)
+  expect(findCommand(result.current, 'delete-folder')?.enabled).toBe(expected.delete)
 }
 
 describe('useCommandRegistry', () => {
@@ -123,6 +140,40 @@ describe('useCommandRegistry', () => {
     expect(findCommand(result.current, 'view-changes')).toBeUndefined()
   })
 
+  it('hides all Git commands when Git features are disabled globally', () => {
+    const config = makeConfig({ gitFeaturesEnabled: false, isGitVault: false, modifiedCount: 5 })
+    const { result } = renderHook(() => useCommandRegistry(config))
+
+    expect(findCommand(result.current, 'initialize-git')).toBeUndefined()
+    expect(findCommand(result.current, 'commit-push')).toBeUndefined()
+    expect(findCommand(result.current, 'git-pull')).toBeUndefined()
+    expect(findCommand(result.current, 'add-remote')).toBeUndefined()
+    expect(findCommand(result.current, 'view-changes')).toBeUndefined()
+  })
+
+  it('exposes a single pull command for all active repositories', () => {
+    const onPull = vi.fn()
+    const onPullRepository = vi.fn()
+    const config = makeConfig({
+      gitRepositories: [
+        { path: '/vault/main', label: 'Main Vault', defaultForNewNotes: true },
+        { path: '/vault/brian', label: 'Brian', defaultForNewNotes: false },
+      ],
+      onPull,
+      onPullRepository,
+    })
+    const { result } = renderHook(() => useCommandRegistry(config))
+
+    expect(findCommand(result.current, 'git-pull-0')).toBeUndefined()
+    expect(findCommand(result.current, 'git-pull-1')).toBeUndefined()
+
+    const pull = findCommand(result.current, 'git-pull')
+    expect(pull?.label).toBe('Pull from Remote')
+    pull?.execute()
+    expect(onPull).toHaveBeenCalled()
+    expect(onPullRepository).not.toHaveBeenCalled()
+  })
+
   it('resolve-conflicts stays enabled across rerenders', () => {
     const config = makeConfig()
     const { result, rerender } = renderHook(
@@ -191,6 +242,47 @@ describe('useCommandRegistry', () => {
 
     cmd!.execute()
     expect(onChangeNoteType).toHaveBeenCalledOnce()
+  })
+
+  it('exposes command palette actions for changing the focused editor block type', () => {
+    const onTurnCurrentBlockInto = vi.fn()
+    const config = makeConfig({ onTurnCurrentBlockInto })
+    const { result } = renderHook(() => useCommandRegistry(config))
+    const cmd = findCommand(result.current, 'turn-current-block-into-heading-2')
+
+    expect(cmd).toMatchObject({
+      enabled: true,
+      group: 'Note',
+      label: 'Turn Current Block into Heading 2',
+    })
+    expect(cmd?.keywords).toEqual(expect.arrayContaining([
+      'block',
+      'convert',
+      'heading',
+      'turn into',
+    ]))
+    expect(findCommand(result.current, 'turn-current-block-into-code-block')?.shortcut).toBe(
+      formatShortcutDisplay({ display: '⌘⇧`' }),
+    )
+
+    cmd?.execute()
+
+    expect(onTurnCurrentBlockInto).toHaveBeenCalledWith(expect.objectContaining({
+      key: 'heading-2',
+      props: { level: 2 },
+      type: 'heading',
+    }))
+  })
+
+  it('disables focused block type commands outside markdown notes', () => {
+    const config = makeConfig({
+      activeTabPath: '/vault/Attachments/photo.png',
+      entries: [{ path: '/vault/Attachments/photo.png', title: 'photo.png', fileKind: 'binary' }],
+      onTurnCurrentBlockInto: vi.fn(),
+    })
+    const { result } = renderHook(() => useCommandRegistry(config))
+
+    expect(findCommand(result.current, 'turn-current-block-into-heading-2')?.enabled).toBe(false)
   })
 
   it('enables Move Note to Folder only when another folder destination exists', () => {
@@ -272,6 +364,18 @@ describe('useCommandRegistry', () => {
     expect(cmd!.enabled).toBe(false)
   })
 
+  it('provides a command-palette action to toggle the collection layout', () => {
+    const dispatch = vi.spyOn(window, 'dispatchEvent')
+    const { result } = renderHook(() => useCommandRegistry(makeConfig()))
+    const command = findCommand(result.current, 'toggle-collection-layout')
+
+    expect(command?.enabled).toBe(true)
+    expect(command?.label).toBe('Toggle Note List Layout')
+    command?.execute()
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: 'laputa:toggle-collection-layout' }))
+    dispatch.mockRestore()
+  })
+
   it('shows Cmd+E on toggle organized and removes it from archive note', () => {
     const config = makeConfig()
     const { result } = renderHook(() => useCommandRegistry(config))
@@ -281,14 +385,89 @@ describe('useCommandRegistry', () => {
     expect(findCommand(result.current, 'archive-note')?.shortcut).toBeUndefined()
   })
 
+  it('exposes undo and redo commands only when action history has entries', () => {
+    const onUndo = vi.fn()
+    const onRedo = vi.fn()
+    const { result, rerender } = renderHook(
+      (props) => useCommandRegistry(props),
+      {
+        initialProps: makeConfig({
+          onUndo,
+          onRedo,
+          canUndo: true,
+          canRedo: false,
+          undoLabel: 'Archive Note',
+          redoLabel: null,
+        }),
+      },
+    )
+
+    expect(findCommand(result.current, 'undo-action')).toMatchObject({
+      enabled: true,
+      label: 'Undo Archive Note',
+      shortcut: formatShortcutDisplay({ display: '⌘Z' }),
+    })
+    expect(findCommand(result.current, 'redo-action')).toMatchObject({
+      enabled: false,
+      label: 'Redo',
+      shortcut: formatShortcutDisplay({ display: '⌘⇧Z' }),
+    })
+
+    findCommand(result.current, 'undo-action')?.execute()
+    expect(onUndo).toHaveBeenCalledOnce()
+
+    rerender(makeConfig({
+      onUndo,
+      onRedo,
+      canUndo: false,
+      canRedo: true,
+      undoLabel: null,
+      redoLabel: 'Archive Note',
+    }))
+
+    expect(findCommand(result.current, 'undo-action')?.enabled).toBe(false)
+    expect(findCommand(result.current, 'redo-action')).toMatchObject({
+      enabled: true,
+      label: 'Redo Archive Note',
+    })
+  })
+
+  it('removes AI commands when AI features are disabled', () => {
+    const config = makeConfig({
+      aiFeaturesEnabled: false,
+      onToggleAIChat: vi.fn(),
+      onOpenAiAgents: vi.fn(),
+      aiAgentsStatus: {
+        claude_code: { status: 'installed', version: '1.0.0' },
+        codex: { status: 'missing', version: null },
+        copilot: { status: 'missing', version: null },
+        opencode: { status: 'missing', version: null },
+        pi: { status: 'missing', version: null },
+        antigravity: { status: 'missing', version: null },
+        kiro: { status: 'missing', version: null },
+        hermes: { status: 'missing', version: null },
+      },
+      selectedAiAgent: 'claude_code',
+    })
+    const { result } = renderHook(() => useCommandRegistry(config))
+
+    expect(findCommand(result.current, 'toggle-ai-panel')).toBeUndefined()
+    expect(findCommand(result.current, 'new-ai-chat')).toBeUndefined()
+    expect(findCommand(result.current, 'open-ai-agents')).toBeUndefined()
+  })
+
   it('exposes active file actions when a note is selected', () => {
     const onRevealActiveFile = vi.fn()
     const onCopyActiveFilePath = vi.fn()
+    const onCopyActiveDeepLink = vi.fn()
+    const onExportNoteAsPdf = vi.fn()
     const config = makeConfig({
       activeTabPath: '/vault/current.md',
       entries: [{ path: '/vault/current.md', title: 'Current', fileKind: 'markdown' }],
       onRevealActiveFile,
       onCopyActiveFilePath,
+      onCopyActiveDeepLink,
+      onExportNoteAsPdf,
     })
     const { result } = renderHook(() => useCommandRegistry(config))
 
@@ -302,16 +481,31 @@ describe('useCommandRegistry', () => {
       group: 'Note',
       label: 'Copy File Path',
     })
+    expect(findCommand(result.current, 'copy-active-deep-link')).toMatchObject({
+      enabled: true,
+      group: 'Note',
+      label: 'Copy deep link to current item',
+    })
+    expect(findCommand(result.current, 'export-note-pdf')).toMatchObject({
+      enabled: true,
+      group: 'Note',
+      label: 'Export note as PDF',
+    })
 
     findCommand(result.current, 'reveal-active-file')!.execute()
     findCommand(result.current, 'copy-active-file-path')!.execute()
+    findCommand(result.current, 'copy-active-deep-link')!.execute()
+    findCommand(result.current, 'export-note-pdf')!.execute()
 
     expect(onRevealActiveFile).toHaveBeenCalledWith('/vault/current.md')
     expect(onCopyActiveFilePath).toHaveBeenCalledWith('/vault/current.md')
+    expect(onCopyActiveDeepLink).toHaveBeenCalledWith('/vault/current.md')
+    expect(onExportNoteAsPdf).toHaveBeenCalledOnce()
   })
 
-  it('only enables external open for non-markdown active files', () => {
+  it('only enables file-kind specific actions for supported active files', () => {
     const onOpenActiveFileExternal = vi.fn()
+    const onExportNoteAsPdf = vi.fn()
     const { result, rerender } = renderHook(
       (props) => useCommandRegistry(props),
       {
@@ -319,20 +513,24 @@ describe('useCommandRegistry', () => {
           activeTabPath: '/vault/current.md',
           entries: [{ path: '/vault/current.md', title: 'Current', fileKind: 'markdown' }],
           onOpenActiveFileExternal,
+          onExportNoteAsPdf,
         }),
       },
     )
 
     expect(findCommand(result.current, 'open-active-file-external')?.enabled).toBe(false)
+    expect(findCommand(result.current, 'export-note-pdf')?.enabled).toBe(true)
 
     rerender(makeConfig({
       activeTabPath: '/vault/Attachments/photo.png',
       entries: [{ path: '/vault/Attachments/photo.png', title: 'photo.png', fileKind: 'binary' }],
       onOpenActiveFileExternal,
+      onExportNoteAsPdf,
     }))
 
     const command = findCommand(result.current, 'open-active-file-external')!
     expect(command.enabled).toBe(true)
+    expect(findCommand(result.current, 'export-note-pdf')?.enabled).toBe(false)
     command.execute()
     expect(onOpenActiveFileExternal).toHaveBeenCalledWith('/vault/Attachments/photo.png')
   })
@@ -343,30 +541,128 @@ describe('useCommandRegistry', () => {
     expect(findCommand(result.current, 'toggle-raw-editor')?.enabled).toBe(false)
   })
 
-  it('exposes a command palette action for the note layout preference', () => {
-    const onToggleNoteLayout = vi.fn()
-    const config = makeConfig({ noteLayout: 'centered', onToggleNoteLayout })
+  it('exposes command palette actions for note width modes', () => {
+    const onSetNoteWidth = vi.fn()
+    const config = makeConfig({ noteWidth: 'normal', onSetNoteWidth })
     const { result } = renderHook(() => useCommandRegistry(config))
-    const cmd = findCommand(result.current, 'toggle-note-layout')
+    const cmd = findCommand(result.current, 'set-note-width-wide')
 
     expect(cmd).toBeDefined()
     expect(cmd!.group).toBe('View')
-    expect(cmd!.label).toBe('Use Left-Aligned Note Layout')
+    expect(cmd!.label).toBe('Use Wide Note Width')
     expect(cmd!.keywords).toContain('wide')
 
     cmd!.execute()
 
-    expect(onToggleNoteLayout).toHaveBeenCalledOnce()
+    expect(onSetNoteWidth).toHaveBeenCalledWith('wide')
   })
 
-  it('updates note layout command copy when left alignment is active', () => {
-    const config = makeConfig({ noteLayout: 'left' })
+  it('exposes command palette actions for moving the selected saved view', () => {
+    const onMoveSelectedViewUp = vi.fn()
+    const onMoveSelectedViewDown = vi.fn()
+    const config = makeConfig({
+      selectedViewName: 'Active Projects',
+      onMoveSelectedViewUp,
+      onMoveSelectedViewDown,
+      canMoveSelectedViewUp: true,
+      canMoveSelectedViewDown: true,
+    })
     const { result } = renderHook(() => useCommandRegistry(config))
 
-    expect(findCommand(result.current, 'toggle-note-layout')?.label).toBe('Use Centered Note Layout')
+    const moveUp = findCommand(result.current, 'move-view-up')
+    const moveDown = findCommand(result.current, 'move-view-down')
+
+    expect(moveUp).toMatchObject({
+      label: 'Move Active Projects Up',
+      group: 'View',
+      enabled: true,
+    })
+    expect(moveDown).toMatchObject({
+      label: 'Move Active Projects Down',
+      group: 'View',
+      enabled: true,
+    })
+
+    moveUp!.execute()
+    moveDown!.execute()
+
+    expect(onMoveSelectedViewUp).toHaveBeenCalledOnce()
+    expect(onMoveSelectedViewDown).toHaveBeenCalledOnce()
+  })
+
+  it('disables saved view move commands at list boundaries', () => {
+    const config = makeConfig({
+      selectedViewName: 'Top View',
+      onMoveSelectedViewUp: vi.fn(),
+      onMoveSelectedViewDown: vi.fn(),
+      canMoveSelectedViewUp: false,
+      canMoveSelectedViewDown: true,
+    })
+    const { result } = renderHook(() => useCommandRegistry(config))
+
+    expect(findCommand(result.current, 'move-view-up')?.enabled).toBe(false)
+    expect(findCommand(result.current, 'move-view-down')?.enabled).toBe(true)
+  })
+
+  it('disables the command for the active note width mode', () => {
+    const config = makeConfig({ noteWidth: 'wide' })
+    const { result } = renderHook(() => useCommandRegistry(config))
+
+    expect(findCommand(result.current, 'set-note-width-wide')?.enabled).toBe(false)
+    expect(findCommand(result.current, 'set-note-width-normal')?.enabled).toBe(true)
+  })
+
+  it('exposes command palette actions for the default note width', () => {
+    const onSetDefaultNoteWidth = vi.fn()
+    const config = makeConfig({ defaultNoteWidth: 'normal', onSetDefaultNoteWidth })
+    const { result } = renderHook(() => useCommandRegistry(config))
+    const cmd = findCommand(result.current, 'set-default-note-width-wide')
+
+    expect(cmd).toMatchObject({
+      label: 'Use Wide Note Width by Default',
+      group: 'View',
+      enabled: true,
+    })
+
+    cmd!.execute()
+    expect(onSetDefaultNoteWidth).toHaveBeenCalledWith('wide')
+  })
+
+  it('exposes command palette actions for light and dark mode', () => {
+    const onSetThemeMode = vi.fn()
+    const config = makeConfig({ onSetThemeMode })
+    const { result } = renderHook(() => useCommandRegistry(config))
+    const lightMode = findCommand(result.current, 'use-light-mode')
+    const darkMode = findCommand(result.current, 'use-dark-mode')
+    const systemMode = findCommand(result.current, 'use-system-theme-mode')
+
+    expect(lightMode).toMatchObject({
+      label: 'Use Light Mode',
+      enabled: true,
+      group: 'Settings',
+    })
+    expect(darkMode).toMatchObject({
+      label: 'Use Dark Mode',
+      enabled: true,
+      group: 'Settings',
+    })
+    expect(systemMode).toMatchObject({
+      label: 'Use System Theme',
+      enabled: true,
+      group: 'Settings',
+    })
+
+    lightMode?.execute()
+    darkMode?.execute()
+    systemMode?.execute()
+
+    expect(onSetThemeMode).toHaveBeenNthCalledWith(1, 'light')
+    expect(onSetThemeMode).toHaveBeenNthCalledWith(2, 'dark')
+    expect(onSetThemeMode).toHaveBeenNthCalledWith(3, 'system')
   })
 
   it('includes a New AI chat command that opens and resets the panel session', () => {
+    vi.useFakeTimers()
     const config = makeConfig()
     const dispatchSpy = vi.spyOn(window, 'dispatchEvent')
     const { result } = renderHook(() => useCommandRegistry(config))
@@ -379,9 +675,11 @@ describe('useCommandRegistry', () => {
 
     cmd!.execute()
 
-    expect(dispatchSpy).toHaveBeenCalledWith(expect.objectContaining({ type: NEW_AI_CHAT_EVENT }))
     expect(dispatchSpy).toHaveBeenCalledWith(expect.objectContaining({ type: OPEN_AI_CHAT_EVENT }))
+    vi.runOnlyPendingTimers()
+    expect(dispatchSpy).toHaveBeenCalledWith(expect.objectContaining({ type: NEW_AI_CHAT_EVENT }))
     dispatchSpy.mockRestore()
+    vi.useRealTimers()
   })
 
   it('omits Inbox navigation when the explicit workflow is disabled', () => {
@@ -391,35 +689,33 @@ describe('useCommandRegistry', () => {
   })
 
   it('enables folder commands when a folder is selected', () => {
-    const config = makeConfig({
+    expectFolderCommandStates({
       selection: { kind: 'folder', path: 'projects' },
       onRenameFolder: vi.fn(),
       onDeleteFolder: vi.fn(),
       onRevealSelectedFolder: vi.fn(),
       onCopySelectedFolderPath: vi.fn(),
-    })
-    const { result } = renderHook(() => useCommandRegistry(config))
-
-    expect(findCommand(result.current, 'reveal-selected-folder')?.enabled).toBe(true)
-    expect(findCommand(result.current, 'copy-selected-folder-path')?.enabled).toBe(true)
-    expect(findCommand(result.current, 'rename-folder')?.enabled).toBe(true)
-    expect(findCommand(result.current, 'delete-folder')?.enabled).toBe(true)
+    }, { copy: true, delete: true, rename: true, reveal: true })
   })
 
   it('disables folder commands outside folder selection', () => {
-    const config = makeConfig({
+    expectFolderCommandStates({
       selection: { kind: 'filter', filter: 'all' },
       onRenameFolder: vi.fn(),
       onDeleteFolder: vi.fn(),
       onRevealSelectedFolder: vi.fn(),
       onCopySelectedFolderPath: vi.fn(),
-    })
-    const { result } = renderHook(() => useCommandRegistry(config))
+    }, { copy: false, delete: false, rename: false, reveal: false })
+  })
 
-    expect(findCommand(result.current, 'reveal-selected-folder')?.enabled).toBe(false)
-    expect(findCommand(result.current, 'copy-selected-folder-path')?.enabled).toBe(false)
-    expect(findCommand(result.current, 'rename-folder')?.enabled).toBe(false)
-    expect(findCommand(result.current, 'delete-folder')?.enabled).toBe(false)
+  it('keeps root folder reveal and copy commands enabled without destructive actions', () => {
+    expectFolderCommandStates({
+      selection: { kind: 'folder', path: '', rootPath: '/Users/luca/Laputa' },
+      onRenameFolder: vi.fn(),
+      onDeleteFolder: vi.fn(),
+      onRevealSelectedFolder: vi.fn(),
+      onCopySelectedFolderPath: vi.fn(),
+    }, { copy: true, delete: false, rename: false, reveal: true })
   })
 
   it('executes folder command callbacks', () => {
@@ -485,6 +781,70 @@ describe('useCommandRegistry', () => {
     })
   })
 
+  it('exposes a current-folder create command only when a folder is selected', () => {
+    const onCreateNote = vi.fn()
+    const { result } = renderHook(() => useCommandRegistry(makeConfig({
+      onCreateNote,
+      selection: { kind: 'folder', path: 'Projects/2026 Planning', rootPath: '/vault' },
+    })))
+
+    const command = findCommand(result.current, 'create-note-current-folder')
+    expect(command).toMatchObject({
+      label: 'Create New Note in Current Folder',
+      group: 'Note',
+      enabled: true,
+    })
+
+    command!.execute()
+    expect(onCreateNote).toHaveBeenCalledWith(undefined, {
+      creationPath: 'folder_command_palette',
+      folderPath: 'Projects/2026 Planning',
+      vaultPath: '/vault',
+    })
+  })
+
+  it('exposes a sheet create command using note display metadata', () => {
+    const onCreateNote = vi.fn()
+    const { result } = renderHook(() => useCommandRegistry(makeConfig({ onCreateNote })))
+
+    const command = findCommand(result.current, 'create-sheet')
+    expect(command).toMatchObject({
+      label: 'New Sheet',
+      group: 'Note',
+      enabled: true,
+    })
+
+    command!.execute()
+    expect(onCreateNote).toHaveBeenCalledWith(undefined, {
+      creationPath: 'cmd_sheet',
+      format: 'sheet',
+    })
+  })
+
+  it('disables the current-folder create command outside folder selections', () => {
+    const { result } = renderHook(() => useCommandRegistry(makeConfig({
+      selection: { kind: 'filter', filter: 'all' },
+    })))
+
+    expect(findCommand(result.current, 'create-note-current-folder')?.enabled).toBe(false)
+  })
+
+  it('exposes paste without formatting in the command palette', () => {
+    const onPastePlainText = vi.fn()
+    const { result } = renderHook(() => useCommandRegistry(makeConfig({ onPastePlainText })))
+    const command = findCommand(result.current, 'paste-plain-text')
+
+    expect(command).toMatchObject({
+      label: 'Paste without formatting',
+      group: 'Note',
+      shortcut: formatShortcutDisplay({ display: '⌘⇧V' }),
+      enabled: true,
+    })
+
+    command!.execute()
+    expect(onPastePlainText).toHaveBeenCalledOnce()
+  })
+
   it('keeps a single canonical New Type command when the Type definition exists', () => {
     const onCreateType = vi.fn()
     const onCreateNoteOfType = vi.fn()
@@ -529,6 +889,19 @@ describe('pluralizeType', () => {
 
   it('handles sibilant endings', () => {
     expect(pluralizeType('Address')).toBe('Addresses')
+  })
+
+  it('leaves names without a Latin letter at the end unchanged', () => {
+    expect(pluralizeType('项目')).toBe('项目')
+    expect(pluralizeType('プロジェクト')).toBe('プロジェクト')
+    expect(pluralizeType('프로젝트')).toBe('프로젝트')
+  })
+
+  it('pluralizes Latin names, including accented and mixed-script names', () => {
+    expect(pluralizeType('Project')).toBe('Projects')
+    expect(pluralizeType('Événement')).toBe('Événements')
+    expect(pluralizeType('项目Project')).toBe('项目Projects')
+    expect(pluralizeType('Project项目')).toBe('Project项目')
   })
 })
 
@@ -724,6 +1097,12 @@ describe('reload-vault command', () => {
       aiAgentsStatus: {
         claude_code: { status: 'installed', version: '1.0.20' },
         codex: { status: 'installed', version: '0.37.0' },
+        copilot: { status: 'installed', version: '1.0.58' },
+        opencode: { status: 'installed', version: '0.3.1' },
+        pi: { status: 'installed', version: '0.70.2' },
+        antigravity: { status: 'installed', version: '0.5.1' },
+        kiro: { status: 'missing', version: null },
+        hermes: { status: 'missing', version: null },
       },
       selectedAiAgent: 'claude_code',
       onSetDefaultAiAgent,
@@ -733,6 +1112,10 @@ describe('reload-vault command', () => {
 
     expect(cmd).toBeDefined()
     expect(cmd!.label).toBe('Switch AI Agent to Codex')
+    expect(findCommand(result.current, 'switch-ai-agent-copilot')).toBeDefined()
+    expect(findCommand(result.current, 'switch-ai-agent-opencode')).toBeDefined()
+    expect(findCommand(result.current, 'switch-ai-agent-pi')).toBeDefined()
+    expect(findCommand(result.current, 'switch-ai-agent-antigravity')).toBeDefined()
 
     cmd!.execute()
     expect(onSetDefaultAiAgent).toHaveBeenCalledWith('codex')
@@ -744,6 +1127,12 @@ describe('reload-vault command', () => {
       aiAgentsStatus: {
         claude_code: { status: 'installed', version: '1.0.20' },
         codex: { status: 'missing', version: null },
+        copilot: { status: 'missing', version: null },
+        opencode: { status: 'missing', version: null },
+        pi: { status: 'missing', version: null },
+        antigravity: { status: 'missing', version: null },
+        kiro: { status: 'missing', version: null },
+        hermes: { status: 'missing', version: null },
       },
       selectedAiAgent: 'claude_code',
       onSetDefaultAiAgent: vi.fn(),
@@ -751,6 +1140,10 @@ describe('reload-vault command', () => {
     const { result } = renderHook(() => useCommandRegistry(config))
 
     expect(findCommand(result.current, 'switch-ai-agent-codex')).toBeUndefined()
+    expect(findCommand(result.current, 'switch-ai-agent-copilot')).toBeUndefined()
+    expect(findCommand(result.current, 'switch-ai-agent-opencode')).toBeUndefined()
+    expect(findCommand(result.current, 'switch-ai-agent-pi')).toBeUndefined()
+    expect(findCommand(result.current, 'switch-ai-agent-antigravity')).toBeUndefined()
     expect(findCommand(result.current, 'switch-default-ai-agent')).toBeUndefined()
   })
 })

@@ -6,6 +6,12 @@ import { formatFolderPickerActionError, pickFolder } from '../utils/vault-dialog
 import { loadVaultList, saveVaultList } from '../utils/vaultListStore'
 import type { VaultOption } from '../components/StatusBar'
 import { trackEvent } from '../lib/telemetry'
+import { buildAllVaults } from '../utils/vaultCollections'
+import { labelFromWorkspacePath } from '../utils/workspaces'
+import { useVaultReorderAction } from './useVaultReorderAction'
+import { useWorkspaceIdentityActions } from './useWorkspaceIdentityActions'
+import { sanitizeDefaultWorkspacePath } from './vaultSwitcherSanitization'
+import { serializePersistedVaultSnapshot, useVaultRegistryRefresh } from './useVaultRegistryRefresh'
 
 export type { PersistedVaultList } from '../utils/vaultListStore'
 
@@ -17,26 +23,38 @@ declare const __DEMO_VAULT_PATH__: string | undefined
  *  undefined and the real path is resolved at runtime via get_default_vault_path. */
 const STATIC_DEFAULT_PATH = typeof __DEMO_VAULT_PATH__ !== 'undefined' ? __DEMO_VAULT_PATH__ : ''
 
-export const DEFAULT_VAULTS: VaultOption[] = [
-  { label: GETTING_STARTED_LABEL, path: STATIC_DEFAULT_PATH },
-]
+export const DEFAULT_VAULTS: VaultOption[] = [{ label: GETTING_STARTED_LABEL, path: STATIC_DEFAULT_PATH }]
 
 interface UseVaultSwitcherOptions {
   onSwitch: () => void
   onToast: (msg: string) => void
 }
 
+function useLatestVaultSwitcherCallbacks(onSwitch: () => void, onToast: (message: string) => void) {
+  const onSwitchRef = useRef(onSwitch)
+  const onToastRef = useRef(onToast)
+  useEffect(() => {
+    onSwitchRef.current = onSwitch
+    onToastRef.current = onToast
+  })
+  return { onSwitchRef, onToastRef }
+}
+
 interface PersistedVaultState {
   defaultAvailable: boolean
   defaultPath: string
+  defaultWorkspacePath: string | null
   extraVaults: VaultOption[]
   hiddenDefaults: string[]
   lastPersistedSnapshotRef: MutableRefObject<string | null>
   loaded: boolean
   selectedVaultPath: string | null
   setDefaultAvailable: Dispatch<SetStateAction<boolean>>
+  setDefaultPath: Dispatch<SetStateAction<string>>
+  setDefaultWorkspacePath: Dispatch<SetStateAction<string | null>>
   setExtraVaults: Dispatch<SetStateAction<VaultOption[]>>
   setHiddenDefaults: Dispatch<SetStateAction<string[]>>
+  setLoaded: Dispatch<SetStateAction<boolean>>
   setSelectedVaultPath: Dispatch<SetStateAction<string | null>>
   setVaultPath: Dispatch<SetStateAction<string>>
   vaultPath: string
@@ -51,6 +69,7 @@ interface VaultCollections {
 interface PersistedVaultStore {
   defaultAvailable: boolean
   defaultPath: string
+  defaultWorkspacePath: string | null
   extraVaults: VaultOption[]
   hiddenDefaults: string[]
   lastPersistedSnapshotRef: MutableRefObject<string | null>
@@ -58,6 +77,7 @@ interface PersistedVaultStore {
   selectedVaultPath: string | null
   setDefaultAvailable: Dispatch<SetStateAction<boolean>>
   setDefaultPath: Dispatch<SetStateAction<string>>
+  setDefaultWorkspacePath: Dispatch<SetStateAction<string | null>>
   setExtraVaults: Dispatch<SetStateAction<VaultOption[]>>
   setHiddenDefaults: Dispatch<SetStateAction<string[]>>
   setLoaded: Dispatch<SetStateAction<boolean>>
@@ -99,9 +119,11 @@ interface RemainingVaultOptions {
 }
 
 interface RemoveVaultStateOptions extends RemainingVaultOptions {
+  defaultWorkspacePath: string | null
   selectedVaultPath: string | null
   onSwitchRef: MutableRefObject<() => void>
   setExtraVaults: Dispatch<SetStateAction<VaultOption[]>>
+  setDefaultWorkspacePath: Dispatch<SetStateAction<string | null>>
   setHiddenDefaults: Dispatch<SetStateAction<string[]>>
   setSelectedVaultPath: Dispatch<SetStateAction<string | null>>
   setVaultPath: Dispatch<SetStateAction<string>>
@@ -109,11 +131,13 @@ interface RemoveVaultStateOptions extends RemainingVaultOptions {
 }
 
 interface RemoveVaultActionOptions {
+  defaultWorkspacePath: string | null
   defaultVaults: VaultOption[]
   extraVaults: VaultOption[]
   hiddenDefaults: string[]
   onSwitchRef: MutableRefObject<() => void>
   onToastRef: MutableRefObject<(msg: string) => void>
+  setDefaultWorkspacePath: Dispatch<SetStateAction<string | null>>
   setExtraVaults: Dispatch<SetStateAction<VaultOption[]>>
   setHiddenDefaults: Dispatch<SetStateAction<string[]>>
   setSelectedVaultPath: Dispatch<SetStateAction<string | null>>
@@ -122,28 +146,8 @@ interface RemoveVaultActionOptions {
   vaultPath: string
 }
 
-interface VaultPathInput {
-  path: string
-}
-
-function labelFromPath({ path }: VaultPathInput): string {
-  return path.split('/').pop() || 'Local Vault'
-}
-
 function tauriCall<T>(command: string, args: Record<string, unknown>): Promise<T> {
   return isTauri() ? invoke<T>(command, args) : mockInvoke<T>(command, args)
-}
-
-function serializePersistedVaultSnapshot(
-  vaults: VaultOption[],
-  activeVault: string | null,
-  hiddenDefaults: string[],
-): string {
-  return JSON.stringify({
-    activeVault,
-    hiddenDefaults,
-    vaults: vaults.map(({ label, path }) => ({ label, path })),
-  })
 }
 
 async function resolveDefaultPath(): Promise<string> {
@@ -162,6 +166,11 @@ function syncDefaultVaultExport(path: string) {
   DEFAULT_VAULTS[0] = { label: GETTING_STARTED_LABEL, path }
 }
 
+function selectedBridgeVaultPath(selectedVaultPath: string | null): string | null {
+  const path = selectedVaultPath?.trim()
+  return path ? path : null
+}
+
 function isCanonicalGettingStartedPath(path: string, resolvedDefaultPath: string): boolean {
   return path === resolvedDefaultPath
 }
@@ -171,7 +180,7 @@ function isUnavailableGettingStartedVault(vault: VaultOption): boolean {
 }
 
 function shouldDropPersistedGettingStartedVault(vault: VaultOption, resolvedDefaultPath: string): boolean {
-  return isCanonicalGettingStartedPath(vault.path, resolvedDefaultPath) || isUnavailableGettingStartedVault(vault)
+  return isCanonicalGettingStartedPath(vault.path, resolvedDefaultPath) && isUnavailableGettingStartedVault(vault)
 }
 
 async function checkVaultAvailability(path: string): Promise<boolean> {
@@ -187,16 +196,18 @@ async function checkVaultAvailability(path: string): Promise<boolean> {
 }
 
 async function loadInitialVaultState() {
-  const [vaultListResult, defaultPathResult] = await Promise.allSettled([
-    loadVaultList(),
-    resolveDefaultPath(),
-  ])
-  const { vaults, activeVault, hiddenDefaults } = vaultListResult.status === 'fulfilled'
+  const [vaultListResult, defaultPathResult] = await Promise.allSettled([loadVaultList(), resolveDefaultPath()])
+  const { vaults, activeVault, defaultWorkspacePath, hasPersistedDefaultWorkspace, hiddenDefaults } =
+    vaultListResult.status === 'fulfilled'
     ? vaultListResult.value
-    : { vaults: [], activeVault: null, hiddenDefaults: [] }
-  const resolvedDefaultPath = defaultPathResult.status === 'fulfilled'
-    ? defaultPathResult.value
-    : ''
+      : {
+          vaults: [],
+          activeVault: null,
+          defaultWorkspacePath: null,
+          hasPersistedDefaultWorkspace: false,
+          hiddenDefaults: [],
+        }
+  const resolvedDefaultPath = defaultPathResult.status === 'fulfilled' ? defaultPathResult.value : ''
   const defaultAvailable = await checkVaultAvailability(resolvedDefaultPath)
 
   if (vaultListResult.status === 'rejected') {
@@ -210,10 +221,19 @@ async function loadInitialVaultState() {
     resolvedDefaultPath,
     vaults,
   })
-  const persistedSnapshot = serializePersistedVaultSnapshot(vaults, activeVault, hiddenDefaults)
+  const persistedSnapshot = serializePersistedVaultSnapshot(vaults, activeVault, hiddenDefaults, defaultWorkspacePath)
+  const sanitizedDefaultWorkspacePath = sanitizeDefaultWorkspacePath({
+    activeVault: sanitizedState.activeVault,
+    defaultAvailable,
+    defaultWorkspacePath,
+    resolvedDefaultPath,
+    vaults: sanitizedState.vaults,
+  })
 
   return {
     ...sanitizedState,
+    defaultWorkspacePath: sanitizedDefaultWorkspacePath,
+    hasPersistedDefaultWorkspace,
     persistedSnapshot,
   }
 }
@@ -232,12 +252,16 @@ function sanitizeCanonicalGettingStartedState({
   vaults: VaultOption[]
 }) {
   if (!resolvedDefaultPath) {
-    return { activeVault, defaultAvailable, hiddenDefaults, resolvedDefaultPath, vaults }
+    return {
+      activeVault,
+      defaultAvailable,
+      hiddenDefaults,
+      resolvedDefaultPath,
+      vaults,
+    }
   }
 
-  const filteredVaults = vaults.filter(
-    (vault) => !shouldDropPersistedGettingStartedVault(vault, resolvedDefaultPath),
-  )
+  const filteredVaults = vaults.filter((vault) => !shouldDropPersistedGettingStartedVault(vault, resolvedDefaultPath))
   const removedStarterPaths = new Set(
     vaults
       .filter((vault) => shouldDropPersistedGettingStartedVault(vault, resolvedDefaultPath))
@@ -295,7 +319,7 @@ function buildDefaultVaults({
     return []
   }
 
-  return [{ label: GETTING_STARTED_LABEL, path: defaultPath }]
+  return [{ label: GETTING_STARTED_LABEL, path: defaultPath, managedDefault: true }]
 }
 
 function buildVisibleDefaultVaults({
@@ -305,17 +329,7 @@ function buildVisibleDefaultVaults({
   defaultVaults: VaultOption[]
   hiddenDefaults: string[]
 }): VaultOption[] {
-  return defaultVaults.filter(vault => !hiddenDefaults.includes(vault.path))
-}
-
-function buildAllVaults({
-  visibleDefaults,
-  extraVaults,
-}: {
-  visibleDefaults: VaultOption[]
-  extraVaults: VaultOption[]
-}): VaultOption[] {
-  return [...visibleDefaults, ...extraVaults]
+  return defaultVaults.filter((vault) => !hiddenDefaults.includes(vault.path))
 }
 
 function applyResolvedDefaultPath({
@@ -339,16 +353,19 @@ function applyResolvedDefaultPath({
   syncDefaultVaultExport(resolvedDefaultPath)
 }
 
-function normalizeInitialSelectedVaultPath(
+const normalizeInitialSelectedVaultPath = (
   activeVault: string | null,
   resolvedDefaultPath: string,
   vaults: VaultOption[],
-): string | null {
+  hasPersistedDefaultWorkspace: boolean,
+): string | null => {
   if (!activeVault) {
     return null
   }
 
-  const isRememberedDefaultOnlySelection = activeVault === resolvedDefaultPath && vaults.length === 0
+  const isRememberedDefaultOnlySelection = activeVault === resolvedDefaultPath
+    && vaults.length === 0
+    && !hasPersistedDefaultWorkspace
   return isRememberedDefaultOnlySelection ? null : activeVault
 }
 
@@ -383,289 +400,318 @@ function useVaultCollections(
   hiddenDefaults: string[],
   extraVaults: VaultOption[],
 ): VaultCollections {
+  const hiddenDefaultPaths = useMemo(() => hiddenDefaults ?? [], [hiddenDefaults])
   const defaultVaults = useMemo(
     () => buildDefaultVaults({ defaultAvailable, defaultPath }),
     [defaultAvailable, defaultPath],
   )
   const visibleDefaults = useMemo(
-    () => buildVisibleDefaultVaults({ defaultVaults, hiddenDefaults }),
-    [defaultVaults, hiddenDefaults],
+    () =>
+      buildVisibleDefaultVaults({
+        defaultVaults,
+        hiddenDefaults: hiddenDefaultPaths,
+      }),
+    [defaultVaults, hiddenDefaultPaths],
   )
   const allVaults = useMemo(
-    () => buildAllVaults({ visibleDefaults, extraVaults }),
-    [extraVaults, visibleDefaults],
+    () =>
+      buildAllVaults({
+        visibleDefaults,
+        extraVaults,
+        hiddenDefaults: hiddenDefaultPaths,
+      }),
+    [extraVaults, hiddenDefaultPaths, visibleDefaults],
   )
   const isGettingStartedHidden = useMemo(
-    () => hiddenDefaults.includes(defaultPath),
-    [defaultPath, hiddenDefaults],
+    () => hiddenDefaultPaths.includes(defaultPath),
+    [defaultPath, hiddenDefaultPaths],
   )
 
   return { allVaults, defaultVaults, isGettingStartedHidden }
 }
 
-function useLoadPersistedVaultState(
-  store: PersistedVaultStore,
-  onSwitchRef: MutableRefObject<() => void>,
-) {
+function useLoadPersistedVaultState(store: PersistedVaultStore, onSwitchRef: MutableRefObject<() => void>) {
   const {
-    lastPersistedSnapshotRef,
-    setDefaultAvailable,
-    setDefaultPath,
-    setExtraVaults,
-    setHiddenDefaults,
-    setLoaded,
-    setSelectedVaultPath,
-    setVaultPath,
-  } = store
+        lastPersistedSnapshotRef,
+        setDefaultAvailable,
+        setDefaultPath,
+        setDefaultWorkspacePath,
+        setExtraVaults,
+        setHiddenDefaults,
+        setLoaded,
+        setSelectedVaultPath,
+        setVaultPath,
+      } = store
 
-  useEffect(() => {
-    let cancelled = false
+      useEffect(() => {
+        let cancelled = false
 
-    loadInitialVaultState()
-      .then(({ activeVault, defaultAvailable, hiddenDefaults: hidden, persistedSnapshot, resolvedDefaultPath, vaults }) => {
-        if (cancelled) return
+        loadInitialVaultState()
+          .then(
+            ({
+              activeVault,
+              defaultAvailable,
+              defaultWorkspacePath,
+              hasPersistedDefaultWorkspace,
+              hiddenDefaults: hidden,
+              persistedSnapshot,
+              resolvedDefaultPath,
+              vaults,
+            }) => {
+            if (cancelled) return
 
-        lastPersistedSnapshotRef.current = persistedSnapshot
-        setExtraVaults(vaults)
-        setHiddenDefaults(hidden)
-        applyResolvedDefaultPath({
-          defaultAvailable,
-          resolvedDefaultPath,
-          setDefaultAvailable,
-          setDefaultPath,
-        })
-        applyInitialVaultTarget({
-          activeVault: normalizeInitialSelectedVaultPath(activeVault, resolvedDefaultPath, vaults),
-          resolvedDefaultPath,
-          setSelectedVaultPath,
-          setVaultPath,
-          onSwitchRef,
-        })
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoaded(true)
+            lastPersistedSnapshotRef.current = persistedSnapshot
+            setExtraVaults(vaults)
+            setHiddenDefaults(hidden)
+            setDefaultWorkspacePath(defaultWorkspacePath ?? activeVault ?? null)
+            applyResolvedDefaultPath({
+              defaultAvailable,
+              resolvedDefaultPath,
+              setDefaultAvailable,
+              setDefaultPath,
+            })
+            applyInitialVaultTarget({
+              activeVault: normalizeInitialSelectedVaultPath(activeVault, resolvedDefaultPath, vaults, hasPersistedDefaultWorkspace),
+              resolvedDefaultPath,
+              setSelectedVaultPath,
+              setVaultPath,
+              onSwitchRef,
+            })
+            },
+          )
+          .finally(() => {
+            if (!cancelled) {
+              setLoaded(true)
+            }
+          })
+
+        return () => {
+          cancelled = true
         }
-      })
-
-    return () => { cancelled = true }
-  }, [lastPersistedSnapshotRef, onSwitchRef, setDefaultAvailable, setDefaultPath, setExtraVaults, setHiddenDefaults, setLoaded, setSelectedVaultPath, setVaultPath])
-}
-
-function usePersistedVaultStorage(store: PersistedVaultStore) {
-  const { extraVaults, hiddenDefaults, lastPersistedSnapshotRef, loaded, selectedVaultPath } = store
-
-  useEffect(() => {
-    if (!loaded) return
-
-    const snapshot = serializePersistedVaultSnapshot(extraVaults, selectedVaultPath, hiddenDefaults)
-
-    if (lastPersistedSnapshotRef.current === snapshot) {
-      return
+      }, [
+        lastPersistedSnapshotRef,
+        onSwitchRef,
+        setDefaultAvailable,
+        setDefaultPath,
+        setDefaultWorkspacePath,
+        setExtraVaults,
+        setHiddenDefaults,
+        setLoaded,
+        setSelectedVaultPath,
+        setVaultPath,
+      ])
     }
 
-    saveVaultList(extraVaults, selectedVaultPath, hiddenDefaults)
-      .then(() => {
-        lastPersistedSnapshotRef.current = snapshot
+    function usePersistedVaultStorage(store: PersistedVaultStore) {
+      const { defaultWorkspacePath, extraVaults, hiddenDefaults, lastPersistedSnapshotRef, loaded, selectedVaultPath } =
+        store
+
+      useEffect(() => {
+        if (!loaded) return
+
+        const snapshot = serializePersistedVaultSnapshot(
+          extraVaults,
+          selectedVaultPath,
+          hiddenDefaults,
+          defaultWorkspacePath,
+        )
+
+        if (lastPersistedSnapshotRef.current === snapshot) {
+          return
+        }
+
+        saveVaultList(extraVaults, selectedVaultPath, hiddenDefaults, defaultWorkspacePath)
+          .then(() => {
+            lastPersistedSnapshotRef.current = snapshot
+          })
+          .catch((err) => {
+            console.warn('Failed to persist vault list:', err)
+          })
+      }, [defaultWorkspacePath, extraVaults, hiddenDefaults, lastPersistedSnapshotRef, loaded, selectedVaultPath])
+    }
+
+    function usePersistedVaultState(onSwitchRef: MutableRefObject<() => void>): PersistedVaultState {
+      const [vaultPath, setVaultPath] = useState(STATIC_DEFAULT_PATH)
+      const [selectedVaultPath, setSelectedVaultPath] = useState<string | null>(null)
+      const [defaultWorkspacePath, setDefaultWorkspacePath] = useState<string | null>(null)
+      const [extraVaults, setExtraVaults] = useState<VaultOption[]>([])
+      const [hiddenDefaults, setHiddenDefaults] = useState<string[]>([])
+      const [defaultAvailable, setDefaultAvailable] = useState(false)
+      const lastPersistedSnapshotRef = useRef<string | null>(null)
+      const [loaded, setLoaded] = useState(false)
+      const [defaultPath, setDefaultPath] = useState(STATIC_DEFAULT_PATH)
+
+      const store: PersistedVaultStore = {
+        defaultAvailable,
+        defaultPath,
+        defaultWorkspacePath,
+        extraVaults,
+        hiddenDefaults,
+        lastPersistedSnapshotRef,
+        loaded,
+        selectedVaultPath,
+        setDefaultAvailable,
+        setDefaultPath,
+        setDefaultWorkspacePath,
+        setExtraVaults,
+        setHiddenDefaults,
+        setLoaded,
+        setSelectedVaultPath,
+        setVaultPath,
+        vaultPath,
+      }
+
+      useLoadPersistedVaultState(store, onSwitchRef)
+      usePersistedVaultStorage(store)
+
+      return {
+        defaultAvailable,
+        defaultPath,
+        defaultWorkspacePath,
+        extraVaults,
+        hiddenDefaults,
+        lastPersistedSnapshotRef,
+        loaded,
+        selectedVaultPath,
+        setDefaultWorkspacePath,
+        setDefaultAvailable,
+        setDefaultPath,
+        setExtraVaults,
+        setHiddenDefaults,
+        setLoaded,
+        setSelectedVaultPath,
+        setVaultPath,
+        vaultPath,
+      }
+    }
+
+function useMcpBridgeVaultSync(loaded: boolean, selectedVaultPath: string | null) {
+      useEffect(() => {
+        if (!loaded) return
+
+        tauriCall<string>('sync_mcp_bridge_vault', {
+          vaultPath: selectedBridgeVaultPath(selectedVaultPath),
+        }).catch((err) => {
+          console.warn('Failed to sync MCP bridge vault:', err)
+        })
+      }, [loaded, selectedVaultPath])
+    }
+
+    function formatGettingStartedRestoreError(err: unknown): string {
+      const message = typeof err === 'string' ? err : err instanceof Error ? err.message : `${err}`
+
+      const networkErrors = ['unable to access', 'Could not resolve host', 'network', 'timed out']
+
+      if (networkErrors.some((fragment) => message.includes(fragment))) {
+        return 'Getting Started requires internet. Clone it later.'
+      }
+
+      return `Could not prepare Getting Started vault: ${message}`
+    }
+
+    function formatCreateEmptyVaultError(err: unknown): string {
+      const message = typeof err === 'string' ? err : err instanceof Error ? err.message : `${err}`
+
+      if (message.includes('Choose an empty folder')) {
+        return message
+      }
+
+      return `Could not create empty vault: ${message}`
+    }
+
+    async function ensureGettingStartedVaultReady(path: string): Promise<void> {
+      const exists = await tauriCall<boolean>('check_vault_exists', { path })
+      if (!exists) {
+        await tauriCall<string>('create_getting_started_vault', {
+          targetPath: path,
+        })
+      }
+    }
+
+    function addVaultToList({
+      setExtraVaults,
+      path,
+      label,
+    }: {
+      setExtraVaults: Dispatch<SetStateAction<VaultOption[]>>
+      path: string
+      label: string
+    }) {
+      setExtraVaults((previousVaults) => {
+        const exists = previousVaults.some((vault) => vault.path === path)
+        return exists ? previousVaults : [...previousVaults, { label, path, available: true, mounted: true }]
       })
-      .catch(err => {
-        console.warn('Failed to persist vault list:', err)
-      })
-  }, [extraVaults, hiddenDefaults, lastPersistedSnapshotRef, loaded, selectedVaultPath])
-}
+    }
 
-function usePersistedVaultState(onSwitchRef: MutableRefObject<() => void>): PersistedVaultState {
-  const [vaultPath, setVaultPath] = useState(STATIC_DEFAULT_PATH)
-  const [selectedVaultPath, setSelectedVaultPath] = useState<string | null>(null)
-  const [extraVaults, setExtraVaults] = useState<VaultOption[]>([])
-  const [hiddenDefaults, setHiddenDefaults] = useState<string[]>([])
-  const [defaultAvailable, setDefaultAvailable] = useState(false)
-  const lastPersistedSnapshotRef = useRef<string | null>(null)
-  const [loaded, setLoaded] = useState(false)
-  const [defaultPath, setDefaultPath] = useState(STATIC_DEFAULT_PATH)
+    function upsertAvailableVaultOption(extraVaults: VaultOption[], path: string, label: string): VaultOption[] {
+      const existingVault = extraVaults.find((vault) => vault.path === path)
+      if (!existingVault) {
+        return [...extraVaults, { label, path, available: true, mounted: true }]
+      }
 
-  const store: PersistedVaultStore = {
-    defaultAvailable,
-    defaultPath,
-    extraVaults,
-    hiddenDefaults,
-    lastPersistedSnapshotRef,
-    loaded,
-    selectedVaultPath,
-    setDefaultAvailable,
-    setDefaultPath,
-    setExtraVaults,
-    setHiddenDefaults,
-    setLoaded,
-    setSelectedVaultPath,
-    setVaultPath,
-    vaultPath,
-  }
+      return extraVaults.map((vault) =>
+        vault.path === path ? { ...vault, label: vault.label || label, available: true } : vault,
+      )
+    }
 
-  useLoadPersistedVaultState(store, onSwitchRef)
-  usePersistedVaultStorage(store)
+    function buildRegisteredVaultSelection({
+      defaultAvailable,
+      defaultPath,
+      extraVaults,
+      hiddenDefaults,
+      label,
+      path,
+    }: {
+      defaultAvailable: boolean
+      defaultPath: string
+      extraVaults: VaultOption[]
+      hiddenDefaults: string[]
+      label: string
+      path: string
+    }): RegisteredVaultSelection {
+      const isCanonicalDefaultVault = path === defaultPath && defaultPath.length > 0
 
-  return {
-    defaultAvailable,
-    defaultPath,
-    extraVaults,
-    hiddenDefaults,
-    lastPersistedSnapshotRef,
-    loaded,
-    selectedVaultPath,
-    setDefaultAvailable,
-    setExtraVaults,
-    setHiddenDefaults,
-    setSelectedVaultPath,
-    setVaultPath,
-    vaultPath,
-  }
-}
+      return {
+        nextDefaultAvailable: isCanonicalDefaultVault ? true : defaultAvailable,
+        nextExtraVaults: isCanonicalDefaultVault
+          ? extraVaults.filter((vault) => vault.path !== path)
+          : upsertAvailableVaultOption(extraVaults, path, label),
+        nextHiddenDefaults: isCanonicalDefaultVault
+          ? hiddenDefaults.filter((hiddenPath) => hiddenPath !== path)
+          : hiddenDefaults,
+        nextSelectedVaultPath: path,
+      }
+    }
 
-function formatGettingStartedRestoreError(err: unknown): string {
-  const message =
-    typeof err === 'string'
-      ? err
-      : err instanceof Error
-        ? err.message
-        : `${err}`
+    async function persistRegisteredVaultSelection({
+      defaultWorkspacePath,
+      hiddenDefaults,
+      lastPersistedSnapshotRef,
+      selectedVaultPath,
+      vaults,
+    }: {
+      defaultWorkspacePath: string | null
+      hiddenDefaults: string[]
+      lastPersistedSnapshotRef: MutableRefObject<string | null>
+      selectedVaultPath: string
+      vaults: VaultOption[]
+    }): Promise<void> {
+      const nextSnapshot = serializePersistedVaultSnapshot(vaults, selectedVaultPath, hiddenDefaults, defaultWorkspacePath)
+      await saveVaultList(vaults, selectedVaultPath, hiddenDefaults, defaultWorkspacePath)
+      lastPersistedSnapshotRef.current = nextSnapshot
+    }
 
-  const networkErrors = [
-    'unable to access',
-    'Could not resolve host',
-    'network',
-    'timed out',
-  ]
-
-  if (networkErrors.some(fragment => message.includes(fragment))) {
-    return 'Getting Started requires internet. Clone it later.'
-  }
-
-  return `Could not prepare Getting Started vault: ${message}`
-}
-
-function formatCreateEmptyVaultError(err: unknown): string {
-  const message =
-    typeof err === 'string'
-      ? err
-      : err instanceof Error
-        ? err.message
-        : `${err}`
-
-  if (message.includes('Choose an empty folder')) {
-    return message
-  }
-
-  return `Could not create empty vault: ${message}`
-}
-
-async function ensureGettingStartedVaultReady(path: string): Promise<void> {
-  const exists = await tauriCall<boolean>('check_vault_exists', { path })
-  if (!exists) {
-    await tauriCall<string>('create_getting_started_vault', { targetPath: path })
-  }
-}
-
-function addVaultToList({
-  setExtraVaults,
-  path,
-  label,
-}: {
-  setExtraVaults: Dispatch<SetStateAction<VaultOption[]>>
-  path: string
-  label: string
-}) {
-  setExtraVaults(previousVaults => {
-    const exists = previousVaults.some(vault => vault.path === path)
-    return exists ? previousVaults : [...previousVaults, { label, path, available: true }]
-  })
-}
-
-function upsertAvailableVaultOption(
-  extraVaults: VaultOption[],
-  path: string,
-  label: string,
-): VaultOption[] {
-  const existingVault = extraVaults.find((vault) => vault.path === path)
-  if (!existingVault) {
-    return [...extraVaults, { label, path, available: true }]
-  }
-
-  return extraVaults.map((vault) => (
-    vault.path === path
-      ? { ...vault, label: vault.label || label, available: true }
-      : vault
-  ))
-}
-
-function buildRegisteredVaultSelection({
-  defaultAvailable,
-  defaultPath,
-  extraVaults,
-  hiddenDefaults,
-  label,
-  path,
-}: {
-  defaultAvailable: boolean
-  defaultPath: string
-  extraVaults: VaultOption[]
-  hiddenDefaults: string[]
-  label: string
-  path: string
-}): RegisteredVaultSelection {
-  const isCanonicalDefaultVault = path === defaultPath && defaultPath.length > 0
-
-  return {
-    nextDefaultAvailable: isCanonicalDefaultVault ? true : defaultAvailable,
-    nextExtraVaults: isCanonicalDefaultVault
-      ? extraVaults.filter((vault) => vault.path !== path)
-      : upsertAvailableVaultOption(extraVaults, path, label),
-    nextHiddenDefaults: isCanonicalDefaultVault
-      ? hiddenDefaults.filter((hiddenPath) => hiddenPath !== path)
-      : hiddenDefaults,
-    nextSelectedVaultPath: path,
-  }
-}
-
-async function persistRegisteredVaultSelection({
-  hiddenDefaults,
-  lastPersistedSnapshotRef,
-  selectedVaultPath,
-  vaults,
-}: {
-  hiddenDefaults: string[]
-  lastPersistedSnapshotRef: MutableRefObject<string | null>
-  selectedVaultPath: string
-  vaults: VaultOption[]
-}): Promise<void> {
-  const nextSnapshot = serializePersistedVaultSnapshot(
-    vaults,
-    selectedVaultPath,
-    hiddenDefaults,
-  )
-  await saveVaultList(vaults, selectedVaultPath, hiddenDefaults)
-  lastPersistedSnapshotRef.current = nextSnapshot
-}
-
-function applyRegisteredVaultSelection({
-  nextDefaultAvailable,
-  nextExtraVaults,
-  nextHiddenDefaults,
-  nextSelectedVaultPath,
-  onSwitchRef,
-  setDefaultAvailable,
-  setExtraVaults,
-  setHiddenDefaults,
-  setSelectedVaultPath,
-  setVaultPath,
-}: RegisteredVaultSelection & {
-  onSwitchRef: MutableRefObject<() => void>
-  setDefaultAvailable: Dispatch<SetStateAction<boolean>>
-  setExtraVaults: Dispatch<SetStateAction<VaultOption[]>>
-  setHiddenDefaults: Dispatch<SetStateAction<string[]>>
-  setSelectedVaultPath: Dispatch<SetStateAction<string | null>>
-  setVaultPath: Dispatch<SetStateAction<string>>
-}) {
+    function applyRegisteredVaultSelection(
+      options: RegisteredVaultSelection & {
+        onSwitchRef: MutableRefObject<() => void>
+        setDefaultAvailable: Dispatch<SetStateAction<boolean>>
+        setExtraVaults: Dispatch<SetStateAction<VaultOption[]>>
+        setHiddenDefaults: Dispatch<SetStateAction<string[]>>
+        setSelectedVaultPath: Dispatch<SetStateAction<string | null>>
+        setVaultPath: Dispatch<SetStateAction<string>>
+      },
+    ) {
+      const { nextDefaultAvailable, nextExtraVaults, nextHiddenDefaults, nextSelectedVaultPath, onSwitchRef, setDefaultAvailable, setExtraVaults, setHiddenDefaults, setSelectedVaultPath, setVaultPath } = options
   setDefaultAvailable(nextDefaultAvailable)
   setExtraVaults(nextExtraVaults)
   setHiddenDefaults(nextHiddenDefaults)
@@ -696,9 +742,23 @@ function switchVaultPath({
 
 async function ensureVaultCanBeRegistered(path: string): Promise<void> {
   const exists = await checkVaultAvailability(path)
-  if (!exists) {
-    throw new Error('Selected folder is not available')
-  }
+  if (!exists) throw new Error('Selected folder is not available')
+}
+
+interface RegisterVaultSelectionActionDeps {
+  defaultAvailable: boolean
+  defaultPath: string
+  defaultWorkspacePath: string | null
+  extraVaults: VaultOption[]
+  hiddenDefaults: string[]
+  lastPersistedSnapshotRef: MutableRefObject<string | null>
+  onSwitchRef: MutableRefObject<() => void>
+  setDefaultAvailable: Dispatch<SetStateAction<boolean>>
+  setDefaultWorkspacePath: Dispatch<SetStateAction<string | null>>
+  setExtraVaults: Dispatch<SetStateAction<VaultOption[]>>
+  setHiddenDefaults: Dispatch<SetStateAction<string[]>>
+  setSelectedVaultPath: Dispatch<SetStateAction<string | null>>
+  setVaultPath: Dispatch<SetStateAction<string>>
 }
 
 function listRemainingVaults({
@@ -708,37 +768,30 @@ function listRemainingVaults({
   isDefault,
   removedPath,
 }: RemainingVaultOptions) {
-  const visibleDefaults = defaultVaults.filter(vault => (
-    vault.path !== removedPath
-    && (!isDefault || !hiddenDefaults.includes(vault.path))
-  ))
+  const visibleDefaults = defaultVaults.filter(
+    (vault) => vault.path !== removedPath && (!isDefault || !hiddenDefaults.includes(vault.path)),
+  )
 
-  return [...visibleDefaults, ...extraVaults.filter(vault => vault.path !== removedPath)]
+  return [...visibleDefaults, ...extraVaults.filter((vault) => vault.path !== removedPath)]
 }
 
-function removeVaultFromState({
-  defaultVaults,
-  extraVaults,
-  hiddenDefaults,
-  isDefault,
-  onSwitchRef,
-  removedPath,
-  setExtraVaults,
-  setHiddenDefaults,
-  setSelectedVaultPath,
-  setVaultPath,
-  selectedVaultPath,
-  vaultPath,
-}: RemoveVaultStateOptions) {
+function removeVaultFromState(options: RemoveVaultStateOptions) {
+  const { defaultWorkspacePath, defaultVaults, extraVaults, hiddenDefaults, isDefault, onSwitchRef, removedPath, setExtraVaults, setDefaultWorkspacePath, setHiddenDefaults, setSelectedVaultPath, setVaultPath, selectedVaultPath, vaultPath } = options
   if (isDefault) {
-    setHiddenDefaults(previousHidden => previousHidden.includes(removedPath) ? previousHidden : [...previousHidden, removedPath])
+    setHiddenDefaults((previousHidden) =>
+      previousHidden.includes(removedPath) ? previousHidden : [...previousHidden, removedPath],
+    )
+    setExtraVaults((previousVaults) => previousVaults.filter((vault) => vault.path !== removedPath))
   } else {
-    setExtraVaults(previousVaults => previousVaults.filter(vault => vault.path !== removedPath))
+    setExtraVaults((previousVaults) => previousVaults.filter((vault) => vault.path !== removedPath))
   }
 
   if (vaultPath !== removedPath) {
     if (selectedVaultPath === removedPath) {
       setSelectedVaultPath(null)
+    }
+    if (defaultWorkspacePath === removedPath) {
+      setDefaultWorkspacePath(null)
     }
     return
   }
@@ -752,11 +805,15 @@ function removeVaultFromState({
   })
   if (remainingVaults.length === 0) {
     setSelectedVaultPath(null)
+    setDefaultWorkspacePath(null)
     return
   }
 
   const nextPath = remainingVaults[0].path
   setSelectedVaultPath(nextPath)
+  if (defaultWorkspacePath === removedPath) {
+    setDefaultWorkspacePath(nextPath)
+  }
   setVaultPath(nextPath)
   onSwitchRef.current()
 }
@@ -770,8 +827,8 @@ function getRemovedVaultLabel({
   defaultVaults: VaultOption[]
   extraVaults: VaultOption[]
 }): string {
-  const removedVault = [...defaultVaults, ...extraVaults].find(vault => vault.path === path)
-  return removedVault?.label ?? labelFromPath({ path })
+  const removedVault = [...defaultVaults, ...extraVaults].find((vault) => vault.path === path)
+  return labelFromWorkspacePath(removedVault?.label ?? path)
 }
 
 function useSwitchVaultAction(
@@ -779,47 +836,50 @@ function useSwitchVaultAction(
   setSelectedVaultPath: Dispatch<SetStateAction<string | null>>,
   setVaultPath: Dispatch<SetStateAction<string>>,
 ) {
-  return useCallback((path: string) => {
-    switchVaultPath({ setSelectedVaultPath, setVaultPath, onSwitchRef, path })
-  }, [onSwitchRef, setSelectedVaultPath, setVaultPath])
+  return useCallback(
+    (path: string) => {
+      switchVaultPath({
+        setSelectedVaultPath,
+        setVaultPath,
+        onSwitchRef,
+        path,
+      })
+    },
+    [onSwitchRef, setSelectedVaultPath, setVaultPath],
+  )
 }
 
 function useVaultClonedAction(
   addAndSwitch: (path: string, label: string) => void,
   onToastRef: MutableRefObject<(msg: string) => void>,
 ) {
-  return useCallback((path: string, label: string) => {
+  return useCallback(
+    (path: string, label: string) => {
     addAndSwitch(path, label)
     onToastRef.current(`Vault "${label}" cloned and opened`)
-  }, [addAndSwitch, onToastRef])
+    },
+    [addAndSwitch, onToastRef],
+  )
 }
 
-function useRegisterVaultSelectionAction({
-  defaultAvailable,
-  defaultPath,
-  extraVaults,
-  hiddenDefaults,
-  lastPersistedSnapshotRef,
-  onSwitchRef,
-  setDefaultAvailable,
-  setExtraVaults,
-  setHiddenDefaults,
-  setSelectedVaultPath,
-  setVaultPath,
-}: {
-  defaultAvailable: boolean
-  defaultPath: string
-  extraVaults: VaultOption[]
-  hiddenDefaults: string[]
-  lastPersistedSnapshotRef: MutableRefObject<string | null>
-  onSwitchRef: MutableRefObject<() => void>
-  setDefaultAvailable: Dispatch<SetStateAction<boolean>>
-  setExtraVaults: Dispatch<SetStateAction<VaultOption[]>>
-  setHiddenDefaults: Dispatch<SetStateAction<string[]>>
-  setSelectedVaultPath: Dispatch<SetStateAction<string | null>>
-  setVaultPath: Dispatch<SetStateAction<string>>
-}) {
-  return useCallback(async (path: string, label: string, options: RegisterVaultSelectionOptions = {}) => {
+function useRegisterVaultSelectionAction(functionOptions: RegisterVaultSelectionActionDeps) {
+  const {
+    defaultAvailable,
+    defaultPath,
+    defaultWorkspacePath,
+    extraVaults,
+    hiddenDefaults,
+    lastPersistedSnapshotRef,
+    onSwitchRef,
+    setDefaultAvailable,
+    setDefaultWorkspacePath,
+    setExtraVaults,
+    setHiddenDefaults,
+    setSelectedVaultPath,
+    setVaultPath,
+  } = functionOptions
+  return useCallback(
+    async (path: string, label: string, options: RegisterVaultSelectionOptions = {}) => {
     if (options.verifyAvailability !== false) {
       await ensureVaultCanBeRegistered(path)
     }
@@ -833,11 +893,13 @@ function useRegisterVaultSelectionAction({
       path,
     })
     await persistRegisteredVaultSelection({
+      defaultWorkspacePath: defaultWorkspacePath ?? nextSelection.nextSelectedVaultPath,
       hiddenDefaults: nextSelection.nextHiddenDefaults,
       lastPersistedSnapshotRef,
       selectedVaultPath: nextSelection.nextSelectedVaultPath,
       vaults: nextSelection.nextExtraVaults,
     })
+    setDefaultWorkspacePath((currentDefaultPath) => currentDefaultPath ?? nextSelection.nextSelectedVaultPath)
     applyRegisteredVaultSelection({
       ...nextSelection,
       onSwitchRef,
@@ -847,33 +909,26 @@ function useRegisterVaultSelectionAction({
       setSelectedVaultPath,
       setVaultPath,
     })
-  }, [
+    },
+    [
     defaultAvailable,
     defaultPath,
+    defaultWorkspacePath,
     extraVaults,
     hiddenDefaults,
     lastPersistedSnapshotRef,
     onSwitchRef,
     setDefaultAvailable,
+    setDefaultWorkspacePath,
     setExtraVaults,
     setHiddenDefaults,
     setSelectedVaultPath,
     setVaultPath,
-  ])
+    ],
+  )
 }
 
-function useSyncVaultSelectionAction({
-  defaultAvailable,
-  defaultPath,
-  extraVaults,
-  hiddenDefaults,
-  onSwitchRef,
-  setDefaultAvailable,
-  setExtraVaults,
-  setHiddenDefaults,
-  setSelectedVaultPath,
-  setVaultPath,
-}: {
+function useSyncVaultSelectionAction(options: {
   defaultAvailable: boolean
   defaultPath: string
   extraVaults: VaultOption[]
@@ -885,7 +940,9 @@ function useSyncVaultSelectionAction({
   setSelectedVaultPath: Dispatch<SetStateAction<string | null>>
   setVaultPath: Dispatch<SetStateAction<string>>
 }) {
-  return useCallback((path: string, label: string) => {
+  const { defaultAvailable, defaultPath, extraVaults, hiddenDefaults, onSwitchRef, setDefaultAvailable, setExtraVaults, setHiddenDefaults, setSelectedVaultPath, setVaultPath } = options
+  return useCallback(
+    (path: string, label: string) => {
     const nextSelection = buildRegisteredVaultSelection({
       defaultAvailable,
       defaultPath,
@@ -903,7 +960,8 @@ function useSyncVaultSelectionAction({
       setSelectedVaultPath,
       setVaultPath,
     })
-  }, [
+    },
+    [
     defaultAvailable,
     defaultPath,
     extraVaults,
@@ -914,7 +972,8 @@ function useSyncVaultSelectionAction({
     setHiddenDefaults,
     setSelectedVaultPath,
     setVaultPath,
-  ])
+    ],
+  )
 }
 
 function useOpenLocalFolderAction(
@@ -932,7 +991,7 @@ function useOpenLocalFolderAction(
 
     if (!path) return
 
-    const label = labelFromPath({ path })
+    const label = labelFromWorkspacePath(path)
     addAndSwitch(path, label)
     onToastRef.current(`Vault "${label}" opened`)
   }, [addAndSwitch, onToastRef])
@@ -953,8 +1012,10 @@ function useCreateEmptyVaultAction(
 
     try {
       if (!targetPath) return
-      const vaultPath = await tauriCall<string>('create_empty_vault', { targetPath })
-      const label = labelFromPath({ path: vaultPath })
+      const vaultPath = await tauriCall<string>('create_empty_vault', {
+        targetPath,
+      })
+      const label = labelFromWorkspacePath(vaultPath)
       addAndSwitch(vaultPath, label)
       onToastRef.current(`Vault "${label}" created and opened`)
     } catch (err) {
@@ -963,23 +1024,14 @@ function useCreateEmptyVaultAction(
   }, [addAndSwitch, onToastRef])
 }
 
-function useRemoveVaultAction({
-  defaultVaults,
-  extraVaults,
-  hiddenDefaults,
-  onSwitchRef,
-  onToastRef,
-  setExtraVaults,
-  setHiddenDefaults,
-  setSelectedVaultPath,
-  setVaultPath,
-  selectedVaultPath,
-  vaultPath,
-}: RemoveVaultActionOptions) {
-  return useCallback((path: string) => {
-    const isDefault = defaultVaults.some(vault => vault.path === path)
+function useRemoveVaultAction(options: RemoveVaultActionOptions) {
+  const { defaultWorkspacePath, defaultVaults, extraVaults, hiddenDefaults, onSwitchRef, onToastRef, setExtraVaults, setDefaultWorkspacePath, setHiddenDefaults, setSelectedVaultPath, setVaultPath, selectedVaultPath, vaultPath } = options
+  return useCallback(
+    (path: string) => {
+      const isDefault = defaultVaults.some((vault) => vault.path === path)
 
     removeVaultFromState({
+      defaultWorkspacePath,
       defaultVaults,
       extraVaults,
       hiddenDefaults,
@@ -987,6 +1039,7 @@ function useRemoveVaultAction({
       onSwitchRef,
       removedPath: path,
       setExtraVaults,
+      setDefaultWorkspacePath,
       setHiddenDefaults,
       setSelectedVaultPath,
       setVaultPath,
@@ -994,19 +1047,23 @@ function useRemoveVaultAction({
       vaultPath,
     })
     onToastRef.current(`Vault "${getRemovedVaultLabel({ path, defaultVaults, extraVaults })}" removed from list`)
-  }, [
+    },
+    [
+    defaultWorkspacePath,
     defaultVaults,
     extraVaults,
     hiddenDefaults,
     onSwitchRef,
     onToastRef,
     setExtraVaults,
+    setDefaultWorkspacePath,
     setHiddenDefaults,
     setSelectedVaultPath,
     setVaultPath,
     selectedVaultPath,
     vaultPath,
-  ])
+    ],
+  )
 }
 
 function useRestoreGettingStartedAction(options: RestoreGettingStartedOptions) {
@@ -1023,36 +1080,31 @@ function useRestoreGettingStartedAction(options: RestoreGettingStartedOptions) {
   }, [defaultPath, onToastRef, setDefaultAvailable, setHiddenDefaults, switchVault])
 }
 
-function useVaultActions({
-  defaultAvailable,
-  defaultPath,
-  defaultVaults,
-  extraVaults,
-  hiddenDefaults,
-  lastPersistedSnapshotRef,
-  onSwitchRef,
-  onToastRef,
-  setDefaultAvailable,
-  setExtraVaults,
-  setHiddenDefaults,
-  selectedVaultPath,
-  setSelectedVaultPath,
-  setVaultPath,
-  vaultPath,
-}: VaultActionOptions) {
-  const addVault = useCallback((path: string, label: string) => {
+function useVaultActions(options: VaultActionOptions) {
+  const { allVaults, defaultAvailable, defaultPath, defaultWorkspacePath, defaultVaults, extraVaults, hiddenDefaults, lastPersistedSnapshotRef, onSwitchRef, onToastRef, setDefaultAvailable, setDefaultWorkspacePath, setExtraVaults, setHiddenDefaults, selectedVaultPath, setSelectedVaultPath, setVaultPath, vaultPath } = options
+  const addVault = useCallback(
+    (path: string, label: string) => {
     addVaultToList({ setExtraVaults, path, label })
-  }, [setExtraVaults])
+    },
+    [setExtraVaults],
+  )
 
   const switchVault = useSwitchVaultAction(onSwitchRef, setSelectedVaultPath, setVaultPath)
+  const workspaceIdentityActions = useWorkspaceIdentityActions({
+    setDefaultWorkspacePath,
+    setExtraVaults,
+  })
+  const reorderVaults = useVaultReorderAction({ allVaults, setExtraVaults })
   const registerVaultSelection = useRegisterVaultSelectionAction({
     defaultAvailable,
     defaultPath,
+    defaultWorkspacePath,
     extraVaults,
     hiddenDefaults,
     lastPersistedSnapshotRef,
     onSwitchRef,
     setDefaultAvailable,
+    setDefaultWorkspacePath,
     setExtraVaults,
     setHiddenDefaults,
     setSelectedVaultPath,
@@ -1070,10 +1122,13 @@ function useVaultActions({
     setSelectedVaultPath,
     setVaultPath,
   })
-  const addAndSwitch = useCallback((path: string, label: string) => {
+  const addAndSwitch = useCallback(
+    (path: string, label: string) => {
     addVault(path, label)
     switchVault(path)
-  }, [addVault, switchVault])
+    },
+    [addVault, switchVault],
+  )
 
   return {
     handleCreateEmptyVault: useCreateEmptyVaultAction(addAndSwitch, onToastRef),
@@ -1081,11 +1136,13 @@ function useVaultActions({
     handleVaultCloned: useVaultClonedAction(addAndSwitch, onToastRef),
     registerVaultSelection,
     removeVault: useRemoveVaultAction({
+      defaultWorkspacePath,
       defaultVaults,
       extraVaults,
       hiddenDefaults,
       onSwitchRef,
       onToastRef,
+      setDefaultWorkspacePath,
       setExtraVaults,
       setHiddenDefaults,
       setSelectedVaultPath,
@@ -1093,6 +1150,7 @@ function useVaultActions({
       selectedVaultPath,
       vaultPath,
     }),
+    reorderVaults,
     restoreGettingStarted: useRestoreGettingStartedAction({
       defaultPath,
       onToastRef,
@@ -1100,8 +1158,10 @@ function useVaultActions({
       setHiddenDefaults,
       switchVault,
     }),
+    setDefaultWorkspace: workspaceIdentityActions.setDefaultWorkspace,
     syncVaultSelection,
     switchVault,
+    updateWorkspaceIdentity: workspaceIdentityActions.updateWorkspaceIdentity,
   }
 }
 
@@ -1120,7 +1180,7 @@ async function restoreGettingStartedVault({
   try {
     await ensureGettingStartedVaultReady(defaultPath)
     setDefaultAvailable(true)
-    setHiddenDefaults(previousHidden => previousHidden.filter(path => path !== defaultPath))
+    setHiddenDefaults((previousHidden) => previousHidden.filter((path) => path !== defaultPath))
     switchVault(defaultPath)
     onToastRef.current('Getting Started vault ready')
   } catch (err) {
@@ -1131,14 +1191,13 @@ async function restoreGettingStartedVault({
 /** Manages vault path, extra vaults, switching, cloning, and local folder opening.
  *  Vault list and active vault are persisted via Tauri backend to survive app updates. */
 export function useVaultSwitcher({ onSwitch, onToast }: UseVaultSwitcherOptions) {
-  const onSwitchRef = useRef(onSwitch)
-  const onToastRef = useRef(onToast)
-  useEffect(() => { onSwitchRef.current = onSwitch; onToastRef.current = onToast })
-
+  const { onSwitchRef, onToastRef } = useLatestVaultSwitcherCallbacks(onSwitch, onToast)
   const persistedState = usePersistedVaultState(onSwitchRef)
+  const refreshVaultRegistry = useVaultRegistryRefresh({ lastPersistedSnapshotRef: persistedState.lastPersistedSnapshotRef, setExtraVaults: persistedState.setExtraVaults })
   const {
     defaultAvailable,
     defaultPath,
+    defaultWorkspacePath,
     extraVaults,
     hiddenDefaults,
     loaded,
@@ -1151,15 +1210,19 @@ export function useVaultSwitcher({ onSwitch, onToast }: UseVaultSwitcherOptions)
     hiddenDefaults,
     extraVaults,
   )
+  useMcpBridgeVaultSync(loaded, selectedVaultPath)
   const {
     handleCreateEmptyVault,
     handleOpenLocalFolder,
     handleVaultCloned,
     registerVaultSelection,
     removeVault,
+    reorderVaults,
     restoreGettingStarted,
+    setDefaultWorkspace,
     syncVaultSelection,
     switchVault,
+    updateWorkspaceIdentity,
   } = useVaultActions({
     ...persistedState,
     allVaults,
@@ -1172,17 +1235,22 @@ export function useVaultSwitcher({ onSwitch, onToast }: UseVaultSwitcherOptions)
   return {
     allVaults,
     defaultPath,
+    defaultWorkspacePath,
     handleCreateEmptyVault,
     handleOpenLocalFolder,
     handleVaultCloned,
     isGettingStartedHidden,
     loaded,
     registerVaultSelection,
+    refreshVaultRegistry,
     removeVault,
+    reorderVaults,
     restoreGettingStarted,
+    setDefaultWorkspace,
     selectedVaultPath,
     syncVaultSelection,
     switchVault,
+    updateWorkspaceIdentity,
     vaultPath,
   }
 }

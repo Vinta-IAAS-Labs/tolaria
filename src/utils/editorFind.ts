@@ -1,3 +1,5 @@
+import { compileSafeUserRegex } from './safeRegex'
+
 export interface EditorFindOptions {
   caseSensitive: boolean
   regex: boolean
@@ -38,11 +40,9 @@ function compileFindPattern(
   const source = options.regex ? query : escapeRegExp(query)
   const flags = `${global ? 'g' : ''}${options.caseSensitive ? '' : 'i'}`
 
-  try {
-    return { error: null, pattern: new RegExp(source, flags) }
-  } catch {
-    return { error: 'Invalid regex', pattern: null }
-  }
+  const compiled = compileSafeUserRegex(source, flags)
+  if (compiled.ok) return { error: null, pattern: compiled.pattern }
+  return { error: compiled.reason === 'invalid' ? 'Invalid regex' : 'Unsafe regex', pattern: null }
 }
 
 export function findEditorMatches(
@@ -55,9 +55,9 @@ export function findEditorMatches(
   if (!compiled.pattern) return { error: null, matches: [] }
 
   const matches: EditorFindMatch[] = []
-  let match: RegExpExecArray | null
+  let match = compiled.pattern.exec(documentText)
 
-  while ((match = compiled.pattern.exec(documentText)) !== null) {
+  while (match !== null) {
     if (match[0].length === 0) {
       return { error: 'Regex must match text', matches: [] }
     }
@@ -67,6 +67,7 @@ export function findEditorMatches(
       text: match[0],
       to: match.index + match[0].length,
     })
+    match = compiled.pattern.exec(documentText)
   }
 
   return { error: null, matches }

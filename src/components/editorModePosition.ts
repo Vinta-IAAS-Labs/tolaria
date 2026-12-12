@@ -1,6 +1,8 @@
-import { compactMarkdown } from '../utils/compact-markdown'
-import { restoreWikilinksInBlocks, splitFrontmatter } from '../utils/wikilinks'
-import { serializeMathAwareBlocks } from '../utils/mathMarkdown'
+import { splitFrontmatter } from '../utils/wikilinks'
+import {
+  serializeRichEditorBlocksToMarkdown,
+  serializeRichEditorBodyToMarkdown,
+} from '../utils/richEditorMarkdown'
 import { findNearestTextCursorBlockById } from './blockNoteCursorTarget'
 
 interface BlockLike {
@@ -13,7 +15,7 @@ interface BlockSelectionLike {
 }
 
 interface TextCursorPositionLike {
-  block: BlockLike
+  block?: BlockLike
 }
 
 export interface BlockNotePositionEditor {
@@ -81,6 +83,10 @@ function clamp(value: number, min: number, max: number) {
   return Math.min(Math.max(value, min), max)
 }
 
+function clampSelectionOffset(value: number, maxOffset: number): number {
+  return Number.isFinite(value) ? clamp(value, 0, maxOffset) : 0
+}
+
 function countLines({ text }: { text: string }): number {
   return text.length === 0 ? 1 : text.split('\n').length
 }
@@ -94,7 +100,7 @@ function getLineStartOffset({ text, lineIndex }: { text: string; lineIndex: numb
 
   let currentLine = 0
   for (let index = 0; index < text.length; index++) {
-    if (text[index] !== '\n') continue
+    if (text.charAt(index) !== '\n') continue
     currentLine += 1
     if (currentLine === lineIndex) {
       return index + 1
@@ -129,11 +135,11 @@ function getLineIndexFromRatio({ totalLines, ratio }: { totalLines: number; rati
 }
 
 function serializeBlock(editor: BlockNotePositionEditor, block: BlockLike): string {
-  return compactMarkdown(serializeMathAwareBlocks(editor, restoreWikilinksInBlocks([block])))
+  return serializeRichEditorBlocksToMarkdown({ blocks: [block], editor })
 }
 
 function serializeEditorBody(editor: BlockNotePositionEditor): string {
-  return compactMarkdown(serializeMathAwareBlocks(editor, restoreWikilinksInBlocks(editor.document)))
+  return serializeRichEditorBodyToMarkdown(editor)
 }
 
 function buildBlockLineRanges({
@@ -200,6 +206,11 @@ function findNearestBlockIndex({
   return nearestIndex
 }
 
+function documentBlockIndex(editor: BlockNotePositionEditor, blockId: string): number | null {
+  const index = editor.document.findIndex(block => block.id === blockId)
+  return index === -1 ? null : index
+}
+
 function getSelectionIndexes(editor: BlockNotePositionEditor): [number, number] | null {
   if (typeof editor.getSelection !== 'function') return null
 
@@ -207,9 +218,13 @@ function getSelectionIndexes(editor: BlockNotePositionEditor): [number, number] 
   const selectedBlocks = selection?.blocks ?? []
   if (selectedBlocks.length === 0) return null
 
-  const startIndex = editor.document.findIndex(block => block.id === selectedBlocks[0].id)
-  const endIndex = editor.document.findIndex(block => block.id === selectedBlocks[selectedBlocks.length - 1].id)
-  if (startIndex === -1 || endIndex === -1) return null
+  const startBlock = selectedBlocks.at(0)
+  const endBlock = selectedBlocks.at(-1)
+  if (!startBlock || !endBlock) return null
+
+  const startIndex = documentBlockIndex(editor, startBlock.id)
+  const endIndex = documentBlockIndex(editor, endBlock.id)
+  if (startIndex === null || endIndex === null) return null
 
   return [startIndex, endIndex]
 }
@@ -217,7 +232,14 @@ function getSelectionIndexes(editor: BlockNotePositionEditor): [number, number] 
 function getCursorIndex(editor: BlockNotePositionEditor): number | null {
   if (typeof editor.getTextCursorPosition !== 'function') return null
 
-  const cursorBlockId = editor.getTextCursorPosition().block.id
+  let cursorBlockId: string | undefined
+  try {
+    cursorBlockId = editor.getTextCursorPosition()?.block?.id
+  } catch {
+    return null
+  }
+  if (!cursorBlockId) return null
+
   const cursorIndex = editor.document.findIndex(block => block.id === cursorBlockId)
   return cursorIndex === -1 ? null : cursorIndex
 }
@@ -237,13 +259,17 @@ function buildBlockNoteRestoreState(
   const headIndex = findNearestBlockIndex({ ranges, targetLine: headLine })
   const startIndex = Math.min(anchorIndex, headIndex)
   const endIndex = Math.max(anchorIndex, headIndex)
+  const startBlock = editor.document.at(startIndex)
+  const endBlock = editor.document.at(endIndex)
+  if (!startBlock || !endBlock) return null
+
   const startBlockId = findNearestTextCursorBlockById(
     editor.document,
-    editor.document[startIndex].id,
+    startBlock.id,
   )?.id
   const endBlockId = findNearestTextCursorBlockById(
     editor.document,
-    editor.document[endIndex].id,
+    endBlock.id,
   )?.id
   if (!startBlockId || !endBlockId) return null
 
@@ -265,7 +291,8 @@ export function captureRichEditorPositionSnapshot(
   if (editor.document.length === 0) return null
 
   const selectionIndexes = getSelectionIndexes(editor)
-  const [anchorBlockIndex, headBlockIndex] = selectionIndexes ?? [getCursorIndex(editor), getCursorIndex(editor)]
+  const cursorIndex = selectionIndexes ? null : getCursorIndex(editor)
+  const [anchorBlockIndex, headBlockIndex] = selectionIndexes ?? [cursorIndex, cursorIndex]
   if (anchorBlockIndex === null || headBlockIndex === null) return null
 
   return {
@@ -286,8 +313,9 @@ export function buildCodeMirrorRestoreState(
   const ranges = buildBlockLineRanges({ body, editor })
   if (ranges.length === 0) return null
 
-  const anchorRange = ranges[clamp(snapshot.anchorBlockIndex, 0, ranges.length - 1)]
-  const headRange = ranges[clamp(snapshot.headBlockIndex, 0, ranges.length - 1)]
+  const anchorRange = ranges.at(clamp(snapshot.anchorBlockIndex, 0, ranges.length - 1))
+  const headRange = ranges.at(clamp(snapshot.headBlockIndex, 0, ranges.length - 1))
+  if (!anchorRange || !headRange) return null
   const anchorBodyOffset = getLineStartOffset({ text: body, lineIndex: anchorRange.startLine })
   const headBodyOffset = getLineEndOffset({ text: body, lineIndex: headRange.endLine })
 
@@ -336,7 +364,17 @@ export function restoreCodeMirrorView(
   const view = getRawEditorView(documentObject)
   if (!view) return false
 
-  view.dispatch({ selection: { anchor: state.anchor, head: state.head } })
+  const maxOffset = view.state.doc.toString().length
+  const selection = {
+    anchor: clampSelectionOffset(state.anchor, maxOffset),
+    head: clampSelectionOffset(state.head, maxOffset),
+  }
+
+  try {
+    view.dispatch({ selection })
+  } catch {
+    return false
+  }
   view.scrollDOM.scrollTop = state.scrollTop
   view.focus()
   return true

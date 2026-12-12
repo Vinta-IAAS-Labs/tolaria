@@ -1,6 +1,8 @@
 import { useCallback, useState } from 'react'
 import type { SidebarSelection, VaultEntry } from '../../types'
 import {
+  entryVaultPath,
+  folderActionError,
   folderLabel,
   invokeRenameFolder,
   type FolderTab,
@@ -20,23 +22,15 @@ interface UseFolderRenameInput {
   vaultPath: string
 }
 
-export function useFolderRename({
-  activeTabPathRef,
-  handleSwitchTab,
-  reloadFolders,
-  reloadVault,
-  selection,
-  setSelection,
-  setTabs,
-  setToastMessage,
-  vaultPath,
-}: UseFolderRenameInput) {
+export function useFolderRename(options: UseFolderRenameInput) {
+  const { activeTabPathRef, handleSwitchTab, reloadFolders, reloadVault, selection, setSelection, setTabs, setToastMessage, vaultPath } = options
   const [renamingFolderPath, setRenamingFolderPath] = useState<string | null>(null)
 
   const cancelFolderRename = useCallback(() => setRenamingFolderPath(null), [])
   const startFolderRename = useCallback((folderPath: string) => setRenamingFolderPath(folderPath), [])
 
-  const renameFolder = useCallback(async (folderPath: string, nextName: string) => {
+  const renameFolder = useCallback(
+    async (folderPath: string, nextName: string) => {
     const trimmedName = nextName.trim()
     if (trimmedName === folderLabel({ folderPath })) {
       setRenamingFolderPath(null)
@@ -44,7 +38,11 @@ export function useFolderRename({
     }
 
     try {
-      const renameResult = await invokeRenameFolder({ vaultPath, folderPath, newName: trimmedName })
+        const renameResult = await invokeRenameFolder({
+          vaultPath,
+          folderPath,
+          newName: trimmedName,
+        })
       setRenamingFolderPath(null)
       await reloadFolders()
       const refreshedEntries = await reloadVault()
@@ -54,25 +52,37 @@ export function useFolderRename({
         refreshedEntries,
         renameResult,
         setTabs,
-        vaultPath,
+        vaultPath: entryVaultPath(vaultPath),
       })
       updateSelectionAfterFolderRename({
         refreshedEntries,
         renameResult,
         selection,
         setSelection,
-        vaultPath,
+        vaultPath: entryVaultPath(vaultPath),
       })
       setToastMessage(`Renamed folder to "${trimmedName}"`)
       return true
     } catch (error) {
-      setToastMessage(`Failed to rename folder: ${error}`)
+      setToastMessage(`Failed to rename folder: ${folderActionError(error)}`)
       return false
     }
-  }, [activeTabPathRef, handleSwitchTab, reloadFolders, reloadVault, selection, setSelection, setTabs, setToastMessage, vaultPath])
+    },
+    [
+      activeTabPathRef,
+      handleSwitchTab,
+      reloadFolders,
+      reloadVault,
+      selection,
+      setSelection,
+      setTabs,
+      setToastMessage,
+      vaultPath,
+    ],
+  )
 
   const renameSelectedFolder = useCallback(() => {
-    if (selection.kind !== 'folder') return
+    if (selection.kind !== 'folder' || !selection.path) return
     startFolderRename(selection.path)
   }, [selection, startFolderRename])
 

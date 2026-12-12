@@ -1,18 +1,30 @@
+mod attachment_cmds;
 mod boundary;
+mod byte_requests;
 mod file_cmds;
 mod frontmatter_cmds;
+mod layout_cmds;
 mod lifecycle_cmds;
 mod rename_cmds;
 mod scan_cmds;
 mod view_cmds;
 
+pub use attachment_cmds::*;
 pub(super) use boundary::VaultBoundary;
 pub use file_cmds::*;
 pub use frontmatter_cmds::*;
+pub use layout_cmds::*;
 pub use lifecycle_cmds::*;
 pub use rename_cmds::*;
 pub use scan_cmds::*;
 pub use view_cmds::*;
+
+// Keep vault callers' flattened Result boundary; scheduling is shared by commands.
+async fn off_main_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    super::blocking::run_blocking(work).await?
+}
 
 #[cfg(test)]
 mod tests {
@@ -53,8 +65,10 @@ mod tests {
             name: "Inbox".to_string(),
             icon: None,
             color: None,
+            order: None,
             sort: None,
             list_properties_display: vec![],
+            presentation: None,
             filters: crate::vault::FilterGroup::All(vec![]),
         }
     }
@@ -95,7 +109,8 @@ mod tests {
         let agents = std::fs::read_to_string(vault_path.join("AGENTS.md")).unwrap();
         let claude = std::fs::read_to_string(vault_path.join("CLAUDE.md")).unwrap();
 
-        assert!(agents.contains("Legacy `title:` frontmatter is still read as a fallback"));
+        assert!(agents.contains("Use the first H1 as the note title."));
+        assert!(agents.contains("Tolaria reads notes recursively from all folders"));
         assert!(agents.contains("views/*.yml"));
         assert!(claude.starts_with("---\ntype: Note\n_organized: true\n---"));
         assert!(claude.contains("@AGENTS.md"));
@@ -108,6 +123,20 @@ mod tests {
 
         assert!(type_definition.contains("visible: false"));
         assert!(type_definition.contains("# Type"));
+    }
+
+    fn initialize_test_git_repository(vault_path: &Path) {
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "t@t.com"],
+            &["config", "user.name", "T"],
+        ] {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(vault_path)
+                .output()
+                .unwrap();
+        }
     }
 
     #[test]
@@ -126,29 +155,33 @@ mod tests {
         assert!(content.contains("Status: Active"));
     }
 
-    #[test]
-    fn test_reload_vault_entry_reads_from_disk() {
+    #[tokio::test]
+    async fn test_reload_vault_entry_reads_from_disk() {
         let dir = tempfile::TempDir::new().unwrap();
         let note = dir.path().join("test.md");
         std::fs::write(&note, "---\ntitle: Test\nStatus: Active\n---\n# Test\n").unwrap();
 
-        let entry = reload_vault_entry(note.clone(), vault_path_arg(dir.path())).unwrap();
+        let entry = reload_vault_entry(note.clone(), vault_path_arg(dir.path()))
+            .await
+            .unwrap();
         assert_eq!(entry.title, "Test");
         assert_eq!(entry.status, Some("Active".to_string()));
 
         std::fs::write(&note, "---\ntitle: Test\nStatus: Done\n---\n# Test\n").unwrap();
-        let fresh = reload_vault_entry(note, vault_path_arg(dir.path())).unwrap();
+        let fresh = reload_vault_entry(note, vault_path_arg(dir.path()))
+            .await
+            .unwrap();
         assert_eq!(fresh.status, Some("Done".to_string()));
     }
 
-    #[test]
-    fn test_reload_vault_entry_nonexistent() {
-        let result = reload_vault_entry("/nonexistent/path.md".into(), None);
+    #[tokio::test]
+    async fn test_reload_vault_entry_nonexistent() {
+        let result = reload_vault_entry("/nonexistent/path.md".into(), None).await;
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_get_note_content_rejects_path_outside_active_vault() {
+    #[tokio::test]
+    async fn test_get_note_content_rejects_path_outside_active_vault() {
         let dir = tempfile::TempDir::new().unwrap();
         let vault_path = dir.path();
         let inside = vault_path.join("inside.md");
@@ -159,26 +192,39 @@ mod tests {
         std::fs::write(&outside, "# Outside\n").unwrap();
 
         let err = get_note_content(outside, vault_path_arg(vault_path))
+            .await
             .expect_err("expected out-of-vault read to be rejected");
 
         assert_eq!(err, ACTIVE_VAULT_PATH_ERROR);
     }
 
-    #[test]
-    fn test_save_note_content_rejects_traversal_outside_active_vault() {
-        assert_note_write_rejects_escape(save_note_content);
+    #[tokio::test]
+    async fn test_save_note_content_rejects_traversal_outside_active_vault() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let vault_path = dir.path();
+        let escape_path = vault_path.join("../outside.md");
+
+        let err = save_note_content(
+            escape_path,
+            "# Outside\n".to_string(),
+            vault_path_arg(vault_path),
+        )
+        .await
+        .expect_err("expected traversal write to be rejected");
+
+        assert_eq!(err, ACTIVE_VAULT_PATH_ERROR);
     }
 
     #[test]
     fn test_create_note_content_rejects_traversal_outside_active_vault() {
-        assert_note_write_rejects_escape(create_note_content);
+        assert_note_write_rejects_escape(create_note_content_blocking);
     }
 
     #[test]
     fn test_create_vault_folder_rejects_escape_path() {
         let dir = tempfile::TempDir::new().unwrap();
 
-        let err = create_vault_folder(dir.path().into(), "../escape".into())
+        let err = create_vault_folder(dir.path().into(), "../escape".into(), None)
             .expect_err("expected escaping folder path to be rejected");
 
         assert_eq!(err, ACTIVE_VAULT_PATH_ERROR);
@@ -188,10 +234,55 @@ mod tests {
     fn test_create_vault_folder_rejects_windows_invalid_names() {
         let dir = tempfile::TempDir::new().unwrap();
 
-        let err = create_vault_folder(dir.path().into(), "con".into())
+        let err = create_vault_folder(dir.path().into(), "con".into(), None)
             .expect_err("expected Windows-invalid folder name to be rejected");
 
         assert_eq!(err, "Invalid folder name");
+    }
+
+    #[test]
+    fn test_create_vault_folder_nests_inside_parent_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("Projects")).unwrap();
+
+        let name = create_vault_folder(
+            dir.path().into(),
+            "Laputa".into(),
+            Some(std::path::PathBuf::from("Projects")),
+        )
+        .expect("expected nested folder to be created");
+
+        assert_eq!(name, "Laputa");
+        assert!(dir.path().join("Projects").join("Laputa").is_dir());
+    }
+
+    #[test]
+    fn test_create_vault_folder_rejects_escape_via_parent_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+
+        let err = create_vault_folder(
+            dir.path().into(),
+            "Laputa".into(),
+            Some(std::path::PathBuf::from("../escape")),
+        )
+        .expect_err("expected escaping parent path to be rejected");
+
+        assert_eq!(err, ACTIVE_VAULT_PATH_ERROR);
+    }
+
+    #[test]
+    fn test_create_vault_folder_treats_empty_parent_as_root() {
+        let dir = tempfile::TempDir::new().unwrap();
+
+        let name = create_vault_folder(
+            dir.path().into(),
+            "Inbox".into(),
+            Some(std::path::PathBuf::from("")),
+        )
+        .expect("expected empty parent to fall back to vault root");
+
+        assert_eq!(name, "Inbox");
+        assert!(dir.path().join("Inbox").is_dir());
     }
 
     #[test]
@@ -204,25 +295,11 @@ mod tests {
         assert_save_view_cmd_rejects_invalid_filename("con.yml");
     }
 
-    #[test]
-    fn test_reload_vault_invalidates_cache_and_rescans() {
+    #[tokio::test]
+    async fn test_reload_vault_invalidates_cache_and_rescans() {
         let dir = tempfile::TempDir::new().unwrap();
         let vault_path = dir.path();
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(vault_path)
-            .output()
-            .unwrap();
-        std::process::Command::new("git")
-            .args(["config", "user.email", "t@t.com"])
-            .current_dir(vault_path)
-            .output()
-            .unwrap();
-        std::process::Command::new("git")
-            .args(["config", "user.name", "T"])
-            .current_dir(vault_path)
-            .output()
-            .unwrap();
+        initialize_test_git_repository(vault_path);
 
         let cache_dir = tempfile::TempDir::new().unwrap();
         std::env::set_var(
@@ -246,7 +323,7 @@ mod tests {
             .output()
             .unwrap();
 
-        let entries = list_vault(vault_path.into()).unwrap();
+        let entries = list_vault(vault_path.into()).await.unwrap();
         assert!(!entries[0].archived);
 
         std::fs::write(

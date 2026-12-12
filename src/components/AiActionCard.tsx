@@ -1,8 +1,19 @@
 import { type KeyboardEvent, type ReactNode, useCallback } from 'react'
 import {
-  PencilSimple, MagnifyingGlass, Trash, ChartBar, Eye,
-  CircleNotch, CheckCircle, XCircle, CaretRight, CaretDown,
-  Terminal, File, FolderOpen, NotePencil,
+  PencilSimple,
+  MagnifyingGlass,
+  Trash,
+  ChartBar,
+  Eye,
+  CircleNotch,
+  CheckCircle,
+  XCircle,
+  CaretRight,
+  CaretDown,
+  Terminal,
+  File,
+  FolderOpen,
+  NotePencil,
 } from '@phosphor-icons/react'
 
 export type AiActionStatus = 'pending' | 'done' | 'error'
@@ -24,6 +35,7 @@ const DEFAULT_ACTION_CARD_BACKGROUND = 'var(--accent-blue-bg)'
 const TOOL_BACKGROUND_MAP: Record<string, string> = {
   open_note: 'var(--accent-blue-light)',
 }
+const TOOL_BACKGROUND_BY_NAME = new Map(Object.entries(TOOL_BACKGROUND_MAP))
 
 type IconRenderer = (size: number) => ReactNode
 
@@ -44,6 +56,7 @@ const TOOL_ICON_MAP: Record<string, IconRenderer> = {
   create_note: (s) => <PencilSimple size={s} />,
   delete_note: (s) => <Trash size={s} />,
 }
+const TOOL_ICON_BY_NAME = new Map(Object.entries(TOOL_ICON_MAP))
 
 const DEFAULT_ICON: IconRenderer = (s) => <PencilSimple size={s} />
 
@@ -102,12 +115,18 @@ function ActionCardHeader({
   renderIcon: IconRenderer
   status: AiActionStatus
 }) {
+  const setHeaderRef = useCallback((node: HTMLButtonElement | null) => {
+    if (!node) return
+    node.setAttribute('role', 'button')
+    node.setAttribute('tabindex', '0')
+  }, [])
+
   return (
-    <div
-      className="flex items-center gap-2"
+    <button
+      ref={setHeaderRef}
+      type="button"
+      className="flex w-full items-center gap-2 border-0 bg-transparent text-left"
       style={{ padding: '6px 10px', cursor: 'pointer' }}
-      role="button"
-      tabIndex={0}
       aria-expanded={expanded}
       onClick={onClick}
       onKeyDown={onKeyDown}
@@ -118,7 +137,7 @@ function ActionCardHeader({
       </span>
       <span className="flex-1 truncate">{label}</span>
       <StatusIndicator status={status} />
-    </div>
+    </button>
   )
 }
 
@@ -135,16 +154,11 @@ function ActionIcon({
   return expanded ? <CaretDown size={12} /> : <CaretRight size={12} />
 }
 
-function DetailBlock({ label, content, isError }: {
-  label: string; content: string; isError?: boolean
-}) {
+function DetailBlock({ label, content, isError }: { label: string; content: string; isError?: boolean }) {
   const { text, truncated } = truncateText(content)
   return (
     <div style={{ marginTop: 6 }}>
-      <div
-        className="text-muted-foreground"
-        style={{ fontSize: 10, fontWeight: 600, marginBottom: 2 }}
-      >
+      <div className="text-muted-foreground" style={{ fontSize: 10, fontWeight: 600, marginBottom: 2 }}>
         {label}
       </div>
       <pre
@@ -163,7 +177,8 @@ function DetailBlock({ label, content, isError }: {
           overflow: 'auto',
         }}
       >
-        {text}{truncated && <span className="text-muted-foreground">{'…'}</span>}
+        {text}
+        {truncated && <span className="text-muted-foreground">{'…'}</span>}
       </pre>
     </div>
   )
@@ -186,26 +201,25 @@ function ActionCardDetails({
 
   const formattedInput = input ? formatInputForDisplay(input) : undefined
   return (
-    <div
-      data-testid="action-card-details"
-      style={{ padding: '0 10px 8px 10px' }}
-    >
+    <div data-testid="action-card-details" style={{ padding: '0 10px 8px 10px' }}>
       {formattedInput && <DetailBlock label="Input" content={formattedInput} />}
-      {output && (
-        <DetailBlock label="Output" content={output} isError={status === 'error'} />
-      )}
+      {output && <DetailBlock label="Output" content={output} isError={status === 'error'} />}
     </div>
   )
 }
 
-export function AiActionCard({
-  tool, label, path, status, input, output, expanded, onToggle, onOpenNote,
-}: AiActionCardProps) {
-  const renderIcon = TOOL_ICON_MAP[tool] ?? DEFAULT_ICON
+export function AiActionCard(options: AiActionCardProps) {
+  const { tool, label, path, status, input, output, expanded, onToggle, onOpenNote } = options
+  const renderIcon = TOOL_ICON_BY_NAME.get(tool) ?? DEFAULT_ICON
   const hasDetails = hasActionDetails(input, output)
-  const directOpenPath = resolveDirectOpenPath({ path, onOpenNote, hasDetails })
+  const directOpenPath = resolveDirectOpenPath({
+    path,
+    onOpenNote,
+    hasDetails,
+  })
 
-  const handleKeyDown = useCallback((e: KeyboardEvent) => {
+  const handleKeyDown = useCallback(
+    (e: KeyboardEvent) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
       onToggle()
@@ -213,7 +227,9 @@ export function AiActionCard({
       e.preventDefault()
       onToggle()
     }
-  }, [onToggle, expanded])
+    },
+    [onToggle, expanded],
+  )
 
   const handleClick = useCallback(() => {
     if (directOpenPath && onOpenNote) {
@@ -230,7 +246,7 @@ export function AiActionCard({
       className="rounded"
       style={{
         fontSize: 12,
-        background: TOOL_BACKGROUND_MAP[tool] ?? DEFAULT_ACTION_CARD_BACKGROUND,
+        background: TOOL_BACKGROUND_BY_NAME.get(tool) ?? DEFAULT_ACTION_CARD_BACKGROUND,
       }}
     >
       <ActionCardHeader
@@ -242,13 +258,7 @@ export function AiActionCard({
         renderIcon={renderIcon}
         status={status}
       />
-      <ActionCardDetails
-        expanded={expanded}
-        hasDetails={hasDetails}
-        input={input}
-        output={output}
-        status={status}
-      />
+      <ActionCardDetails expanded={expanded} hasDetails={hasDetails} input={input} output={output} status={status} />
     </div>
   )
 }

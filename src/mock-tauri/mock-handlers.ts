@@ -7,6 +7,8 @@ import type {
   VaultEntry,
   ModifiedFile,
   Settings,
+  GitProviderProbe,
+  GitProviderStatus,
   GitAddRemoteResult,
   GitPullResult,
   GitPushResult,
@@ -32,6 +34,23 @@ function mockFileHistory(path: string) {
     { hash: 'i7j8k9l0m1n2o3p4q5r6s7t8u9v0w1x2y3z4a5b6', shortHash: 'i7j8k9l', message: `Fix formatting in ${filename}`, author: 'Luca Rossi', date: ts - 86400 * 12 },
     { hash: 'm0n1o2p3q4r5s6t7u8v9w0x1y2z3a4b5c6d7e8f9', shortHash: 'm0n1o2p', message: `Create ${filename}`, author: 'Luca Rossi', date: ts - 86400 * 30 },
   ]
+}
+
+function stripMockFrontmatter(content: string): string {
+  const lineEnding = content.startsWith('---\r\n')
+    ? '\r\n'
+    : content.startsWith('---\n') ? '\n' : null
+  if (!lineEnding) return content
+
+  const afterOpen = content.slice(3 + lineEnding.length)
+  const closeIndex = afterOpen.indexOf(`${lineEnding}---`)
+  if (closeIndex === -1) return content
+
+  return afterOpen.slice(closeIndex + lineEnding.length + 3).trimStart()
+}
+
+function mockSearchContent(content: string, excludeFrontmatter?: boolean): string {
+  return excludeFrontmatter ? stripMockFrontmatter(content) : content
 }
 
 function mockModifiedFiles(): ModifiedFile[] {
@@ -102,7 +121,12 @@ const mockSavedSinceCommit = new Set<string>()
 
 let mockSettings: Settings = {
   auto_pull_interval_minutes: 5,
+  git_enabled: null,
+  git_path: null,
+  git_provider: null,
+  git_wsl_distro: null,
   autogit_enabled: false,
+  autogit_use_ai_commit_messages: false,
   autogit_idle_threshold_seconds: 90,
   autogit_inactive_threshold_seconds: 30,
   auto_advance_inbox_after_organize: false,
@@ -111,9 +135,57 @@ let mockSettings: Settings = {
   analytics_enabled: null,
   anonymous_id: null,
   release_channel: null,
+  automatic_update_checks_enabled: null,
   theme_mode: null,
   ui_language: null,
+  date_display_format: null,
+  always_show_scrollbars: null,
+  note_width_mode: null,
+  sidebar_type_pluralization_enabled: null,
+  initial_h1_auto_rename_enabled: null,
+  ai_features_enabled: null,
   default_ai_agent: 'claude_code',
+  default_ai_target: null,
+  ai_model_providers: null,
+  ai_workspace_conversations: null,
+  hide_gitignored_files: null,
+  all_notes_show_pdfs: null,
+  all_notes_show_images: null,
+  all_notes_show_unsupported: null,
+  multi_workspace_enabled: null,
+}
+
+const MOCK_SETTINGS_KEYS = Object.keys(mockSettings) as (keyof Settings)[]
+type MockSettingValue = Settings[keyof Settings]
+
+const MOCK_SETTINGS_SAVE_FALLBACKS = new Map<keyof Settings, MockSettingValue>([
+  ['auto_pull_interval_minutes', 5],
+  ['autogit_enabled', false],
+  ['autogit_use_ai_commit_messages', false],
+  ['autogit_idle_threshold_seconds', 90],
+  ['autogit_inactive_threshold_seconds', 30],
+  ['auto_advance_inbox_after_organize', false],
+])
+const MOCK_SETTINGS_PASSTHROUGH_KEYS = new Set<keyof Settings>([
+  'telemetry_consent',
+  'crash_reporting_enabled',
+  'analytics_enabled',
+  'anonymous_id',
+  'release_channel',
+])
+
+function savedMockSettingValue(saved: Map<string, MockSettingValue>, key: keyof Settings): MockSettingValue {
+  const value = saved.get(key)
+  if (MOCK_SETTINGS_PASSTHROUGH_KEYS.has(key)) return value as MockSettingValue
+  return value ?? MOCK_SETTINGS_SAVE_FALLBACKS.get(key) ?? null
+}
+
+function normalizeSavedMockSettings(settings: Settings): Settings {
+  const saved = new Map<string, MockSettingValue>(Object.entries(settings))
+  const savedValues = Object.fromEntries(
+    MOCK_SETTINGS_KEYS.map((key) => [key, savedMockSettingValue(saved, key)]),
+  )
+  return { ...mockSettings, ...savedValues }
 }
 
 const DEFAULT_MOCK_VAULT_PATH = '/Users/mock/demo-vault-v2'
@@ -123,9 +195,7 @@ const DEFAULT_MOCK_VAULT = {
 }
 
 let mockLastVaultPath: string | null = DEFAULT_MOCK_VAULT_PATH
-const mockRemoteStateByVault: Record<string, boolean> = {
-  [DEFAULT_MOCK_VAULT_PATH]: true,
-}
+const mockRemoteStateByVault = new Map<string, boolean>([[DEFAULT_MOCK_VAULT_PATH, true]])
 
 let mockVaultList: { vaults: Array<{ label: string; path: string }>; active_vault: string | null } = {
   vaults: [DEFAULT_MOCK_VAULT],
@@ -135,6 +205,7 @@ let mockVaultList: { vaults: Array<{ label: string; path: string }>; active_vaul
 let mockVaultAiGuidanceStatus = {
   agents_state: 'managed',
   claude_state: 'managed',
+  gemini_state: 'managed',
   can_restore: false,
 } as const
 
@@ -146,17 +217,29 @@ function normalizeMockVaultPath(path: string | null | undefined): string | null 
 function setMockRemoteState(path: string | null | undefined, hasRemote: boolean): void {
   const normalizedPath = normalizeMockVaultPath(path)
   if (!normalizedPath) return
-  mockRemoteStateByVault[normalizedPath] = hasRemote
+  mockRemoteStateByVault.set(normalizedPath, hasRemote)
 }
 
 function getMockRemoteState(path: string | null | undefined): boolean {
   const normalizedPath = normalizeMockVaultPath(path)
   if (!normalizedPath) return true
-  return mockRemoteStateByVault[normalizedPath] ?? true
+  return mockRemoteStateByVault.get(normalizedPath) ?? true
 }
 
-function escapeRegex({ text }: { text: string }) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+type MockContentPath = { path: string }
+type MockContentWrite = MockContentPath & { content: string }
+
+function readMockContent({ path }: MockContentPath): string {
+  const content = Reflect.get(MOCK_CONTENT, path)
+  return typeof content === 'string' ? content : ''
+}
+
+function writeMockContent({ path, content }: MockContentWrite): void {
+  Reflect.set(MOCK_CONTENT, path, content)
+}
+
+function deleteMockContent({ path }: MockContentPath): void {
+  Reflect.deleteProperty(MOCK_CONTENT, path)
 }
 
 function relativePathStem({ path, vaultPath }: { path: string; vaultPath: string }) {
@@ -191,10 +274,41 @@ function replaceRenamedWikilinks({ content, oldTargets, newPathStem }: {
   newPathStem: string
 }) {
   if (oldTargets.length === 0) return content
-  const pattern = new RegExp(`\\[\\[(?:${oldTargets.map((target) => escapeRegex({ text: target })).join('|')})(\\|[^\\]]*?)?\\]\\]`, 'g')
-  return content.replace(pattern, (_match: string, pipe: string | undefined) =>
-    pipe ? `[[${newPathStem}${pipe}]]` : `[[${newPathStem}]]`
-  )
+  const targets = new Set(oldTargets)
+  let rewritten = ''
+  let cursor = 0
+
+  while (cursor < content.length) {
+    const start = content.indexOf('[[', cursor)
+    if (start === -1) break
+
+    const end = content.indexOf(']]', start + 2)
+    if (end === -1) break
+
+    rewritten += content.slice(cursor, start)
+    rewritten += renamedWikilinkToken({
+      newPathStem,
+      targets,
+      token: content.slice(start, end + 2),
+    })
+    cursor = end + 2
+  }
+
+  return rewritten + content.slice(cursor)
+}
+
+function renamedWikilinkToken({ newPathStem, targets, token }: {
+  newPathStem: string
+  targets: Set<string>
+  token: string
+}) {
+  const body = token.slice(2, -2)
+  const pipeIndex = body.indexOf('|')
+  const target = pipeIndex === -1 ? body : body.slice(0, pipeIndex)
+  if (!targets.has(target)) return token
+
+  const pipe = pipeIndex === -1 ? '' : body.slice(pipeIndex)
+  return `[[${newPathStem}${pipe}]]`
 }
 
 function updateMockRenameReferences({ newPath, newPathStem, oldTargets }: {
@@ -207,7 +321,7 @@ function updateMockRenameReferences({ newPath, newPathStem, oldTargets }: {
     if (path === newPath) continue
     const replaced = replaceRenamedWikilinks({ content, oldTargets, newPathStem })
     if (replaced === content) continue
-    MOCK_CONTENT[path] = replaced
+    writeMockContent({ path, content: replaced })
     updatedFiles += 1
   }
   return updatedFiles
@@ -216,7 +330,7 @@ function updateMockRenameReferences({ newPath, newPathStem, oldTargets }: {
 function handleRenameNote(args: { vault_path: string; old_path: string; new_title: string; old_title?: string | null }) {
   const oldEntry = MOCK_ENTRIES.find(e => e.path === args.old_path)
   const oldTitle = args.old_title ?? oldEntry?.title ?? ''
-  const oldContent = MOCK_CONTENT[args.old_path] ?? ''
+  const oldContent = readMockContent({ path: args.old_path })
   const newPath = buildRenamedMockPath({ oldPath: args.old_path, newTitle: args.new_title })
   const oldPathStem = relativePathStem({ path: args.old_path, vaultPath: args.vault_path })
   const newPathStem = relativePathStem({ path: newPath, vaultPath: args.vault_path })
@@ -226,8 +340,8 @@ function handleRenameNote(args: { vault_path: string; old_path: string; new_titl
   }
 
   const newContent = replaceMockTitleFrontmatter({ content: oldContent, newTitle: args.new_title })
-  delete MOCK_CONTENT[args.old_path]
-  MOCK_CONTENT[newPath] = newContent
+  deleteMockContent({ path: args.old_path })
+  writeMockContent({ path: newPath, content: newContent })
   const oldTargets = canonicalRenameTargets({ oldTitle, oldPathStem })
   const updatedFiles = updateMockRenameReferences({ newPath, newPathStem, oldTargets })
 
@@ -241,7 +355,7 @@ function handleRenameNoteFilename(args: {
   new_filename_stem: string
 }) {
   const oldEntry = MOCK_ENTRIES.find(e => e.path === args.old_path)
-  const oldContent = MOCK_CONTENT[args.old_path] ?? ''
+  const oldContent = readMockContent({ path: args.old_path })
   const oldTitle = oldEntry?.title ?? ''
   const normalizedStem = args.new_filename_stem.trim().replace(/\.md$/, '')
   const oldFilename = args.old_path.split('/').pop() ?? ''
@@ -256,12 +370,12 @@ function handleRenameNoteFilename(args: {
 
   const parentDir = args.old_path.replace(/\/[^/]+$/, '')
   const newPath = `${parentDir}/${newFilename}`
-  if (newPath !== args.old_path && Object.prototype.hasOwnProperty.call(MOCK_CONTENT, newPath)) {
+  if (newPath !== args.old_path && Object.hasOwn(MOCK_CONTENT, newPath)) {
     throw new Error('A note with that name already exists')
   }
 
-  delete MOCK_CONTENT[args.old_path]
-  MOCK_CONTENT[newPath] = oldContent
+  deleteMockContent({ path: args.old_path })
+  writeMockContent({ path: newPath, content: oldContent })
 
   const oldPathStem = relativePathStem({ path: args.old_path, vaultPath: args.vault_path })
   const newPathStem = relativePathStem({ path: newPath, vaultPath: args.vault_path })
@@ -278,7 +392,7 @@ function handleMoveNoteToFolder(args: {
   folder_path: string
 }) {
   const oldEntry = MOCK_ENTRIES.find(e => e.path === args.old_path)
-  const oldContent = MOCK_CONTENT[args.old_path] ?? ''
+  const oldContent = readMockContent({ path: args.old_path })
   const oldTitle = oldEntry?.title ?? ''
   const oldFilename = args.old_path.split('/').pop() ?? ''
   const normalizedFolderPath = args.folder_path.trim().replace(/^\/+|\/+$/g, '')
@@ -292,12 +406,12 @@ function handleMoveNoteToFolder(args: {
   if (newPath === args.old_path) {
     return { new_path: args.old_path, updated_files: 0, failed_updates: 0 }
   }
-  if (Object.prototype.hasOwnProperty.call(MOCK_CONTENT, newPath)) {
+  if (Object.hasOwn(MOCK_CONTENT, newPath)) {
     throw new Error('A note with that name already exists')
   }
 
-  delete MOCK_CONTENT[args.old_path]
-  MOCK_CONTENT[newPath] = oldContent
+  deleteMockContent({ path: args.old_path })
+  writeMockContent({ path: newPath, content: oldContent })
 
   const oldPathStem = relativePathStem({ path: args.old_path, vaultPath: args.vault_path })
   const newPathStem = relativePathStem({ path: newPath, vaultPath: args.vault_path })
@@ -308,8 +422,51 @@ function handleMoveNoteToFolder(args: {
   return { new_path: newPath, updated_files: updatedFiles, failed_updates: 0 }
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock handler map accepts heterogeneous arg types
-export const mockHandlers: Record<string, (args: any) => any> = {
+function handleMoveNoteToWorkspace(args: {
+  source_vault_path: string
+  destination_vault_path: string
+  old_path: string
+  replacement_target?: string | null
+}) {
+  const oldEntry = MOCK_ENTRIES.find(e => e.path === args.old_path)
+  const oldContent = readMockContent({ path: args.old_path })
+  const oldTitle = oldEntry?.title ?? ''
+  const oldFilename = args.old_path.split('/').pop() ?? ''
+  const sourceRoot = args.source_vault_path.replace(/\/+$/, '')
+  const destinationRoot = args.destination_vault_path.replace(/\/+$/, '')
+  const relativePath = args.old_path.startsWith(`${sourceRoot}/`)
+    ? args.old_path.slice(sourceRoot.length + 1)
+    : oldFilename
+  const newPath = `${destinationRoot}/${relativePath}`
+
+  if (newPath === args.old_path) {
+    return { new_path: args.old_path, updated_files: 0, failed_updates: 0 }
+  }
+  if (Object.hasOwn(MOCK_CONTENT, newPath)) {
+    throw new Error('A note with that name already exists')
+  }
+
+  deleteMockContent({ path: args.old_path })
+  writeMockContent({ path: newPath, content: oldContent })
+
+  const oldPathStem = relativePathStem({ path: args.old_path, vaultPath: args.source_vault_path })
+  const newPathStem = args.replacement_target
+    ?? relativePathStem({ path: newPath, vaultPath: args.destination_vault_path })
+  const oldTargets = canonicalRenameTargets({ oldTitle, oldPathStem })
+  const updatedFiles = updateMockRenameReferences({ newPath, newPathStem, oldTargets })
+
+  syncWindowContent()
+  return { new_path: newPath, updated_files: updatedFiles, failed_updates: 0 }
+}
+
+export const mockHandlers = {
+  read_vault_snapshot: () => MOCK_ENTRIES,
+  record_startup_milestone: ({ name, detail }: { name: string; detail?: number | null }) => ({
+    name,
+    detail: detail ?? null,
+    elapsed_ms: 0,
+  }),
+  get_startup_trace: () => [],
   list_vault: () => MOCK_ENTRIES,
   list_vault_folders: () => [],
   list_views: () => [],
@@ -319,6 +476,7 @@ export const mockHandlers: Record<string, (args: any) => any> = {
   reload_vault_entry: (args: { path: string }) => MOCK_ENTRIES.find(e => e.path === args.path) ?? { path: args.path, title: 'Unknown', filename: 'unknown.md', aliases: [], belongsTo: [], relatedTo: [], archived: false, snippet: '', wordCount: 0, fileSize: 0, relationships: {}, outgoingLinks: [], properties: {} },
   sync_note_title: () => false,
   get_note_content: (args: { path: string }) => MOCK_CONTENT[args.path] ?? '',
+  validate_note_content: (args: { path: string; content: string }) => (MOCK_CONTENT[args.path] ?? '') === args.content,
   get_all_content: () => MOCK_CONTENT,
   get_file_history: (args: { path: string }) => mockFileHistory(args.path),
   get_modified_files: () => {
@@ -338,15 +496,79 @@ export const mockHandlers: Record<string, (args: any) => any> = {
     mockSavedSinceCommit.clear()
     return `[main abc1234] ${args.message}\n ${count} files changed`
   },
+  git_author_identity: () => ({
+    name: 'Demo User',
+    email: 'demo@example.com',
+    source: 'global',
+    warning: null,
+  }),
   get_build_number: () => 'bDEV',
+  should_use_external_media_preview: () => false,
   get_last_commit_info: (): LastCommitInfo => ({ shortHash: 'a1b2c3d', commitUrl: 'https://github.com/lucaong/laputa-vault/commit/a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0' }),
   is_git_repo: () => true,
+  git_workspace_info: ({ vaultPath }: { vaultPath?: string } = {}) => ({
+    vaultRoot: vaultPath ?? '/mock-vault',
+    gitRoot: vaultPath ?? '/mock-vault',
+    vaultPathspec: '',
+    gitRootRelation: 'vault',
+    resolutionFailure: null,
+  }),
   init_git_repo: () => null,
   git_pull: (): GitPullResult => ({ status: 'up_to_date', message: 'Already up to date', updatedFiles: [], conflictFiles: [] }),
   git_push: (): GitPushResult => ({ status: 'ok', message: 'Pushed to remote' }),
   git_remote_status: (args?: { vaultPath?: string; vault_path?: string }): GitRemoteStatus => {
     const vaultPath = args?.vaultPath ?? args?.vault_path ?? mockLastVaultPath ?? DEFAULT_MOCK_VAULT_PATH
     return { branch: 'main', ahead: 0, behind: 0, hasRemote: getMockRemoteState(vaultPath) }
+  },
+  git_file_url: (args?: { vaultPath?: string; vault_path?: string; path?: string }): string | null => {
+    const vaultPath = args?.vaultPath ?? args?.vault_path ?? mockLastVaultPath ?? DEFAULT_MOCK_VAULT_PATH
+    if (!getMockRemoteState(vaultPath)) return null
+    const path = args?.path?.replace(/^.*?\/Laputa\//, '') ?? 'note.md'
+    return `https://github.com/lucaong/laputa-vault/blob/main/${encodeURI(path)}`
+  },
+  git_provider_status: (): GitProviderStatus => ({
+    selected_provider: mockSettings.git_provider ?? 'native',
+    selected_wsl_distro: mockSettings.git_wsl_distro ?? null,
+    native: {
+      provider: 'native',
+      label: 'Native Git',
+      available: true,
+      version: 'git version 2.45.0',
+      distro: null,
+      path: null,
+      message: 'Native Git is available: git version 2.45.0',
+    },
+    wsl_distributions: [{
+      provider: 'wsl',
+      label: 'WSL2 Git',
+      available: true,
+      version: 'git version 2.43.0',
+      distro: 'Ubuntu',
+      path: null,
+      message: 'WSL2 Git is available: git version 2.43.0',
+    }],
+  }),
+  test_git_provider: (args?: { provider?: string; distro?: string | null }): GitProviderProbe => {
+    const provider = args?.provider === 'wsl' ? 'wsl' : 'native'
+    return provider === 'wsl'
+      ? {
+          provider,
+          label: 'WSL2 Git',
+          available: true,
+          version: 'git version 2.43.0',
+          distro: args?.distro ?? 'Ubuntu',
+          path: null,
+          message: 'WSL2 Git is available: git version 2.43.0',
+        }
+      : {
+          provider,
+          label: 'Native Git',
+          available: true,
+          version: 'git version 2.45.0',
+          distro: null,
+          path: null,
+          message: 'Native Git is available: git version 2.45.0',
+        }
   },
   git_add_remote: (args?: {
     request?: { vaultPath?: string; vault_path?: string; remoteUrl?: string }
@@ -378,19 +600,44 @@ export const mockHandlers: Record<string, (args: any) => any> = {
   get_ai_agents_status: () => ({
     claude_code: { installed: false, version: null },
     codex: { installed: false, version: null },
+    copilot: { installed: false, version: null },
+    opencode: { installed: false, version: null },
+    pi: { installed: false, version: null },
+    antigravity: { installed: false, version: null },
+    kiro: { installed: false, version: null },
+    hermes: { installed: false, version: null },
   }),
+  get_ai_agent_model_catalog: () => ([
+    {
+      agent: 'claude_code',
+      models: [
+        { id: 'sonnet', label: 'Sonnet' },
+        { id: 'opus', label: 'Opus' },
+        { id: 'haiku', label: 'Haiku' },
+      ],
+    },
+    {
+      agent: 'codex',
+      models: [
+        { id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol' },
+        { id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra' },
+      ],
+    },
+  ]),
+  get_agent_docs_path: () => '/mock/Tolaria/resources/agent-docs',
   get_vault_ai_guidance_status: () => ({ ...mockVaultAiGuidanceStatus }),
   restore_vault_ai_guidance: () => {
     mockVaultAiGuidanceStatus = {
       agents_state: 'managed',
       claude_state: 'managed',
+      gemini_state: 'managed',
       can_restore: false,
     }
     return { ...mockVaultAiGuidanceStatus }
   },
   stream_claude_chat: () => 'mock-session',
-  stream_claude_agent: () => null,
   stream_ai_agent: () => null,
+  abort_ai_agent_stream: () => false,
   save_note_content: (args: { path: string; content: string }) => {
     MOCK_CONTENT[args.path] = args.content
     mockSavedSinceCommit.add(args.path)
@@ -406,24 +653,14 @@ export const mockHandlers: Record<string, (args: any) => any> = {
     const filename = args.source_path.split('/').pop() ?? 'image.png'
     return `${vault}/attachments/${Date.now()}-${filename}`
   },
+  download_remote_image_to_vault: (args: { vault_path?: string; url: string }) => {
+    const vault = args.vault_path ?? '/Users/luca/Laputa'
+    const filename = new URL(args.url).pathname.split('/').pop() || 'remote-image.png'
+    return `${vault}/attachments/${Date.now()}-${filename}`
+  },
   get_settings: () => ({ ...mockSettings }),
   save_settings: (args: { settings: Settings }) => {
-    const s = args.settings
-    mockSettings = {
-      auto_pull_interval_minutes: s.auto_pull_interval_minutes ?? 5,
-      autogit_enabled: s.autogit_enabled ?? false,
-      autogit_idle_threshold_seconds: s.autogit_idle_threshold_seconds ?? 90,
-      autogit_inactive_threshold_seconds: s.autogit_inactive_threshold_seconds ?? 30,
-      auto_advance_inbox_after_organize: s.auto_advance_inbox_after_organize ?? false,
-      telemetry_consent: s.telemetry_consent,
-      crash_reporting_enabled: s.crash_reporting_enabled,
-      analytics_enabled: s.analytics_enabled,
-      anonymous_id: s.anonymous_id,
-      release_channel: s.release_channel,
-      theme_mode: s.theme_mode ?? null,
-      ui_language: s.ui_language ?? null,
-      default_ai_agent: s.default_ai_agent ?? null,
-    }
+    mockSettings = normalizeSavedMockSettings(args.settings)
     return null
   },
   load_vault_list: () => ({ ...mockVaultList, vaults: [...mockVaultList.vaults] }),
@@ -431,6 +668,7 @@ export const mockHandlers: Record<string, (args: any) => any> = {
   rename_note: handleRenameNote,
   rename_note_filename: handleRenameNoteFilename,
   move_note_to_folder: handleMoveNoteToFolder,
+  move_note_to_workspace: handleMoveNoteToWorkspace,
   clone_repo: (args: { url: string; localPath?: string; local_path?: string }) => {
     const localPath = args.localPath ?? args.local_path ?? ''
     setMockRemoteState(localPath, true)
@@ -448,12 +686,12 @@ export const mockHandlers: Record<string, (args: any) => any> = {
   migrate_is_a_to_type: () => 0,
   batch_archive_notes: (args: { paths: string[] }) => args.paths.length,
   batch_trash_notes: (args: { paths: string[] }) => args.paths.length,
-  search_vault: (args: { query: string; mode: string }) => {
+  search_vault: (args: { query: string; mode: string; excludeFrontmatter?: boolean }) => {
     const q = (args.query ?? '').toLowerCase()
     if (!q) return { results: [], elapsed_ms: 0, query: q, mode: args.mode }
     const matches = MOCK_ENTRIES
       .filter(e => {
-        const content = MOCK_CONTENT[e.path] ?? ''
+        const content = mockSearchContent(MOCK_CONTENT[e.path] ?? '', args.excludeFrontmatter)
         return e.title.toLowerCase().includes(q) || content.toLowerCase().includes(q)
       })
       .slice(0, 20)
@@ -485,24 +723,53 @@ export const mockHandlers: Record<string, (args: any) => any> = {
   },
   register_mcp_tools: () => 'registered',
   check_mcp_status: () => 'installed',
+  get_mcp_config_snippet: () => JSON.stringify({
+    mcpServers: {
+      tolaria: {
+        type: 'stdio',
+        command: 'node',
+        args: ['/mock/Tolaria/mcp-server/index.js'],
+        env: {
+          WS_UI_PORT: '9711',
+        },
+      },
+    },
+  }, null, 2),
+  get_opencode_mcp_config_snippet: () => JSON.stringify({
+    $schema: 'https://opencode.ai/config.json',
+    mcp: {
+      tolaria: {
+        type: 'local',
+        command: ['node', '/mock/Tolaria/mcp-server/index.js'],
+        enabled: true,
+        environment: {
+          WS_UI_PORT: '9711',
+        },
+      },
+    },
+  }, null, 2),
+  copy_text_to_clipboard: () => null,
+  read_text_from_clipboard: () => '',
+  sync_mcp_bridge_vault: (args: { vaultPath?: string | null }) => args.vaultPath ? 'started' : 'stopped',
   repair_vault: (): string => {
     mockVaultAiGuidanceStatus = {
       agents_state: 'managed',
       claude_state: 'managed',
+      gemini_state: 'managed',
       can_restore: false,
     }
     return 'Vault repaired'
   },
   reinit_telemetry: (): null => null,
-}
+} satisfies Record<string, (...args: never[]) => unknown>
 
 export function addMockEntry(_entry: VaultEntry, content: string): void {
-  MOCK_CONTENT[_entry.path] = content
+  writeMockContent({ path: _entry.path, content })
   syncWindowContent()
 }
 
 export function updateMockContent(path: string, content: string): void {
-  MOCK_CONTENT[path] = content
+  writeMockContent({ path, content })
   syncWindowContent()
 }
 

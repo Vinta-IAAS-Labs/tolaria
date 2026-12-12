@@ -102,4 +102,54 @@ describe('useGitHistory', () => {
 
     expect(result.current).toEqual([])
   })
+
+  it('does not reload when only the loader identity changes', async () => {
+    const firstLoader = vi.fn().mockResolvedValue(mockHistory)
+    const secondLoader = vi.fn().mockResolvedValue(mockHistory)
+    const { result, rerender } = renderHook(
+      ({ loader }) => useGitHistory('/vault/a.md', loader, true),
+      { initialProps: { loader: firstLoader } },
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    expect(result.current).toEqual(mockHistory)
+
+    rerender({ loader: secondLoader })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000)
+    })
+
+    expect(firstLoader).toHaveBeenCalledOnce()
+    expect(secondLoader).not.toHaveBeenCalled()
+    expect(result.current).toEqual(mockHistory)
+  })
+
+  it('reloads history when the refresh key changes', async () => {
+    const loadGitHistory = vi.fn((path: string) => Promise.resolve([
+      { ...mockHistory[0], hash: `${path}-${loadGitHistory.mock.calls.length}` },
+    ]))
+
+    const { result, rerender } = renderHook(
+      ({ refreshKey }) => useGitHistory('/vault/a.md', loadGitHistory, true, refreshKey),
+      { initialProps: { refreshKey: 0 } },
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200)
+    })
+
+    expect(result.current[0]?.hash).toBe('/vault/a.md-1')
+
+    rerender({ refreshKey: 1 })
+    expect(result.current).toEqual([])
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200)
+    })
+
+    expect(loadGitHistory).toHaveBeenCalledTimes(2)
+    expect(result.current[0]?.hash).toBe('/vault/a.md-2')
+  })
 })

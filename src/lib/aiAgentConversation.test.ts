@@ -115,12 +115,18 @@ describe('aiAgentConversation', () => {
     ]
 
     const result = buildFormattedMessage(
-      { agent: 'codex', ready: true, vaultPath: '/vault' },
+      { agent: 'codex', ready: true, vaultPath: '/vault', permissionMode: 'safe' },
       messages,
       { text: 'Latest question' },
     )
 
-    expect(buildAgentSystemPromptMock).toHaveBeenCalledTimes(1)
+    expect(buildAgentSystemPromptMock).toHaveBeenCalledWith({
+      agent: 'codex',
+      agentDocsPath: undefined,
+      permissionMode: 'safe',
+      vaultPaths: undefined,
+      vaultContext: undefined,
+    })
     expect(trimHistoryMock).toHaveBeenCalledWith([
       { role: 'user', content: 'First question', id: 'msg-1' },
       { role: 'assistant', content: 'First answer', id: 'msg-1-resp' },
@@ -135,15 +141,63 @@ describe('aiAgentConversation', () => {
     })
   })
 
-  it('prefers a system prompt override when provided', () => {
+  it('appends context snapshots to the mode-aware system prompt', () => {
     const result = buildFormattedMessage(
-      { agent: 'codex', ready: true, vaultPath: '/vault', systemPromptOverride: 'OVERRIDE' },
+      {
+        agent: 'codex',
+        agentDocsPath: '/docs',
+        ready: true,
+        vaultPath: '/vault',
+        permissionMode: 'power_user',
+        systemPromptOverride: 'CONTEXT',
+      },
+      [],
+      { text: 'Prompt' },
+    )
+
+    expect(buildAgentSystemPromptMock).toHaveBeenCalledWith({
+      agent: 'codex',
+      agentDocsPath: '/docs',
+      permissionMode: 'power_user',
+      vaultPaths: undefined,
+      vaultContext: 'CONTEXT',
+    })
+    expect(result.systemPrompt).toBe('SYSTEM')
+  })
+
+  it('gives the web account model a grounded chat prompt instead of the agent prompt (TOL-423)', async () => {
+    const { configuredModelTargets } = await import('./aiTargets')
+    const { accountAiProvider } = await import('./accountAi/accountAiTarget')
+    const [target] = configuredModelTargets([accountAiProvider(null)])
+
+    const result = buildFormattedMessage(
+      { agent: 'claude_code', target, ready: true, vaultPath: '/vault', permissionMode: 'safe', systemPromptOverride: '## Context Snapshot\nCONTEXT' },
       [],
       { text: 'Prompt' },
     )
 
     expect(buildAgentSystemPromptMock).not.toHaveBeenCalled()
-    expect(result.systemPrompt).toBe('OVERRIDE')
+    expect(result.systemPrompt).toContain('You have no tools')
+    expect(result.systemPrompt).toContain('## Context Snapshot\nCONTEXT')
+  })
+
+  it('formats explicit note references into the current prompt', () => {
+    buildFormattedMessage(
+      { agent: 'codex', ready: true, vaultPath: '/vault', permissionMode: 'safe' },
+      [],
+      {
+        text: 'Use this note',
+        references: [{
+          path: '/vault/ref.md',
+          title: 'Ref',
+          type: 'Note',
+          content: 'Referenced body',
+        }],
+      },
+    )
+
+    expect(formatMessageWithHistoryMock).toHaveBeenCalledWith([], expect.stringContaining('Referenced body'))
+    expect(formatMessageWithHistoryMock).toHaveBeenCalledWith([], expect.stringContaining('/vault/ref.md'))
   })
 })
 

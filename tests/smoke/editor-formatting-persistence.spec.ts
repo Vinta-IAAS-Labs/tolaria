@@ -53,6 +53,35 @@ async function getRawEditorContent(page: Page): Promise<string> {
   })
 }
 
+async function setRawEditorContent(page: Page, content: string) {
+  await page.evaluate((nextContent) => {
+    type CodeMirrorHost = Element & {
+      cmTile?: {
+        view?: {
+          dispatch: (transaction: { changes: { from: number; to: number; insert: string } }) => void
+          state: {
+            doc: {
+              length: number
+            }
+          }
+        }
+      }
+    }
+
+    const el = document.querySelector('.cm-content')
+    const view = el ? (el as CodeMirrorHost).cmTile?.view : null
+    if (!view) return
+
+    view.dispatch({
+      changes: {
+        from: 0,
+        to: view.state.doc.length,
+        insert: nextContent,
+      },
+    })
+  }, content)
+}
+
 async function roundTripThroughAnotherNote(page: Page) {
   await openNote(page, 'Note C')
   await openNote(page, 'Note B')
@@ -90,6 +119,54 @@ async function selectWord(page: Page, blockIndex: number, word: string) {
 
   expect(selected).toBe(true)
   await expect(page.locator('.bn-formatting-toolbar')).toBeVisible({ timeout: 5_000 })
+}
+
+async function placeCursorInsideWord(page: Page, word: string) {
+  const placed = await page.locator('.bn-editor').evaluate((editor, targetWord) => {
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT)
+
+    while (walker.nextNode()) {
+      const node = walker.currentNode
+      const index = (node.textContent ?? '').indexOf(targetWord)
+      if (index === -1) continue
+
+      const selection = window.getSelection()
+      if (!selection) return false
+
+      const range = document.createRange()
+      range.setStart(node, index + 1)
+      range.collapse(true)
+      selection.removeAllRanges()
+      selection.addRange(range)
+      document.dispatchEvent(new Event('selectionchange'))
+      return true
+    }
+
+    return false
+  }, word)
+
+  expect(placed).toBe(true)
+}
+
+async function wordPosition(page: Page, blockIndex: number, word: string) {
+  const block = page.locator('.bn-block-content').nth(blockIndex)
+  return block.evaluate((element, targetWord) => {
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+
+    while (walker.nextNode()) {
+      const node = walker.currentNode
+      const index = (node.textContent ?? '').indexOf(targetWord)
+      if (index === -1) continue
+
+      const range = document.createRange()
+      range.setStart(node, index)
+      range.setEnd(node, index + targetWord.length)
+      const rect = range.getBoundingClientRect()
+      return { left: rect.left, top: rect.top }
+    }
+
+    throw new Error(`Could not find word: ${targetWord}`)
+  }, word)
 }
 
 async function openBlockTypeMenu(page: Page) {
@@ -168,6 +245,19 @@ const slashMenuPersistenceScenarios = [
     },
     blockContentType: 'codeBlock',
   },
+  {
+    name: 'slash menu code blocks preserve literal markdown characters',
+    query: '/code',
+    optionName: /Code Block/i,
+    insertedText: 'container_name USER_UID markdown_chars=*_{}<>()#!',
+    rawAssertion: (raw: string) => {
+      expect(raw).toContain('container_name USER_UID markdown_chars=*_{}<>()#!')
+      expect(raw).not.toContain('container\\_name')
+      expect(raw).not.toContain('USER\\_UID')
+      expect(raw).not.toContain('markdown\\_chars')
+    },
+    blockContentType: 'codeBlock',
+  },
 ] as const
 
 test('toolbar only exposes audited markdown-safe formatting controls', async ({ page }) => {
@@ -178,6 +268,7 @@ test('toolbar only exposes audited markdown-safe formatting controls', async ({ 
   await expect(page.locator('.bn-formatting-toolbar [data-test="bold"]')).toBeVisible()
   await expect(page.locator('.bn-formatting-toolbar [data-test="italic"]')).toBeVisible()
   await expect(page.locator('.bn-formatting-toolbar [data-test="code"]')).toBeVisible()
+  await expect(page.locator('.bn-formatting-toolbar [data-test="highlight"]')).toBeVisible()
   await expect(page.locator('.bn-formatting-toolbar [data-test="strike"]')).toBeVisible()
   await expect(page.locator('.bn-formatting-toolbar [data-test="createLink"]')).toBeVisible()
 
@@ -211,6 +302,131 @@ test('bold formatting keeps trailing whitespace outside markdown markers', async
     rawIncludes: 'This is Note B, **referenced** by Alpha Project.',
     rawExcludes: '**referenced **',
   })
+})
+
+test('Obsidian-style highlight markdown renders and persists', async ({ page }) => {
+  await openNote(page, 'Note B')
+  await openRawMode(page)
+  const raw = await getRawEditorContent(page)
+  const highlightedLine = 'Plain ==marked== text.'
+  await setRawEditorContent(page, `${raw.trimEnd()}\n\n${highlightedLine}\n`)
+
+  await openBlockNoteMode(page)
+  await expect(page.locator('.bn-editor mark.markdown-highlight', { hasText: 'marked' })).toBeVisible()
+  await expect(page.locator('.bn-editor')).not.toContainText('==marked==')
+
+  await roundTripThroughAnotherNote(page)
+  await openRawMode(page)
+  expect(await getRawEditorContent(page)).toContain(highlightedLine)
+})
+
+test('Bear-style colored highlight markdown renders without circle prefixes and persists', async ({ page }) => {
+  await openNote(page, 'Note B')
+  await openRawMode(page)
+  const raw = await getRawEditorContent(page)
+  const highlightedLine = '==🔴red== ==🔵blue== ==🟣purple== ==🟢green== ==yellow=='
+  await setRawEditorContent(page, `${raw.trimEnd()}\n\n${highlightedLine}\n`)
+
+  await openBlockNoteMode(page)
+  for (const label of ['red', 'blue', 'purple', 'green', 'yellow']) {
+    await expect(page.locator('mark.markdown-highlight', { hasText: label })).toBeVisible()
+  }
+  await expect(page.locator('.bn-editor')).not.toContainText('🔴')
+  await expect(page.locator('.bn-editor')).not.toContainText('🔵')
+  await expect(page.locator('.bn-editor')).not.toContainText('🟣')
+  await expect(page.locator('.bn-editor')).not.toContainText('🟢')
+
+  await roundTripThroughAnotherNote(page)
+  await openRawMode(page)
+  expect(await getRawEditorContent(page)).toContain(highlightedLine)
+})
+
+test('Obsidian-style highlight markdown typed in rich mode renders and persists', async ({ page }) => {
+  await openNote(page, 'Note B')
+
+  const block = page.locator('.bn-block-content').nth(1)
+  await block.click()
+  await page.keyboard.press('End')
+  await page.keyboard.type(' Plain ==rich-marked==')
+
+  await expect(page.locator('.bn-editor mark.markdown-highlight', { hasText: 'rich-marked' })).toBeVisible()
+  await expect(block).not.toContainText('==rich-marked==')
+
+  await roundTripThroughAnotherNote(page)
+  await openRawMode(page)
+
+  expect(await getRawEditorContent(page)).toContain('Plain ==rich-marked==')
+})
+
+test('plain prose parentheses typed in rich mode persist without escapes', async ({ page }) => {
+  await openNote(page, 'Note B')
+
+  const block = page.locator('.bn-block-content').nth(1)
+  await block.click()
+  await page.keyboard.press('End')
+  await page.keyboard.type(' Plain parentheses (Smith, 2024) stay plain.')
+  await page.waitForTimeout(700)
+
+  await roundTripThroughAnotherNote(page)
+  await openRawMode(page)
+
+  const raw = await getRawEditorContent(page)
+  expect(raw).toContain('Plain parentheses (Smith, 2024) stay plain.')
+  expect(raw).not.toContain('Plain parentheses \\(Smith, 2024\\) stay plain.')
+})
+
+test('toolbar highlight button toggles selected text and persists removal', async ({ page }) => {
+  await openNote(page, 'Note B')
+  await selectWord(page, 1, 'referenced')
+
+  await page.locator('.bn-formatting-toolbar [data-test="highlight"]').click()
+  await expect(page.locator('.bn-editor mark.markdown-highlight', { hasText: 'referenced' })).toBeVisible()
+
+  await roundTripThroughAnotherNote(page)
+  await openRawMode(page)
+  expect(await getRawEditorContent(page)).toContain('This is Note B, ==referenced== by Alpha Project.')
+
+  await openBlockNoteMode(page)
+  await selectWord(page, 1, 'referenced')
+  await page.locator('.bn-formatting-toolbar [data-test="highlight"]').click()
+  await expect(page.locator('.bn-editor mark.markdown-highlight', { hasText: 'referenced' })).toHaveCount(0)
+
+  await roundTripThroughAnotherNote(page)
+  await openRawMode(page)
+  const raw = await getRawEditorContent(page)
+  expect(raw).toContain('This is Note B, referenced by Alpha Project.')
+  expect(raw).not.toContain('==referenced==')
+})
+
+test('toolbar highlighting preserves surrounding text geometry', async ({ page }) => {
+  await openNote(page, 'Note B')
+  const positionBefore = await wordPosition(page, 1, 'Alpha')
+  await selectWord(page, 1, 'referenced')
+
+  await page.locator('.bn-formatting-toolbar [data-test="highlight"]').click()
+  await expect(page.locator('.bn-editor mark.markdown-highlight', { hasText: 'referenced' })).toBeVisible()
+
+  const positionAfter = await wordPosition(page, 1, 'Alpha')
+  expect(Math.abs(positionAfter.left - positionBefore.left)).toBeLessThan(0.1)
+  expect(Math.abs(positionAfter.top - positionBefore.top)).toBeLessThan(0.1)
+})
+
+test('toolbar dropdown and boundary control choose and change highlight colors', async ({ page }) => {
+  await openNote(page, 'Note B')
+  await selectWord(page, 1, 'referenced')
+
+  await page.locator('[data-test="highlightColorMenu"]').click()
+  await page.getByRole('menuitem', { name: 'Red' }).click()
+  await expect(page.locator('mark.markdown-highlight', { hasText: 'referenced' })).toBeVisible()
+
+  await placeCursorInsideWord(page, 'referenced')
+  await expect(page.locator('[data-test="highlightBoundaryColorMenu"]')).toBeVisible()
+  await page.locator('[data-test="highlightBoundaryColorMenu"]').click()
+  await page.getByRole('menuitem', { name: 'Blue' }).click()
+
+  await roundTripThroughAnotherNote(page)
+  await openRawMode(page)
+  expect(await getRawEditorContent(page)).toContain('This is Note B, ==🔵referenced== by Alpha Project.')
 })
 
 test('toolbar block-type commands persist numbered lists', async ({ page }) => {

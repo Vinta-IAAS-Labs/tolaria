@@ -1,4 +1,4 @@
-use super::git_command;
+use super::{git_command_at, GitWorkspace};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -21,6 +21,12 @@ struct DiffStats {
     added_lines: Option<usize>,
     deleted_lines: Option<usize>,
     binary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusEntry {
+    status_code: String,
+    relative_path: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,31 +60,63 @@ impl FileChangeStatus {
     }
 }
 
-fn parse_status_path(raw_path: &str) -> String {
-    raw_path
-        .split(" -> ")
-        .last()
-        .unwrap_or(raw_path)
-        .trim()
-        .to_string()
+fn split_nul_fields(output: &[u8]) -> Vec<String> {
+    output
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+        .map(|field| String::from_utf8_lossy(field).into_owned())
+        .collect()
+}
+
+fn status_has_source_path(status_code: &str) -> bool {
+    status_code.contains('R') || status_code.contains('C')
+}
+
+fn parse_status_field(field: &str) -> Option<StatusEntry> {
+    if field.len() < 4 {
+        return None;
+    }
+
+    Some(StatusEntry {
+        status_code: field[..2].to_string(),
+        relative_path: field[3..].to_string(),
+    })
+}
+
+fn parse_status_output(output: &[u8]) -> Vec<StatusEntry> {
+    let fields = split_nul_fields(output);
+    let mut entries = Vec::new();
+    let mut index = 0;
+
+    while index < fields.len() {
+        let Some(entry) = parse_status_field(&fields[index]) else {
+            index += 1;
+            continue;
+        };
+        let has_source_path = status_has_source_path(&entry.status_code);
+        entries.push(entry);
+        index += if has_source_path { 2 } else { 1 };
+    }
+
+    entries
 }
 
 fn parse_numstat_field(field: &str) -> Option<usize> {
     field.parse().ok()
 }
 
-fn parse_numstat_line(line: &str) -> Option<(String, DiffStats)> {
-    let parts: Vec<&str> = line.split('\t').collect();
-    if parts.len() < 3 {
-        return None;
-    }
+fn parse_numstat_header(header: &str) -> Option<(Option<String>, DiffStats)> {
+    let mut parts = header.splitn(3, '\t');
+    let added = parts.next()?;
+    let deleted = parts.next()?;
+    let path = parts.next()?;
 
-    let added_lines = parse_numstat_field(parts[0]);
-    let deleted_lines = parse_numstat_field(parts[1]);
-    let binary = parts[0] == "-" || parts[1] == "-";
+    let added_lines = parse_numstat_field(added);
+    let deleted_lines = parse_numstat_field(deleted);
+    let binary = added == "-" || deleted == "-";
 
     Some((
-        parts.last()?.trim().to_string(),
+        (!path.is_empty()).then(|| path.to_string()),
         DiffStats {
             added_lines,
             deleted_lines,
@@ -87,25 +125,55 @@ fn parse_numstat_line(line: &str) -> Option<(String, DiffStats)> {
     ))
 }
 
-fn repo_has_head(vault: &Path) -> Result<bool, String> {
-    let output = git_command()
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(vault)
-        .output()
+fn parse_numstat_output(output: &[u8]) -> HashMap<String, DiffStats> {
+    let fields = split_nul_fields(output);
+    let mut stats = HashMap::new();
+    let mut index = 0;
+
+    while index < fields.len() {
+        let Some((path, diff_stats)) = parse_numstat_header(&fields[index]) else {
+            index += 1;
+            continue;
+        };
+
+        match path {
+            Some(path) => {
+                stats.insert(path, diff_stats);
+                index += 1;
+            }
+            None if index + 2 < fields.len() => {
+                stats.insert(fields[index + 2].clone(), diff_stats);
+                index += 3;
+            }
+            None => {
+                index += 1;
+            }
+        }
+    }
+
+    stats
+}
+
+fn repo_has_head(git_root: &Path) -> Result<bool, String> {
+    let output = git_command_at(git_root)
+        .and_then(|mut command| command.args(["rev-parse", "--verify", "HEAD"]).output())
         .map_err(|e| format!("Failed to run git rev-parse: {e}"))?;
 
     Ok(output.status.success())
 }
 
-fn load_diff_stats(vault: &Path) -> Result<HashMap<String, DiffStats>, String> {
-    if !repo_has_head(vault)? {
+fn load_diff_stats(workspace: &GitWorkspace) -> Result<HashMap<String, DiffStats>, String> {
+    if !repo_has_head(workspace.git_root())? {
         return Ok(HashMap::new());
     }
 
-    let output = git_command()
-        .args(["diff", "--numstat", "--find-renames", "HEAD", "--"])
-        .current_dir(vault)
-        .output()
+    let output = git_command_at(workspace.git_root())
+        .and_then(|mut command| {
+            command
+                .args(["diff", "--numstat", "-z", "--find-renames", "HEAD", "--"])
+                .arg(workspace.vault_pathspec())
+                .output()
+        })
         .map_err(|e| format!("Failed to run git diff --numstat: {e}"))?;
 
     if !output.status.success() {
@@ -113,11 +181,7 @@ fn load_diff_stats(vault: &Path) -> Result<HashMap<String, DiffStats>, String> {
         return Err(format!("git diff --numstat failed: {}", stderr.trim()));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout
-        .lines()
-        .filter_map(parse_numstat_line)
-        .collect::<HashMap<_, _>>())
+    Ok(parse_numstat_output(&output.stdout))
 }
 
 fn count_worktree_lines(vault: &Path, relative_path: &Path) -> DiffStats {
@@ -135,16 +199,24 @@ fn count_worktree_lines(vault: &Path, relative_path: &Path) -> DiffStats {
 
 fn resolve_diff_stats(
     vault: &Path,
-    relative_path: &Path,
+    vault_relative_path: &Path,
+    repo_relative_path: &str,
     status: FileChangeStatus,
     diff_stats: &HashMap<String, DiffStats>,
+    include_stats: bool,
 ) -> DiffStats {
-    if status == FileChangeStatus::Untracked {
-        return count_worktree_lines(vault, relative_path);
+    if !include_stats {
+        return DiffStats::default();
     }
 
-    let key = relative_path.to_string_lossy();
-    diff_stats.get(key.as_ref()).copied().unwrap_or_default()
+    if status == FileChangeStatus::Untracked {
+        return count_worktree_lines(vault, vault_relative_path);
+    }
+
+    diff_stats
+        .get(repo_relative_path)
+        .copied()
+        .unwrap_or_default()
 }
 
 fn ensure_path_within_vault(vault: &Path, relative_path: &Path, abs: &Path) -> Result<(), String> {
@@ -172,12 +244,15 @@ fn ensure_path_within_vault(vault: &Path, relative_path: &Path, abs: &Path) -> R
     }
 }
 
-fn load_file_status(vault: &Path, relative_path: &Path) -> Result<String, String> {
-    let output = git_command()
-        .args(["status", "--porcelain", "--"])
-        .arg(relative_path)
-        .current_dir(vault)
-        .output()
+fn load_file_status(workspace: &GitWorkspace, relative_path: &Path) -> Result<String, String> {
+    let repo_relative_path = workspace.repo_relative_path(relative_path);
+    let output = git_command_at(workspace.git_root())
+        .and_then(|mut command| {
+            command
+                .args(["status", "--porcelain", "--"])
+                .arg(repo_relative_path)
+                .output()
+        })
         .map_err(|e| format!("Failed to run git status: {e}"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -188,18 +263,22 @@ fn load_file_status(vault: &Path, relative_path: &Path) -> Result<String, String
         .unwrap_or_default())
 }
 
-fn restore_tracked_file(vault: &Path, relative_path: &Path) -> Result<(), String> {
-    let _ = git_command()
-        .args(["reset", "HEAD", "--"])
-        .arg(relative_path)
-        .current_dir(vault)
-        .output();
+fn restore_tracked_file(workspace: &GitWorkspace, relative_path: &Path) -> Result<(), String> {
+    let repo_relative_path = workspace.repo_relative_path(relative_path);
+    let _ = git_command_at(workspace.git_root()).and_then(|mut command| {
+        command
+            .args(["reset", "HEAD", "--"])
+            .arg(&repo_relative_path)
+            .output()
+    });
 
-    let checkout = git_command()
-        .args(["checkout", "--"])
-        .arg(relative_path)
-        .current_dir(vault)
-        .output()
+    let checkout = git_command_at(workspace.git_root())
+        .and_then(|mut command| {
+            command
+                .args(["checkout", "--"])
+                .arg(&repo_relative_path)
+                .output()
+        })
         .map_err(|e| format!("Failed to run git checkout: {e}"))?;
 
     if checkout.status.success() {
@@ -211,12 +290,29 @@ fn restore_tracked_file(vault: &Path, relative_path: &Path) -> Result<(), String
 }
 
 /// Get list of modified/added/deleted files in the vault (uncommitted changes).
-pub fn get_modified_files(vault_path: &str) -> Result<Vec<ModifiedFile>, String> {
-    let vault = Path::new(vault_path);
-    let output = git_command()
-        .args(["status", "--porcelain", "--untracked-files=all"])
-        .current_dir(vault)
-        .output()
+pub fn get_modified_files(vault_path: impl AsRef<Path>) -> Result<Vec<ModifiedFile>, String> {
+    get_modified_files_impl(vault_path.as_ref(), false)
+}
+
+/// Get list of modified/added/deleted files with line-level diff statistics.
+pub fn get_modified_files_with_stats(
+    vault_path: impl AsRef<Path>,
+) -> Result<Vec<ModifiedFile>, String> {
+    get_modified_files_impl(vault_path.as_ref(), true)
+}
+
+fn get_modified_files_impl(vault: &Path, include_stats: bool) -> Result<Vec<ModifiedFile>, String> {
+    let Some(workspace) = GitWorkspace::resolve(vault)? else {
+        return Ok(Vec::new());
+    };
+
+    let output = git_command_at(workspace.git_root())
+        .and_then(|mut command| {
+            command
+                .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+                .args(["--", workspace.vault_pathspec()])
+                .output()
+        })
         .map_err(|e| format!("Failed to run git status: {e}"))?;
 
     if !output.status.success() {
@@ -224,26 +320,34 @@ pub fn get_modified_files(vault_path: &str) -> Result<Vec<ModifiedFile>, String>
         return Err(format!("git status failed: {}", stderr.trim()));
     }
 
-    let diff_stats = load_diff_stats(vault)?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let files = stdout
-        .lines()
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| {
-            if line.len() < 4 {
-                return None;
-            }
-            let status_code = &line[..2];
-            let relative_path = parse_status_path(&line[3..]);
-
+    let diff_stats = if include_stats {
+        load_diff_stats(&workspace)?
+    } else {
+        HashMap::new()
+    };
+    let files = parse_status_output(&output.stdout)
+        .into_iter()
+        .filter_map(|entry| {
+            let relative_path = workspace.vault_relative_path(&entry.relative_path)?;
             // Only include markdown files
             if !relative_path.ends_with(".md") {
                 return None;
             }
 
-            let status = FileChangeStatus::from_code(status_code);
-            let full_path = vault.join(&relative_path).to_string_lossy().to_string();
-            let stats = resolve_diff_stats(vault, Path::new(&relative_path), status, &diff_stats);
+            let status = FileChangeStatus::from_code(&entry.status_code);
+            let full_path = workspace
+                .vault_root()
+                .join(&relative_path)
+                .to_string_lossy()
+                .to_string();
+            let stats = resolve_diff_stats(
+                workspace.vault_root(),
+                Path::new(&relative_path),
+                &entry.relative_path,
+                status,
+                &diff_stats,
+                include_stats,
+            );
 
             Some(ModifiedFile {
                 path: full_path,
@@ -268,11 +372,13 @@ pub fn get_modified_files(vault_path: &str) -> Result<Vec<ModifiedFile>, String>
 /// returned by [`get_modified_files`]).
 pub fn discard_file_changes(vault_path: &str, relative_path: &str) -> Result<(), String> {
     let vault = Path::new(vault_path);
+    let workspace = GitWorkspace::resolve(vault)?
+        .ok_or_else(|| "Vault is not inside a Git work tree".to_string())?;
     let relative = Path::new(relative_path);
-    let abs = vault.join(relative);
+    let abs = workspace.vault_root().join(relative);
 
-    ensure_path_within_vault(vault, relative, &abs)?;
-    let status_code = load_file_status(vault, relative)?;
+    ensure_path_within_vault(workspace.vault_root(), relative, &abs)?;
+    let status_code = load_file_status(&workspace, relative)?;
 
     match status_code.as_str() {
         "??" => {
@@ -280,7 +386,7 @@ pub fn discard_file_changes(vault_path: &str, relative_path: &str) -> Result<(),
                 .map_err(|e| format!("Failed to delete untracked file: {e}"))?;
         }
         _ => {
-            restore_tracked_file(vault, relative)?;
+            restore_tracked_file(&workspace, relative)?;
         }
     }
 
@@ -289,8 +395,8 @@ pub fn discard_file_changes(vault_path: &str, relative_path: &str) -> Result<(),
 
 #[cfg(test)]
 mod tests {
-    use super::git_command;
     use super::*;
+    use crate::git::git_command;
     use crate::git::git_commit;
     use crate::git::tests::setup_git_repo;
     use std::fs;
@@ -300,8 +406,53 @@ mod tests {
         git_commit(vp, "initial").unwrap();
     }
 
+    fn force_quoted_git_paths(vault: &Path) {
+        git_command()
+            .args(["config", "core.quotePath", "true"])
+            .current_dir(vault)
+            .output()
+            .unwrap();
+    }
+
+    fn expect_modified_file(vp: &str, relative_path: &str, status: &str) -> ModifiedFile {
+        let modified = get_modified_files_with_stats(vp).unwrap();
+        let file = modified
+            .iter()
+            .find(|file| file.relative_path == relative_path)
+            .unwrap_or_else(|| panic!("{relative_path} should be reported as {status}"));
+
+        assert_eq!(file.status, status);
+        assert!(file.path.ends_with(relative_path));
+        file.clone()
+    }
+
+    fn expect_changed_file_after(
+        relative_path: &str,
+        status: &str,
+        change: impl FnOnce(&Path, &str),
+    ) -> ModifiedFile {
+        let dir = setup_git_repo();
+        let vault = dir.path();
+        let vp = vault.to_str().unwrap();
+
+        change(vault, vp);
+
+        expect_modified_file(vp, relative_path, status)
+    }
+
     #[test]
-    fn test_get_modified_files() {
+    fn test_get_modified_files_returns_empty_for_gitless_folder() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("note.md"), "# Note\n").unwrap();
+
+        assert!(get_modified_files(dir.path()).unwrap().is_empty());
+        assert!(get_modified_files_with_stats(dir.path())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_get_modified_files_with_stats() {
         let dir = setup_git_repo();
         let vault = dir.path();
 
@@ -323,7 +474,7 @@ mod tests {
         // Add an untracked file
         fs::write(vault.join("new.md"), "# New\n").unwrap();
 
-        let modified = get_modified_files(vault.to_str().unwrap()).unwrap();
+        let modified = get_modified_files_with_stats(vault.to_str().unwrap()).unwrap();
 
         assert!(modified.len() >= 2);
         let statuses: Vec<&str> = modified.iter().map(|f| f.status.as_str()).collect();
@@ -343,6 +494,34 @@ mod tests {
             .unwrap();
         assert_eq!(untracked_entry.added_lines, Some(1));
         assert_eq!(untracked_entry.deleted_lines, None);
+    }
+
+    #[test]
+    fn test_get_modified_files_omits_stats_by_default() {
+        let dir = setup_git_repo();
+        let vault = dir.path();
+
+        fs::write(vault.join("note.md"), "# Note\n").unwrap();
+        git_command()
+            .args(["add", "note.md"])
+            .current_dir(vault)
+            .output()
+            .unwrap();
+        git_command()
+            .args(["commit", "-m", "Add note"])
+            .current_dir(vault)
+            .output()
+            .unwrap();
+
+        fs::write(vault.join("note.md"), "# Note\n\nUpdated.").unwrap();
+        fs::write(vault.join("new.md"), "# New\n").unwrap();
+
+        let modified = get_modified_files(vault.to_str().unwrap()).unwrap();
+
+        assert!(modified.len() >= 2);
+        assert!(modified.iter().all(|file| file.added_lines.is_none()
+            && file.deleted_lines.is_none()
+            && !file.binary));
     }
 
     #[test]
@@ -367,7 +546,7 @@ mod tests {
         fs::create_dir_all(vault.join("note")).unwrap();
         fs::write(vault.join("note/brand-new.md"), "# Brand New\n").unwrap();
 
-        let modified = get_modified_files(vault.to_str().unwrap()).unwrap();
+        let modified = get_modified_files_with_stats(vault.to_str().unwrap()).unwrap();
 
         assert_eq!(modified.len(), 1);
         assert_eq!(modified[0].status, "untracked");
@@ -378,6 +557,56 @@ mod tests {
             "Full path should end with relative path: {}",
             modified[0].path
         );
+    }
+
+    #[test]
+    fn test_get_modified_files_preserves_chinese_markdown_path() {
+        let relative_path = "中文笔记.md";
+
+        let file = expect_changed_file_after(relative_path, "modified", |vault, vp| {
+            force_quoted_git_paths(vault);
+            write_and_commit_markdown(vault, vp, relative_path, "# 初始\n");
+            fs::write(vault.join(relative_path), "# 初始\n\n更新\n").unwrap();
+        });
+        assert_eq!(file.added_lines, Some(2));
+    }
+
+    #[test]
+    fn test_get_modified_files_preserves_untracked_markdown_path_with_spaces() {
+        let relative_path = "test note.md";
+
+        let file = expect_changed_file_after(relative_path, "untracked", |vault, vp| {
+            write_and_commit_markdown(vault, vp, "init.md", "# Init\n");
+            fs::write(vault.join(relative_path), "# Test\n").unwrap();
+        });
+        assert_eq!(file.added_lines, Some(1));
+    }
+
+    #[test]
+    fn test_get_modified_files_preserves_modified_markdown_path_with_spaces() {
+        let relative_path = "test note.md";
+
+        let file = expect_changed_file_after(relative_path, "modified", |vault, vp| {
+            write_and_commit_markdown(vault, vp, relative_path, "# Test\n");
+            fs::write(vault.join(relative_path), "# Test\n\nUpdated\n").unwrap();
+        });
+        assert_eq!(file.added_lines, Some(2));
+    }
+
+    #[test]
+    fn test_get_modified_files_preserves_renamed_markdown_path_with_spaces() {
+        let relative_path = "test note.md";
+
+        let file = expect_changed_file_after(relative_path, "renamed", |vault, vp| {
+            write_and_commit_markdown(vault, vp, "alpha.md", "# Alpha\n");
+            git_command()
+                .args(["mv", "alpha.md", relative_path])
+                .current_dir(vault)
+                .output()
+                .unwrap();
+        });
+        assert_eq!(file.added_lines, Some(0));
+        assert_eq!(file.deleted_lines, Some(0));
     }
 
     #[test]

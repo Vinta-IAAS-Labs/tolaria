@@ -1,341 +1,544 @@
-import { useCallback, memo } from 'react'
-import type { VaultEntry, FolderNode, SidebarSelection, ViewFile } from '../types'
+import type { DragEndEvent, useSensors } from "@dnd-kit/core";
+import { memo } from "react";
+import type { AppLocale } from "../lib/i18n";
+import { viewIdentityKey } from "../utils/viewIdentity";
+import { FolderTree } from "./FolderTree";
+import { PhoneNavigationBar } from "./phone/PhoneNavigationBar";
+import { usePhoneSidebarSelection } from "./phone/usePhoneSidebarSelection";
+import { SidebarPinnedViewSlot } from "./SidebarPinnedViewSlot";
+import { SidebarInteractionOverlays } from "./sidebar/SidebarInteractionOverlays";
 import {
-  KeyboardSensor, PointerSensor, useSensor, useSensors, type DragEndEvent,
-} from '@dnd-kit/core'
-import { sortableKeyboardCoordinates } from '@dnd-kit/sortable'
-import { FolderTree } from './FolderTree'
+	SidebarCreatableLoadingSection,
+	SidebarFavoritesLoadingSection,
+	SidebarTypesLoadingSection,
+} from "./sidebar/SidebarLoadingSections";
 import {
-  computeReorder,
-  useEntryCounts,
-  useSidebarCollapsed,
-  useSidebarSections,
-} from './sidebar/sidebarHooks'
-import {
-  ContextMenuOverlay,
-  CustomizeOverlay,
-  FavoritesSection,
-  type SidebarSectionProps,
-  SidebarTitleBar,
-  SidebarTopNav,
-  TypesSection,
-  ViewsSection,
-} from './sidebar/SidebarSections'
-import { useSidebarTypeInteractions } from './sidebar/useSidebarTypeInteractions'
-import type { AppLocale } from '../lib/i18n'
-import type { FolderFileActions } from '../hooks/useFileActions'
+	FavoritesSection,
+	type SidebarSectionProps,
+	SidebarTitleBar,
+	SidebarTopNav,
+	TypesSection,
+	ViewsSection,
+} from "./sidebar/SidebarSections";
+import type {
+	useSidebarCollapsed,
+	useSidebarSections,
+} from "./sidebar/sidebarHooks";
+import type { SidebarProps } from "./sidebar/sidebarTypes";
+import { useSidebarRuntime } from "./sidebar/useSidebarRuntime";
+import type { useSidebarTypeInteractions } from "./sidebar/useSidebarTypeInteractions";
 
-interface SidebarProps {
-  entries: VaultEntry[]
-  selection: SidebarSelection
-  onSelect: (selection: SidebarSelection) => void
-  onSelectNote?: (entry: VaultEntry) => void
-  onCreateType?: (type: string) => void
-  onCreateNewType?: () => void
-  onCustomizeType?: (typeName: string, icon: string, color: string) => void
-  onUpdateTypeTemplate?: (typeName: string, template: string) => void
-  onReorderSections?: (orderedTypes: { typeName: string; order: number }[]) => void
-  onRenameSection?: (typeName: string, label: string) => void
-  onToggleTypeVisibility?: (typeName: string) => void
-  onSelectFavorite?: (entry: VaultEntry) => void
-  onReorderFavorites?: (orderedPaths: string[]) => void
-  views?: ViewFile[]
-  onCreateView?: () => void
-  onEditView?: (filename: string) => void
-  onDeleteView?: (filename: string) => void
-  folders?: FolderNode[]
-  onCreateFolder?: (name: string) => Promise<boolean> | boolean
-  onRenameFolder?: (folderPath: string, nextName: string) => Promise<boolean> | boolean
-  onDeleteFolder?: (folderPath: string) => void
-  folderFileActions?: FolderFileActions
-  renamingFolderPath?: string | null
-  onStartRenameFolder?: (folderPath: string) => void
-  onCancelRenameFolder?: () => void
-  showInbox?: boolean
-  inboxCount?: number
-  locale?: AppLocale
-  onCollapse?: () => void
+interface SidebarNavigationProps
+	extends Pick<
+		SidebarProps,
+		| "entries"
+		| "selection"
+		| "onSelect"
+		| "onSelectFavorite"
+		| "onReorderFavorites"
+		| "views"
+		| "pinnedView"
+		| "isPinnedView"
+		| "onUnpinView"
+		| "onCreateView"
+		| "onEditView"
+		| "onDeleteView"
+		| "onUpdateViewDefinition"
+		| "onReorderViews"
+		| "onPinView"
+		| "folders"
+		| "onCreateFolder"
+		| "onRenameFolder"
+		| "onDeleteFolder"
+		| "folderFileActions"
+		| "renamingFolderPath"
+		| "onStartRenameFolder"
+		| "onCancelRenameFolder"
+		| "onCanDropNoteOnFolder"
+		| "onMoveNoteToFolder"
+		| "vaultRootPath"
+		| "workspaceOrder"
+		| "showInbox"
+		| "inboxCount"
+		| "onCreateNewType"
+		| "locale"
+		| "loading"
+	> {
+	activeCount: number;
+	archivedCount: number;
+	groupCollapsed: ReturnType<typeof useSidebarCollapsed>["collapsed"];
+	toggleGroup: ReturnType<typeof useSidebarCollapsed>["toggle"];
+	visibleSections: ReturnType<typeof useSidebarSections>["visibleSections"];
+	allSectionGroups: ReturnType<typeof useSidebarSections>["allSectionGroups"];
+	sectionIds: string[];
+	sensors: ReturnType<typeof useSensors>;
+	handleDragEnd: (event: DragEndEvent) => void;
+	sectionProps: SidebarSectionProps;
+	typeInteractions: ReturnType<typeof useSidebarTypeInteractions>;
+	isSectionVisible: (type: string) => boolean;
+	toggleVisibility: (type: string, typeEntryPath?: string) => void;
 }
 
-interface SidebarNavigationProps extends Pick<
-  SidebarProps,
-  | 'entries'
-  | 'selection'
-  | 'onSelect'
-  | 'onSelectFavorite'
-  | 'onReorderFavorites'
-  | 'views'
-  | 'onCreateView'
-  | 'onEditView'
-  | 'onDeleteView'
-  | 'folders'
-  | 'onCreateFolder'
-  | 'onRenameFolder'
-  | 'onDeleteFolder'
-  | 'folderFileActions'
-  | 'renamingFolderPath'
-  | 'onStartRenameFolder'
-  | 'onCancelRenameFolder'
-  | 'showInbox'
-  | 'inboxCount'
-  | 'onCreateNewType'
-  | 'locale'
-> {
-  activeCount: number
-  archivedCount: number
-  groupCollapsed: ReturnType<typeof useSidebarCollapsed>['collapsed']
-  toggleGroup: ReturnType<typeof useSidebarCollapsed>['toggle']
-  visibleSections: ReturnType<typeof useSidebarSections>['visibleSections']
-  allSectionGroups: ReturnType<typeof useSidebarSections>['allSectionGroups']
-  sectionIds: string[]
-  sensors: ReturnType<typeof useSensors>
-  handleDragEnd: (event: DragEndEvent) => void
-  sectionProps: SidebarSectionProps
-  typeInteractions: ReturnType<typeof useSidebarTypeInteractions>
-  isSectionVisible: (type: string) => boolean
-  toggleVisibility: (type: string) => void
+type SidebarFavoritesNavigationProps = Pick<
+	SidebarNavigationProps,
+	| "loading"
+	| "entries"
+	| "selection"
+	| "onSelect"
+	| "onSelectFavorite"
+	| "onReorderFavorites"
+	| "groupCollapsed"
+	| "toggleGroup"
+	| "locale"
+>;
+
+type SidebarViewsNavigationProps = Pick<
+	SidebarNavigationProps,
+	| "loading"
+	| "views"
+	| "selection"
+	| "onSelect"
+	| "onCreateView"
+	| "onEditView"
+	| "onDeleteView"
+	| "onUpdateViewDefinition"
+	| "onReorderViews"
+	| "onPinView"
+	| "groupCollapsed"
+	| "toggleGroup"
+	| "sensors"
+	| "entries"
+	| "locale"
+>;
+
+type SidebarTypesNavigationProps = Pick<
+	SidebarNavigationProps,
+	| "loading"
+	| "entries"
+	| "visibleSections"
+	| "allSectionGroups"
+	| "sectionIds"
+	| "sensors"
+	| "handleDragEnd"
+	| "sectionProps"
+	| "groupCollapsed"
+	| "toggleGroup"
+	| "typeInteractions"
+	| "isSectionVisible"
+	| "toggleVisibility"
+	| "onCreateNewType"
+	| "workspaceOrder"
+	| "locale"
+>;
+
+type SidebarFoldersNavigationProps = Pick<
+	SidebarNavigationProps,
+	| "loading"
+	| "folders"
+	| "selection"
+	| "onSelect"
+	| "onCreateFolder"
+	| "onRenameFolder"
+	| "onDeleteFolder"
+	| "folderFileActions"
+	| "renamingFolderPath"
+	| "onStartRenameFolder"
+	| "onCancelRenameFolder"
+	| "onCanDropNoteOnFolder"
+	| "onMoveNoteToFolder"
+	| "vaultRootPath"
+	| "groupCollapsed"
+	| "toggleGroup"
+	| "locale"
+>;
+
+function SidebarFavoritesNavigation(options: SidebarFavoritesNavigationProps) {
+	const {
+		loading,
+		entries,
+		selection,
+		onSelect,
+		onSelectFavorite,
+		onReorderFavorites,
+		groupCollapsed,
+		toggleGroup,
+		locale,
+	} = options;
+	if (loading) {
+		return (
+			<SidebarFavoritesLoadingSection
+				collapsed={groupCollapsed.favorites}
+				locale={locale}
+				onToggle={() => toggleGroup("favorites")}
+			/>
+		);
+	}
+
+	return (
+		<div className="border-b border-border">
+			<FavoritesSection
+				entries={entries}
+				selection={selection}
+				onSelect={onSelect}
+				onSelectNote={onSelectFavorite}
+				onReorder={onReorderFavorites}
+				collapsed={groupCollapsed.favorites}
+				locale={locale}
+				onToggle={() => toggleGroup("favorites")}
+			/>
+		</div>
+	);
 }
 
-function SidebarNavigation({
-  entries,
-  selection,
-  onSelect,
-  onSelectFavorite,
-  onReorderFavorites,
-  views = [],
-  onCreateView,
-  onEditView,
-  onDeleteView,
-  folders = [],
-  onCreateFolder,
-  onRenameFolder,
-  onDeleteFolder,
-  folderFileActions,
-  renamingFolderPath,
-  onStartRenameFolder,
-  onCancelRenameFolder,
-  showInbox = true,
-  inboxCount = 0,
-  locale = 'en',
-  onCreateNewType,
-  activeCount,
-  archivedCount,
-  groupCollapsed,
-  toggleGroup,
-  visibleSections,
-  allSectionGroups,
-  sectionIds,
-  sensors,
-  handleDragEnd,
-  sectionProps,
-  typeInteractions,
-  isSectionVisible,
-  toggleVisibility,
-}: SidebarNavigationProps) {
-  const hasFavorites = entries.some((entry) => entry.favorite && !entry.archived)
-  const hasViews = views.length > 0 || !!onCreateView
+function SidebarViewsNavigation(options: SidebarViewsNavigationProps) {
+	const {
+		loading,
+		views,
+		selection,
+		onSelect,
+		onCreateView,
+		onEditView,
+		onDeleteView,
+		onUpdateViewDefinition,
+		onReorderViews,
+		onPinView,
+		groupCollapsed,
+		toggleGroup,
+		sensors,
+		entries,
+		locale,
+	} = options;
+	const handlePinView = (filename: string, rootPath?: string) => {
+		onPinView?.(filename, rootPath);
+		if (selection.kind === "filter" && selection.filter === "all") {
+			onSelect({ kind: "view", filename, rootPath });
+		}
+	};
+	if (loading) {
+		return (
+			<SidebarCreatableLoadingSection
+				collapsed={groupCollapsed.views}
+				kind="views"
+				locale={locale}
+				onCreate={onCreateView}
+				onToggle={() => toggleGroup("views")}
+			/>
+		);
+	}
 
-  return (
-    <nav className="flex-1 overflow-y-auto">
-      <SidebarTopNav
-        selection={selection}
-        onSelect={onSelect}
-        showInbox={showInbox}
-        inboxCount={inboxCount}
-        activeCount={activeCount}
-        archivedCount={archivedCount}
-        locale={locale}
-      />
-      {hasFavorites && (
-        <div className="border-b border-border">
-          <FavoritesSection
-            entries={entries}
-            selection={selection}
-            onSelect={onSelect}
-            onSelectNote={onSelectFavorite}
-            onReorder={onReorderFavorites}
-            collapsed={groupCollapsed.favorites}
-            locale={locale}
-            onToggle={() => toggleGroup('favorites')}
-          />
-        </div>
-      )}
-      {hasViews && (
-        <ViewsSection
-          views={views}
-          selection={selection}
-          onSelect={onSelect}
-          collapsed={groupCollapsed.views}
-          onToggle={() => toggleGroup('views')}
-          onCreateView={onCreateView}
-          onEditView={onEditView}
-          onDeleteView={onDeleteView}
-          entries={entries}
-          locale={locale}
-        />
-      )}
-      <TypesSection
-        visibleSections={visibleSections}
-        allSectionGroups={allSectionGroups}
-        sectionIds={sectionIds}
-        sensors={sensors}
-        handleDragEnd={handleDragEnd}
-        sectionProps={sectionProps}
-        collapsed={groupCollapsed.sections}
-        onToggle={() => toggleGroup('sections')}
-        showCustomize={typeInteractions.showCustomize}
-        setShowCustomize={typeInteractions.setShowCustomize}
-        isSectionVisible={isSectionVisible}
-        toggleVisibility={toggleVisibility}
-        onCreateNewType={onCreateNewType}
-        customizeRef={typeInteractions.customizeRef}
-        locale={locale}
-      />
-      <FolderTree
-        folders={folders}
-        selection={selection}
-        onSelect={onSelect}
-        onCreateFolder={onCreateFolder}
-        onRenameFolder={onRenameFolder}
-        onDeleteFolder={onDeleteFolder}
-        folderFileActions={folderFileActions}
-        renamingFolderPath={renamingFolderPath}
-        onStartRenameFolder={onStartRenameFolder}
-        onCancelRenameFolder={onCancelRenameFolder}
-        collapsed={groupCollapsed.folders}
-        locale={locale}
-        onToggle={() => toggleGroup('folders')}
-      />
-    </nav>
-  )
+	return (
+		<ViewsSection
+			views={views ?? []}
+			selection={selection}
+			onSelect={onSelect}
+			collapsed={groupCollapsed.views}
+			onToggle={() => toggleGroup("views")}
+			onCreateView={onCreateView}
+			onEditView={onEditView}
+			onDeleteView={onDeleteView}
+			onUpdateViewDefinition={onUpdateViewDefinition}
+			onReorderViews={onReorderViews}
+			onPinView={handlePinView}
+			sensors={sensors}
+			entries={entries}
+			locale={locale}
+		/>
+	);
 }
 
-function useSidebarDndSensors() {
-  return useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
-    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
-  )
+function SidebarTypesNavigation(options: SidebarTypesNavigationProps) {
+	const {
+		loading,
+		visibleSections,
+		allSectionGroups,
+		sectionIds,
+		sensors,
+		handleDragEnd,
+		sectionProps,
+		groupCollapsed,
+		toggleGroup,
+		typeInteractions,
+		isSectionVisible,
+		toggleVisibility,
+		onCreateNewType,
+		workspaceOrder,
+		locale,
+	} = options;
+	if (loading) {
+		return (
+			<SidebarTypesLoadingSection
+				collapsed={groupCollapsed.sections}
+				locale={locale}
+				onCreateNewType={onCreateNewType}
+				onToggle={() => toggleGroup("sections")}
+			/>
+		);
+	}
+
+	return (
+		<TypesSection
+			entries={sectionProps.entries}
+			visibleSections={visibleSections}
+			allSectionGroups={allSectionGroups}
+			sectionIds={sectionIds}
+			sensors={sensors}
+			handleDragEnd={handleDragEnd}
+			sectionProps={sectionProps}
+			collapsed={groupCollapsed.sections}
+			onToggle={() => toggleGroup("sections")}
+			showCustomize={typeInteractions.showCustomize}
+			setShowCustomize={typeInteractions.setShowCustomize}
+			isSectionVisible={isSectionVisible}
+			toggleVisibility={toggleVisibility}
+			onCreateNewType={onCreateNewType}
+			customizeRef={typeInteractions.customizeRef}
+			workspaceOrder={workspaceOrder}
+			locale={locale}
+		/>
+	);
 }
 
-export const Sidebar = memo(function Sidebar({
-  entries,
-  selection,
-  onSelect,
-  onCustomizeType,
-  onUpdateTypeTemplate,
-  onReorderSections,
-  onRenameSection,
-  onToggleTypeVisibility,
-  onSelectFavorite,
-  onReorderFavorites,
-  views = [],
-  onCreateView,
-  onEditView,
-  onDeleteView,
-  folders = [],
-  onCreateFolder,
-  onRenameFolder,
-  onDeleteFolder,
-  folderFileActions,
-  renamingFolderPath,
-  onStartRenameFolder,
-  onCancelRenameFolder,
-  showInbox = true,
-  inboxCount = 0,
-  locale = 'en',
-  onCollapse,
-  onCreateNewType,
-}: SidebarProps) {
-  const { typeEntryMap, allSectionGroups, visibleSections, sectionIds } = useSidebarSections(entries)
-  const { activeCount, archivedCount } = useEntryCounts(entries)
-  const { collapsed: groupCollapsed, toggle: toggleGroup } = useSidebarCollapsed()
-  const typeInteractions = useSidebarTypeInteractions({
-    allSectionGroups,
-    typeEntryMap,
-    onCustomizeType,
-    onUpdateTypeTemplate,
-    onRenameSection,
-  })
+function SidebarFoldersNavigation(options: SidebarFoldersNavigationProps) {
+	const {
+		loading,
+		folders = [],
+		selection,
+		onSelect,
+		onCreateFolder,
+		onRenameFolder,
+		onDeleteFolder,
+		folderFileActions,
+		renamingFolderPath,
+		onStartRenameFolder,
+		onCancelRenameFolder,
+		onCanDropNoteOnFolder,
+		onMoveNoteToFolder,
+		vaultRootPath,
+		groupCollapsed,
+		toggleGroup,
+		locale,
+	} = options;
+	if (loading) {
+		return (
+			<SidebarFoldersLoading
+				collapsed={groupCollapsed.folders}
+				locale={locale}
+				onToggle={() => toggleGroup("folders")}
+			/>
+		);
+	}
 
-  const isSectionVisible = useCallback((type: string) => typeEntryMap[type]?.visible !== false, [typeEntryMap])
-  const toggleVisibility = useCallback((type: string) => onToggleTypeVisibility?.(type), [onToggleTypeVisibility])
+	return (
+		<FolderTree
+			folders={folders}
+			selection={selection}
+			onSelect={onSelect}
+			onCreateFolder={onCreateFolder}
+			onRenameFolder={onRenameFolder}
+			onDeleteFolder={onDeleteFolder}
+			folderFileActions={folderFileActions}
+			renamingFolderPath={renamingFolderPath}
+			onStartRenameFolder={onStartRenameFolder}
+			onCancelRenameFolder={onCancelRenameFolder}
+			onCanDropNote={onCanDropNoteOnFolder}
+			onMoveNoteToFolder={onMoveNoteToFolder}
+			collapsed={groupCollapsed.folders}
+			locale={locale}
+			onToggle={() => toggleGroup("folders")}
+			vaultRootPath={vaultRootPath}
+		/>
+	);
+}
 
-  const sensors = useSidebarDndSensors()
+function SidebarFoldersLoading({
+	collapsed,
+	locale,
+	onToggle,
+}: {
+	collapsed: boolean;
+	locale?: AppLocale;
+	onToggle: () => void;
+}) {
+	return (
+		<SidebarCreatableLoadingSection
+			collapsed={collapsed}
+			kind="folders"
+			locale={locale}
+			onToggle={onToggle}
+		/>
+	);
+}
 
-  const handleDragEnd = useCallback((event: DragEndEvent) => {
-    const { active, over } = event
-    if (!over || active.id === over.id) return
-    const reordered = computeReorder(sectionIds, active.id as string, over.id as string)
-    if (reordered) onReorderSections?.(reordered.map((typeName, order) => ({ typeName, order })))
-  }, [sectionIds, onReorderSections])
+function SidebarTopNavigation(props: SidebarNavigationProps) {
+	const {
+		showInbox = true,
+		inboxCount = 0,
+		locale = "en",
+		loading = false,
+	} = props;
+	return (
+		<>
+			<SidebarTopNav
+				selection={props.selection}
+				onSelect={props.onSelect}
+				showInbox={showInbox}
+				inboxCount={inboxCount}
+				activeCount={props.activeCount}
+				archivedCount={props.archivedCount}
+				locale={locale}
+				loading={loading}
+				hideEmpty={props.isPinnedView}
+				hideAllNotes={!!props.pinnedView}
+			/>
+			{(props.loading ||
+				props.entries.some((entry) => entry.favorite && !entry.archived)) && (
+				<SidebarFavoritesNavigation
+					loading={props.loading}
+					entries={props.entries}
+					selection={props.selection}
+					onSelect={props.onSelect}
+					onSelectFavorite={props.onSelectFavorite}
+					onReorderFavorites={props.onReorderFavorites}
+					groupCollapsed={props.groupCollapsed}
+					toggleGroup={props.toggleGroup}
+					locale={props.locale}
+				/>
+			)}
+		</>
+	);
+}
 
-  const sectionProps: SidebarSectionProps = {
-    entries,
-    selection,
-    locale,
-    onSelect,
-    onContextMenu: typeInteractions.handleContextMenu,
-    renamingType: typeInteractions.renamingType,
-    renameInitialValue: typeInteractions.renameInitialValue,
-    onRenameSubmit: typeInteractions.handleRenameSubmit,
-    onRenameCancel: typeInteractions.cancelRename,
-  }
+function SidebarViewAndTypeNavigation(props: SidebarNavigationProps) {
+	const views = props.views ?? [];
+	const hasViews = props.loading || views.length > 0 || !!props.onCreateView;
 
-  return (
-    <aside className="flex h-full flex-col overflow-hidden border-r border-[var(--sidebar-border)] bg-sidebar text-sidebar-foreground">
-      <SidebarTitleBar locale={locale} onCollapse={onCollapse} />
-      <SidebarNavigation
-        entries={entries}
-        selection={selection}
-        onSelect={onSelect}
-        onSelectFavorite={onSelectFavorite}
-        onReorderFavorites={onReorderFavorites}
-        views={views}
-        onCreateView={onCreateView}
-        onEditView={onEditView}
-        onDeleteView={onDeleteView}
-        folders={folders}
-        onCreateFolder={onCreateFolder}
-        onRenameFolder={onRenameFolder}
-        onDeleteFolder={onDeleteFolder}
-        folderFileActions={folderFileActions}
-        renamingFolderPath={renamingFolderPath}
-        onStartRenameFolder={onStartRenameFolder}
-        onCancelRenameFolder={onCancelRenameFolder}
-        showInbox={showInbox}
-        inboxCount={inboxCount}
-        locale={locale}
-        onCreateNewType={onCreateNewType}
-        activeCount={activeCount}
-        archivedCount={archivedCount}
-        groupCollapsed={groupCollapsed}
-        toggleGroup={toggleGroup}
-        visibleSections={visibleSections}
-        allSectionGroups={allSectionGroups}
-        sectionIds={sectionIds}
-        sensors={sensors}
-        handleDragEnd={handleDragEnd}
-        sectionProps={sectionProps}
-        typeInteractions={typeInteractions}
-        isSectionVisible={isSectionVisible}
-        toggleVisibility={toggleVisibility}
-      />
-      <ContextMenuOverlay
-        pos={typeInteractions.contextMenuPos}
-        type={typeInteractions.contextMenuType}
-        innerRef={typeInteractions.contextMenuRef}
-        onOpenCustomize={typeInteractions.openCustomizeTarget}
-        onStartRename={typeInteractions.handleStartRename}
-        locale={locale}
-      />
-      <CustomizeOverlay
-        target={typeInteractions.customizeTarget}
-        typeEntryMap={typeEntryMap}
-        innerRef={typeInteractions.popoverRef}
-        onCustomize={typeInteractions.handleCustomize}
-        onChangeTemplate={typeInteractions.handleChangeTemplate}
-        onClose={typeInteractions.closeCustomizeTarget}
-      />
-    </aside>
-  )
-})
+	return (
+		<>
+			{hasViews && (
+				<SidebarViewsNavigation
+					loading={props.loading}
+					views={views.filter(
+						(view) =>
+							viewIdentityKey(view) !==
+							(props.pinnedView ? viewIdentityKey(props.pinnedView) : null),
+					)}
+					selection={props.selection}
+					onSelect={props.onSelect}
+					onCreateView={props.onCreateView}
+					onEditView={props.onEditView}
+					onDeleteView={props.onDeleteView}
+					onUpdateViewDefinition={props.onUpdateViewDefinition}
+					onReorderViews={props.onReorderViews}
+					onPinView={props.onPinView}
+					groupCollapsed={props.groupCollapsed}
+					toggleGroup={props.toggleGroup}
+					sensors={props.sensors}
+					entries={props.entries}
+					locale={props.locale}
+				/>
+			)}
+			<SidebarTypesNavigation
+				loading={props.loading}
+				entries={props.entries}
+				visibleSections={props.visibleSections}
+				allSectionGroups={props.allSectionGroups}
+				sectionIds={props.sectionIds}
+				sensors={props.sensors}
+				handleDragEnd={props.handleDragEnd}
+				sectionProps={props.sectionProps}
+				groupCollapsed={props.groupCollapsed}
+				toggleGroup={props.toggleGroup}
+				typeInteractions={props.typeInteractions}
+				isSectionVisible={props.isSectionVisible}
+				toggleVisibility={props.toggleVisibility}
+				onCreateNewType={props.onCreateNewType}
+				workspaceOrder={props.workspaceOrder}
+				locale={props.locale}
+			/>
+		</>
+	);
+}
+
+function SidebarNavigation(props: SidebarNavigationProps) {
+	return (
+		<nav
+			className="flex-1 overflow-y-auto"
+			onScroll={({ currentTarget }) =>
+				currentTarget.toggleAttribute(
+					"data-scrolled",
+					currentTarget.scrollTop > 0,
+				)
+			}
+		>
+			<SidebarTopNavigation {...props} />
+			<SidebarViewAndTypeNavigation {...props} />
+			<SidebarFoldersNavigation
+				loading={props.loading}
+				folders={props.folders ?? []}
+				selection={props.selection}
+				onSelect={props.onSelect}
+				onCreateFolder={props.onCreateFolder}
+				onRenameFolder={props.onRenameFolder}
+				onDeleteFolder={props.onDeleteFolder}
+				folderFileActions={props.folderFileActions}
+				renamingFolderPath={props.renamingFolderPath}
+				onStartRenameFolder={props.onStartRenameFolder}
+				onCancelRenameFolder={props.onCancelRenameFolder}
+				onCanDropNoteOnFolder={props.onCanDropNoteOnFolder}
+				onMoveNoteToFolder={props.onMoveNoteToFolder}
+				vaultRootPath={props.vaultRootPath}
+				groupCollapsed={props.groupCollapsed}
+				toggleGroup={props.toggleGroup}
+				locale={props.locale}
+			/>
+		</nav>
+	);
+}
+
+interface SidebarRuntimeNavigationProps {
+	props: SidebarProps;
+	runtime: ReturnType<typeof useSidebarRuntime>;
+}
+
+function SidebarRuntimeNavigation({
+	props,
+	runtime,
+}: SidebarRuntimeNavigationProps) {
+	return <SidebarNavigation {...props} {...runtime} />;
+}
+
+export const Sidebar = memo(function Sidebar(props: SidebarProps) {
+	const locale = props.locale ?? "en";
+	const phoneSelection = usePhoneSidebarSelection(props);
+	const navigationProps = { ...props, ...phoneSelection };
+	const runtime = useSidebarRuntime(navigationProps);
+
+	return (
+		<aside className="relative flex h-full flex-col overflow-hidden border-r border-[var(--sidebar-border)] bg-sidebar text-sidebar-foreground">
+			<PhoneNavigationBar locale={locale} placement="navigation" />
+			<div className="sidebar-heading shrink-0">
+				<SidebarTitleBar
+					locale={locale}
+					onCollapse={props.onCollapse}
+					onGoBack={props.onGoBack}
+					onGoForward={props.onGoForward}
+					canGoBack={props.canGoBack}
+					canGoForward={props.canGoForward}
+				/>
+				{props.workspaceHeader}
+			</div>
+			{props.pinnedView && (
+				<SidebarPinnedViewSlot
+					view={props.pinnedView}
+					locale={locale}
+					selection={props.selection}
+					onSelect={props.onSelect}
+					onUnpin={props.onUnpinView}
+				/>
+			)}
+			<SidebarRuntimeNavigation props={navigationProps} runtime={runtime} />
+			{props.utilities}
+			<SidebarInteractionOverlays locale={locale} runtime={runtime} />
+		</aside>
+	);
+});

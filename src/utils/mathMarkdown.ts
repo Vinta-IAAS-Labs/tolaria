@@ -1,4 +1,9 @@
 import katex from 'katex'
+import {
+  serializeBlockNoteMarkdown,
+  type DirectMarkdownCapableSerializer,
+} from './blockNoteDirectMarkdown'
+import { isAsciiDigit, isAsciiLetter, isValidInlineLatex } from './mathInlineHeuristics'
 
 export const MATH_INLINE_TYPE = 'mathInline'
 export const MATH_BLOCK_TYPE = 'mathBlock'
@@ -19,15 +24,34 @@ interface InlineItem {
 
 interface BlockLike {
   type?: string
-  content?: InlineItem[]
+  content?: BlockContent
   props?: Record<string, string>
   children?: BlockLike[]
   [key: string]: unknown
 }
 
-interface MarkdownSerializer {
-  blocksToMarkdownLossy: (blocks: unknown[]) => string
+type BlockContent = InlineItem[] | TableContentLike | unknown
+
+interface TableContentLike {
+  type?: string
+  rows?: TableRowLike[]
+  [key: string]: unknown
 }
+
+interface TableRowLike {
+  cells?: TableCellValue[]
+  [key: string]: unknown
+}
+
+interface TableCellLike {
+  content?: InlineItem[]
+  [key: string]: unknown
+}
+
+type TableCellValue = TableCellLike | string
+type InlineContentTransform = (content: InlineItem[]) => InlineItem[]
+
+type MarkdownSerializer = DirectMarkdownCapableSerializer
 
 interface LatexPayload {
   latex: string
@@ -77,10 +101,18 @@ interface MathRenderRequest extends LatexPayload {
 }
 
 function encodeLatex({ latex }: LatexPayload): string {
-  return encodeURIComponent(latex)
+  return Array.from(latex, (char) => char.codePointAt(0)?.toString(16) ?? '').join('-')
 }
 
 function decodeLatex({ encoded }: EncodedPayload): string {
+  if (/^[0-9a-f-]+$/iu.test(encoded)) {
+    try {
+      return encoded.split('-').map((part) => String.fromCodePoint(Number.parseInt(part, 16))).join('')
+    } catch {
+      return encoded
+    }
+  }
+
   try {
     return decodeURIComponent(encoded)
   } catch {
@@ -99,7 +131,7 @@ function readMathToken({ text, prefix }: TokenReadRequest): string | null {
 
 function isEscaped({ text, index }: TextPosition): boolean {
   let slashCount = 0
-  for (let i = index - 1; i >= 0 && text[i] === '\\'; i--) {
+  for (let i = index - 1; i >= 0 && text.charAt(i) === '\\'; i--) {
     slashCount++
   }
   return slashCount % 2 === 1
@@ -111,7 +143,7 @@ function isCodeFence({ text: line }: { text: string }): boolean {
 }
 
 function isSingleDollar({ text, index }: TextPosition): boolean {
-  return text[index] === '$' && text[index + 1] !== '$'
+  return text.charAt(index) === '$' && text.charAt(index - 1) !== '$' && text.charAt(index + 1) !== '$'
 }
 
 function isInlineMathEnd(position: TextPosition): boolean {
@@ -127,15 +159,12 @@ function findInlineMathEnd({ text, index: start }: TextPosition): number {
   return -1
 }
 
-function isValidInlineLatex({ latex }: LatexPayload): boolean {
-  return Boolean(latex.trim()) && !/^\s|\s$/.test(latex)
-}
-
 function readInlineMath({ text, index }: TextPosition): InlineMathMatch | null {
   if (!isSingleDollar({ text, index }) || isEscaped({ text, index })) return null
 
   const end = findInlineMathEnd({ text, index })
   if (end === -1) return null
+  if (isAsciiLetter(text.charAt(end + 1)) || isAsciiDigit(text.charAt(end + 1))) return null
 
   const latex = text.slice(index + 1, end)
   return isValidInlineLatex({ latex }) ? { latex, end } : null
@@ -147,7 +176,7 @@ function isCompletedInlineMathEnd({ text, index }: TextPosition): boolean {
 
 function findCompletedInlineMathStart({ text, index: end }: TextPosition): number {
   for (let i = end - 1; i >= 0; i--) {
-    if (isInlineMathEnd({ text, index: i }) && text[i - 1] !== '$') {
+    if (isInlineMathEnd({ text, index: i }) && text.charAt(i - 1) !== '$') {
       return i
     }
   }
@@ -171,7 +200,7 @@ function replaceInlineMath({ line }: MarkdownLine): string {
   let inCodeSpan = false
 
   while (index < line.length) {
-    const char = line[index]
+    const char = line.charAt(index)
     if (char === '`') {
       inCodeSpan = !inCodeSpan
       result += char
@@ -194,21 +223,24 @@ function replaceInlineMath({ line }: MarkdownLine): string {
 
 function readSingleLineDisplayMath({ line }: MarkdownLine): InlineMathMatch | null {
   const match = line.trim().match(/^\$\$(.+)\$\$$/)
-  const latex = match?.[1]?.trim()
+  const latex = match?.at(1)?.trim()
   return latex ? { latex, end: 0 } : null
 }
 
 function readMultilineDisplayMath({ lines, start }: MarkdownLines): InlineMathMatch | null {
-  if (lines[start].trim() !== '$$') return null
+  const startLine = lines.at(start)
+  if (startLine?.trim() !== '$$') return null
   const end = lines.findIndex((line, index) => index > start && line.trim() === '$$')
   return end === -1 ? null : { latex: lines.slice(start + 1, end).join('\n'), end }
 }
 
 function readDisplayMath({ lines, start }: MarkdownLines): InlineMathMatch | null {
-  const trimmed = lines[start].trim()
+  const line = lines.at(start)
+  if (line === undefined) return null
+  const trimmed = line.trim()
   const displayMath = trimmed === '$$'
     ? readMultilineDisplayMath({ lines, start })
-    : readSingleLineDisplayMath({ line: lines[start] })
+    : readSingleLineDisplayMath({ line })
   return displayMath && displayMath.end === 0
     ? { ...displayMath, end: start }
     : displayMath
@@ -220,7 +252,8 @@ export function preProcessMathMarkdown({ markdown }: MarkdownSource): string {
   let inFence = false
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
+    const line = lines.at(i)
+    if (line === undefined) continue
     if (isCodeFence({ text: line })) {
       inFence = !inFence
       result.push(line)
@@ -268,22 +301,74 @@ function inlineMathPartToItem({ source, part, index }: { source: InlineItem; par
 }
 
 function restoreInlineMath(content: InlineItem[]): InlineItem[] {
-  return content.map((item) => {
+  let changed = false
+  const restored = content.map((item) => {
     if (item.type !== MATH_INLINE_TYPE || !item.props?.latex) return item
+    changed = true
     return { type: 'text', text: `$${item.props.latex}$` }
   })
+  return changed ? restored : content
+}
+
+function isTableContent(content: BlockContent): content is TableContentLike {
+  return Boolean(
+    content
+      && typeof content === 'object'
+      && !Array.isArray(content)
+      && (content as TableContentLike).type === 'tableContent'
+      && Array.isArray((content as TableContentLike).rows),
+  )
+}
+
+function transformTableCell(cell: TableCellValue, transform: InlineContentTransform): TableCellValue {
+  if (typeof cell === 'string' || !Array.isArray(cell.content)) return cell
+  const content = transform(cell.content)
+  return content === cell.content ? cell : { ...cell, content }
+}
+
+function transformTableContent(
+  content: TableContentLike,
+  transform: InlineContentTransform,
+): TableContentLike {
+  let changed = false
+  const rows = content.rows?.map((row) => {
+    let rowChanged = false
+    const cells = row.cells?.map((cell) => {
+      const nextCell = transformTableCell(cell, transform)
+      if (nextCell !== cell) rowChanged = true
+      return nextCell
+    })
+    if (!rowChanged) return row
+    changed = true
+    return { ...row, cells }
+  })
+
+  if (!changed) return content
+  return {
+    ...content,
+    rows,
+  }
+}
+
+function transformBlockContent(
+  content: BlockContent,
+  transform: InlineContentTransform,
+): BlockContent {
+  if (Array.isArray(content)) return transform(content)
+  if (isTableContent(content)) return transformTableContent(content, transform)
+  return content
 }
 
 function injectMathInBlock(block: BlockLike): BlockLike {
-  const content = Array.isArray(block.content) ? expandInlineMath(block.content) : block.content
-  const children = Array.isArray(block.children) ? block.children.map(injectMathInBlock) : block.children
-  const latex = readDisplayMathToken(content)
+  const content = transformBlockContent(block.content, expandInlineMath)
+  const children = transformChildBlocks(block.children, injectMathInBlock)
+  const latex = Array.isArray(content) ? readDisplayMathToken(content) : null
 
   if (latex !== null) {
     return buildMathBlock({ block, latex })
   }
 
-  return { ...block, content, children }
+  return content === block.content && children === block.children ? block : { ...block, content, children }
 }
 
 function readDisplayMathToken(content: InlineItem[] | undefined): string | null {
@@ -303,9 +388,23 @@ function buildMathBlock({ block, latex }: { block: BlockLike } & LatexPayload): 
 }
 
 function restoreInlineMathInBlock(block: BlockLike): BlockLike {
-  const content = Array.isArray(block.content) ? restoreInlineMath(block.content) : block.content
-  const children = Array.isArray(block.children) ? block.children.map(restoreInlineMathInBlock) : block.children
-  return { ...block, content, children }
+  const content = transformBlockContent(block.content, restoreInlineMath)
+  const children = transformChildBlocks(block.children, restoreInlineMathInBlock)
+  return content === block.content && children === block.children ? block : { ...block, content, children }
+}
+
+function transformChildBlocks(
+  children: BlockLike[] | undefined,
+  transform: (block: BlockLike) => BlockLike,
+): BlockLike[] | undefined {
+  if (!Array.isArray(children)) return children
+  let changed = false
+  const nextChildren = children.map((child) => {
+    const nextChild = transform(child)
+    if (nextChild !== child) changed = true
+    return nextChild
+  })
+  return changed ? nextChildren : children
 }
 
 function isMathBlock(block: BlockLike): boolean {
@@ -324,13 +423,19 @@ export function restoreMathInBlocks(blocks: unknown[]): unknown[] {
   return (blocks as BlockLike[]).map(restoreInlineMathInBlock)
 }
 
+// Math nodes go to the direct serializer as nodes so their LaTeX is never
+// Markdown-escaped; only the lossy fallback needs them flattened to text.
+export function serializeInlineMathAwareBlocks(editor: MarkdownSerializer, blocks: unknown[]): string {
+  return serializeBlockNoteMarkdown(editor, blocks, restoreMathInBlocks)
+}
+
 export function serializeMathAwareBlocks(editor: MarkdownSerializer, blocks: unknown[]): string {
   const chunks: string[] = []
   let pending: unknown[] = []
 
   const flushPending = () => {
     if (pending.length === 0) return
-    const markdown = editor.blocksToMarkdownLossy(restoreMathInBlocks(pending)).trimEnd()
+    const markdown = serializeInlineMathAwareBlocks(editor, pending).trimEnd()
     if (markdown) chunks.push(markdown)
     pending = []
   }
@@ -338,7 +443,7 @@ export function serializeMathAwareBlocks(editor: MarkdownSerializer, blocks: unk
   for (const block of blocks as BlockLike[]) {
     if (isMathBlock(block)) {
       flushPending()
-      chunks.push(displayMathMarkdown({ latex: block.props!.latex }))
+      chunks.push(displayMathMarkdown({ latex: block.props?.latex ?? '' }))
     } else {
       pending.push(block)
     }

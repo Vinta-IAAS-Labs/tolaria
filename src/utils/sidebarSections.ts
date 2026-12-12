@@ -41,7 +41,8 @@ function shouldIncludeTypeDefinition(name: string, entry: VaultEntry): boolean {
 }
 
 function resolveTypeEntry(type: string, typeEntryMap: Record<string, VaultEntry>): VaultEntry | undefined {
-  return typeEntryMap[type] ?? typeEntryMap[type.toLowerCase()]
+  return (Reflect.get(typeEntryMap, type) as VaultEntry | undefined)
+    ?? (Reflect.get(typeEntryMap, type.toLowerCase()) as VaultEntry | undefined)
 }
 
 function hasExplicitTypeDefinition(type: string, typeEntryMap: Record<string, VaultEntry>): boolean {
@@ -75,21 +76,22 @@ export function collectActiveTypes(entries: VaultEntry[]): Set<string> {
   const types = new Set<string>()
   for (const e of entries) {
     if (!shouldCollectActiveType(e)) continue
-    types.add(e.isA!)
+    const typeName = e.isA
+    if (typeName) types.add(typeName)
   }
   return types
 }
 
-function resolveLabel(type: string, typeEntry: VaultEntry | undefined, builtIn: SectionGroup | undefined): string {
-  return typeEntry?.sidebarLabel || builtIn?.label || pluralizeType(type)
-}
-
 /** Build a single SectionGroup for a type, using built-in metadata or Type entry for icon/label */
-export function buildSectionGroup(type: string, typeEntryMap: Record<string, VaultEntry>): SectionGroup {
+export function buildSectionGroup(
+  type: string,
+  typeEntryMap: Record<string, VaultEntry>,
+  pluralizeTypeLabel = true,
+): SectionGroup {
   const builtIn = BUILT_IN_TYPE_MAP.get(type)
-  const typeEntry = typeEntryMap[type]
+  const typeEntry = Reflect.get(typeEntryMap, type) as VaultEntry | undefined
   const customColor = typeEntry?.color ?? null
-  const label = resolveLabel(type, typeEntry, builtIn)
+  const label = resolveLabel(type, typeEntry, builtIn, pluralizeTypeLabel)
   const icon = resolveIcon(typeEntry?.icon ?? null)
   if (builtIn) {
     return { ...builtIn, label, Icon: typeEntry?.icon ? icon : builtIn.Icon, customColor }
@@ -97,27 +99,54 @@ export function buildSectionGroup(type: string, typeEntryMap: Record<string, Vau
   return { label, type, Icon: icon, customColor }
 }
 
-/** Build sections dynamically from vault entries and defined types — types with 0 notes still appear */
-export function buildDynamicSections(entries: VaultEntry[], typeEntryMap: Record<string, VaultEntry>): SectionGroup[] {
-  const activeTypes = new Map<string, string>()
-  for (const type of collectActiveTypes(entries)) {
-    addSectionType(activeTypes, type, typeEntryMap)
-  }
+function addActiveSectionTypes(
+  activeTypes: Map<string, string>,
+  entries: VaultEntry[],
+  typeEntryMap: Record<string, VaultEntry>,
+): void {
+  for (const type of collectActiveTypes(entries)) addSectionType(activeTypes, type, typeEntryMap)
+}
+
+function addDefinedSectionTypes(
+  activeTypes: Map<string, string>,
+  typeEntryMap: Record<string, VaultEntry>,
+): void {
   for (const [name, entry] of Object.entries(typeEntryMap)) {
-    if (!shouldIncludeTypeDefinition(name, entry)) continue
-    addSectionType(activeTypes, name, typeEntryMap)
+    if (shouldIncludeTypeDefinition(name, entry)) addSectionType(activeTypes, name, typeEntryMap)
   }
+}
+
+/** Build sections dynamically from vault entries and defined types — types with 0 notes still appear */
+export function buildDynamicSections(
+  entries: VaultEntry[],
+  typeEntryMap: Record<string, VaultEntry>,
+  pluralizeTypeLabels = true,
+): SectionGroup[] {
+  const activeTypes = new Map<string, string>()
+  addActiveSectionTypes(activeTypes, entries, typeEntryMap)
+  addDefinedSectionTypes(activeTypes, typeEntryMap)
   return Array.from(activeTypes.values())
     .filter((type) => shouldIncludeSectionType(type, typeEntryMap))
-    .map((type) => buildSectionGroup(type, typeEntryMap))
+    .map((type) => buildSectionGroup(type, typeEntryMap, pluralizeTypeLabels))
 }
 
 export function sortSections(groups: SectionGroup[], typeEntryMap: Record<string, VaultEntry>): SectionGroup[] {
   return [...groups].sort((a, b) => {
-    const orderA = typeEntryMap[a.type]?.order ?? Infinity
-    const orderB = typeEntryMap[b.type]?.order ?? Infinity
+    const orderA = (Reflect.get(typeEntryMap, a.type) as VaultEntry | undefined)?.order ?? Infinity
+    const orderB = (Reflect.get(typeEntryMap, b.type) as VaultEntry | undefined)?.order ?? Infinity
     return orderA !== orderB ? orderA - orderB : a.label.localeCompare(b.label)
   })
 }
 
 export { BUILT_IN_SECTION_GROUPS }
+
+function resolveLabel(
+  type: string,
+  typeEntry: VaultEntry | undefined,
+  builtIn: SectionGroup | undefined,
+  pluralizeTypeLabel: boolean,
+): string {
+  if (typeEntry?.sidebarLabel) return typeEntry.sidebarLabel
+  if (!pluralizeTypeLabel) return type
+  return builtIn?.label || pluralizeType(type)
+}

@@ -1,7 +1,11 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { renderHook } from '@testing-library/react'
 import { useAppKeyboard } from './useAppKeyboard'
-import { resetAppCommandDispatchStateForTests } from './appCommandDispatcher'
+import {
+  APP_COMMAND_IDS,
+  executeAppCommand,
+  resetAppCommandDispatchStateForTests,
+} from './appCommandDispatcher'
 
 function fireKey(
   key: string,
@@ -36,6 +40,8 @@ function makeActions() {
     onSearch: vi.fn(),
     onCreateNote: vi.fn(),
     onSave: vi.fn(),
+    onUndo: vi.fn(),
+    onRedo: vi.fn(),
     onOpenSettings: vi.fn(),
     onDeleteNote: vi.fn(),
     onArchiveNote: vi.fn(),
@@ -44,6 +50,7 @@ function makeActions() {
     onZoomIn: vi.fn(),
     onZoomOut: vi.fn(),
     onZoomReset: vi.fn(),
+    onPastePlainText: vi.fn(),
     onGoBack: vi.fn(),
     onGoForward: vi.fn(),
     activeTabPathRef: { current: '/vault/test.md' } as React.MutableRefObject<string | null>,
@@ -177,6 +184,55 @@ describe('useAppKeyboard', () => {
     expect(actions.onArchiveNote).not.toHaveBeenCalled()
   })
 
+  it('Cmd+Z triggers app action undo outside text editing', () => {
+    const actions = makeActions()
+    renderHook(() => useAppKeyboard(actions))
+    fireKey('z', { metaKey: true, code: 'KeyZ' })
+    expect(actions.onUndo).toHaveBeenCalledTimes(1)
+  })
+
+  it('Cmd+Shift+Z triggers app action redo outside text editing', () => {
+    const actions = makeActions()
+    renderHook(() => useAppKeyboard(actions))
+    fireKey('z', { metaKey: true, shiftKey: true, code: 'KeyZ' })
+    expect(actions.onRedo).toHaveBeenCalledTimes(1)
+  })
+
+  it('Ctrl+Y triggers app action redo on non-mac platforms', () => {
+    setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
+    const actions = makeActions()
+    renderHook(() => useAppKeyboard(actions))
+    fireKey('y', { ctrlKey: true, code: 'KeyY' })
+    expect(actions.onRedo).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves text undo and redo to focused editors', () => {
+    const actions = makeActions()
+    renderHook(() => useAppKeyboard(actions))
+
+    withFocusedContentEditable((editable) => {
+      expect(fireKeyOnTarget(editable, 'z', { metaKey: true, code: 'KeyZ' }).defaultPrevented).toBe(false)
+      expect(fireKeyOnTarget(editable, 'z', { metaKey: true, shiftKey: true, code: 'KeyZ' }).defaultPrevented).toBe(false)
+      expect(actions.onUndo).not.toHaveBeenCalled()
+      expect(actions.onRedo).not.toHaveBeenCalled()
+    })
+  })
+
+  it('lets focused editor surfaces own undo even when app history is available', () => {
+    setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
+    const actions = { ...makeActions(), canUndo: true }
+    renderHook(() => useAppKeyboard(actions))
+
+    withFocusedEditorSurface((editable) => {
+      const undo = fireKeyOnTarget(editable, 'z', { ctrlKey: true, code: 'KeyZ' })
+
+      expect(undo.defaultPrevented).toBe(false)
+      expect(actions.onUndo).not.toHaveBeenCalled()
+      expect(executeAppCommand(APP_COMMAND_IDS.editUndo, actions, 'native-menu')).toBe(false)
+      expect(actions.onUndo).not.toHaveBeenCalled()
+    })
+  })
+
   it('Cmd+E uses the current multi-selection instead of the active note', () => {
     const actions = makeActions()
     const organizeSelected = vi.fn()
@@ -242,6 +298,17 @@ describe('useAppKeyboard', () => {
     expect(actions.onToggleFavorite).toHaveBeenCalledWith('/vault/test.md')
   })
 
+  it('uses active-layout letter shortcuts before physical key codes', () => {
+    const actions = makeActions()
+    actions.onToggleFavorite = vi.fn()
+    renderHook(() => useAppKeyboard(actions))
+
+    fireKey('e', { metaKey: true, code: 'KeyD' })
+
+    expect(actions.onToggleOrganized).toHaveBeenCalledWith('/vault/test.md')
+    expect(actions.onToggleFavorite).not.toHaveBeenCalled()
+  })
+
   it('Cmd+E still works when editor focus stops propagation', () => {
     const actions = makeActions()
     const onToggleOrganized = vi.fn()
@@ -291,11 +358,58 @@ describe('useAppKeyboard', () => {
     expect(actions.onCreateNote).not.toHaveBeenCalled()
   })
 
-  function withFocusedInput(fn: () => void) {
+  it('Cmd+Shift+V triggers plain-text paste in focused text editors', () => {
+    const actions = makeActions()
+    renderHook(() => useAppKeyboard(actions))
+    withFocusedContentEditable((editable) => {
+      const event = fireKeyOnTarget(editable, 'v', { metaKey: true, shiftKey: true, code: 'KeyV' })
+
+      expect(event.defaultPrevented).toBe(true)
+      expect(actions.onPastePlainText).toHaveBeenCalledOnce()
+    })
+  })
+
+  it('Cmd+Z and Cmd+Shift+Z run app history when text is not focused', () => {
+    const actions = makeActions()
+    renderHook(() => useAppKeyboard(actions))
+
+    fireKey('z', { metaKey: true, code: 'KeyZ' })
+    fireKey('z', { metaKey: true, shiftKey: true, code: 'KeyZ' })
+
+    expect(actions.onUndo).toHaveBeenCalledOnce()
+    expect(actions.onRedo).toHaveBeenCalledOnce()
+  })
+
+  it('Ctrl+Y runs redo on Windows-style platforms', () => {
+    setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
+    const actions = makeActions()
+    renderHook(() => useAppKeyboard(actions))
+
+    fireKey('y', { ctrlKey: true, code: 'KeyY' })
+
+    expect(actions.onRedo).toHaveBeenCalledOnce()
+  })
+
+  it('lets focused text inputs own undo and redo shortcuts', () => {
+    const actions = makeActions()
+    renderHook(() => useAppKeyboard(actions))
+
+    withFocusedInput((input) => {
+      const undo = fireKeyOnTarget(input, 'z', { metaKey: true, code: 'KeyZ' })
+      const redo = fireKeyOnTarget(input, 'z', { metaKey: true, shiftKey: true, code: 'KeyZ' })
+
+      expect(undo.defaultPrevented).toBe(false)
+      expect(redo.defaultPrevented).toBe(false)
+      expect(actions.onUndo).not.toHaveBeenCalled()
+      expect(actions.onRedo).not.toHaveBeenCalled()
+    })
+  })
+
+  function withFocusedInput(fn: (input: HTMLInputElement) => void) {
     const input = document.createElement('input')
     document.body.appendChild(input)
     input.focus()
-    try { fn() } finally { document.body.removeChild(input) }
+    try { fn(input) } finally { document.body.removeChild(input) }
   }
 
   function withFocusedContentEditable(fn: (editable: HTMLDivElement) => void) {
@@ -304,6 +418,18 @@ describe('useAppKeyboard', () => {
     document.body.appendChild(editable)
     editable.focus()
     try { fn(editable) } finally { document.body.removeChild(editable) }
+  }
+
+  function withFocusedEditorSurface(fn: (editable: HTMLDivElement) => void) {
+    const container = document.createElement('div')
+    container.className = 'editor__blocknote-container'
+    const editable = document.createElement('div')
+    editable.tabIndex = 0
+    editable.setAttribute('contenteditable', 'true')
+    container.appendChild(editable)
+    document.body.appendChild(container)
+    editable.focus()
+    try { fn(editable) } finally { document.body.removeChild(container) }
   }
 
   it('Cmd+Backspace does not delete note when text input is focused', () => {
@@ -320,6 +446,16 @@ describe('useAppKeyboard', () => {
     renderHook(() => useAppKeyboard(actions))
     withFocusedContentEditable((editable) => {
       fireKeyOnTarget(editable, 'Backspace', { metaKey: true })
+      expect(actions.onDeleteNote).not.toHaveBeenCalled()
+    })
+  })
+
+  it('Cmd+Backspace in a focused contenteditable suppresses the native Delete Note echo', () => {
+    const actions = makeActions()
+    renderHook(() => useAppKeyboard(actions))
+    withFocusedContentEditable((editable) => {
+      fireKeyOnTarget(editable, 'Backspace', { metaKey: true })
+      executeAppCommand(APP_COMMAND_IDS.noteDelete, actions, 'native-menu')
       expect(actions.onDeleteNote).not.toHaveBeenCalled()
     })
   })

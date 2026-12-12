@@ -3,20 +3,9 @@ import { renderHook, act } from '@testing-library/react'
 import { invoke } from '@tauri-apps/api/core'
 import { isTauri } from '../mock-tauri'
 import type { VaultEntry } from '../types'
-import {
-  slugify,
-  buildNewEntry,
-  generateUntitledName,
-  entryMatchesTarget,
-  buildNoteContent,
-  resolveNewNote,
-  resolveNewType,
-  resolveTemplate,
-  DEFAULT_TEMPLATES,
-  RAPID_CREATE_NOTE_SETTLE_MS,
-  useNoteCreation,
-} from './useNoteCreation'
+import { RAPID_CREATE_NOTE_SETTLE_MS, useNoteCreation } from './useNoteCreation'
 import type { NoteCreationConfig } from './useNoteCreation'
+import { requestCreateNoteInFolder } from './noteCreationRequests'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('../mock-tauri', () => ({
@@ -38,169 +27,6 @@ const makeEntry = (overrides: Partial<VaultEntry> = {}): VaultEntry => ({
   ...overrides,
 })
 
-describe('slugify', () => {
-  it('converts text to lowercase kebab-case', () => {
-    expect(slugify('Hello World')).toBe('hello-world')
-  })
-
-  it('preserves unicode letters when building filenames', () => {
-    expect(slugify('停智慧')).toBe('停智慧')
-  })
-
-  it('removes special characters', () => {
-    expect(slugify('My Project! @#$%')).toBe('my-project')
-  })
-
-  it('handles empty string with fallback', () => {
-    expect(slugify('')).toBe('untitled')
-  })
-
-  it('returns fallback for strings with only special characters', () => {
-    expect(slugify('+++')).not.toBe('')
-    expect(slugify('---')).not.toBe('')
-  })
-})
-
-describe('buildNewEntry', () => {
-  it('creates a VaultEntry with correct fields', () => {
-    const entry = buildNewEntry({ path: '/vault/my-note.md', slug: 'my-note', title: 'My Note', type: 'Note', status: 'Active' })
-    expect(entry.path).toBe('/vault/my-note.md')
-    expect(entry.filename).toBe('my-note.md')
-    expect(entry.title).toBe('My Note')
-    expect(entry.isA).toBe('Note')
-    expect(entry.status).toBe('Active')
-    expect(entry.archived).toBe(false)
-  })
-
-  it('sets null status when provided', () => {
-    const entry = buildNewEntry({ path: '/vault/ai.md', slug: 'ai', title: 'AI', type: 'Topic', status: null })
-    expect(entry.status).toBeNull()
-  })
-})
-
-describe('generateUntitledName', () => {
-  it('returns base name when no conflicts', () => {
-    expect(generateUntitledName({ entries: [], type: 'Note' })).toBe('Untitled note')
-  })
-
-  it('appends counter when base name exists', () => {
-    expect(generateUntitledName({ entries: [makeEntry({ title: 'Untitled note' })], type: 'Note' })).toBe('Untitled note 2')
-  })
-
-  it('increments counter past existing numbered entries', () => {
-    const entries = [
-      makeEntry({ title: 'Untitled note' }),
-      makeEntry({ title: 'Untitled note 2' }),
-      makeEntry({ title: 'Untitled note 3' }),
-    ]
-    expect(generateUntitledName({ entries, type: 'Note' })).toBe('Untitled note 4')
-  })
-
-  it('avoids names in the pending set', () => {
-    expect(generateUntitledName({ entries: [], type: 'Note', pendingTitles: new Set(['Untitled note']) })).toBe('Untitled note 2')
-  })
-})
-
-describe('entryMatchesTarget', () => {
-  it('matches by exact title (case-insensitive)', () => {
-    expect(entryMatchesTarget({ entry: makeEntry({ title: 'My Project' }), target: 'my project' })).toBe(true)
-  })
-
-  it('matches by alias', () => {
-    expect(entryMatchesTarget({ entry: makeEntry({ aliases: ['MP'] }), target: 'mp' })).toBe(true)
-  })
-
-  it('returns false when nothing matches', () => {
-    expect(entryMatchesTarget({ entry: makeEntry({ title: 'Something' }), target: 'nonexistent' })).toBe(false)
-  })
-})
-
-describe('buildNoteContent', () => {
-  it('generates frontmatter with title and status', () => {
-    expect(buildNoteContent({ title: 'My Note', type: 'Note', status: 'Active' })).toBe('---\ntitle: My Note\ntype: Note\nstatus: Active\n---\n')
-  })
-
-  it('omits title when null', () => {
-    expect(buildNoteContent({ title: null, type: 'Note', status: 'Active' })).toBe('---\ntype: Note\nstatus: Active\n---\n')
-  })
-
-  it('omits status when null', () => {
-    expect(buildNoteContent({ title: 'AI', type: 'Topic', status: null })).toBe('---\ntitle: AI\ntype: Topic\n---\n')
-  })
-
-  it('includes template body when provided', () => {
-    const content = buildNoteContent({ title: 'P', type: 'Project', status: 'Active', template: '## Objective\n\n' })
-    expect(content).toContain('## Objective')
-  })
-
-  it('prepends an empty H1 when requested for untitled-note flows', () => {
-    expect(buildNoteContent({ title: null, type: 'Note', status: 'Active', initialEmptyHeading: true })).toBe('---\ntype: Note\nstatus: Active\n---\n\n# \n\n')
-  })
-
-  it('keeps the empty H1 before any template content', () => {
-    const content = buildNoteContent({
-      title: null,
-      type: 'Project',
-      status: 'Active',
-      template: '## Objective\n\n',
-      initialEmptyHeading: true,
-    })
-    expect(content).toBe('---\ntype: Project\nstatus: Active\n---\n\n# \n\n## Objective\n\n')
-  })
-})
-
-describe('resolveNewNote', () => {
-  it('creates note at vault root', () => {
-    const { entry, content } = resolveNewNote({ title: 'My Project', type: 'Project', vaultPath: '/vault' })
-    expect(entry.path).toBe('/vault/my-project.md')
-    expect(entry.isA).toBe('Project')
-    expect(entry.status).toBeNull()
-    expect(content).toContain('type: Project')
-    expect(content).not.toContain('status:')
-  })
-
-  it('omits status for Topic type', () => {
-    const { entry } = resolveNewNote({ title: 'ML', type: 'Topic', vaultPath: '/vault' })
-    expect(entry.status).toBeNull()
-  })
-
-  it('does not add a default status for other regular types', () => {
-    const { entry, content } = resolveNewNote({ title: 'Reflection', type: 'Journal', vaultPath: '/vault' })
-    expect(entry.status).toBeNull()
-    expect(content).not.toContain('status:')
-  })
-})
-
-describe('resolveNewType', () => {
-  it('creates a type entry', () => {
-    const { entry, content } = resolveNewType({ typeName: 'Recipe', vaultPath: '/vault' })
-    expect(entry.path).toBe('/vault/recipe.md')
-    expect(entry.isA).toBe('Type')
-    expect(content).toContain('type: Type')
-  })
-
-  it('uses the unicode title when the type name has no ASCII characters', () => {
-    const { entry } = resolveNewType({ typeName: '停智慧', vaultPath: '/vault' })
-    expect(entry.path).toBe('/vault/停智慧.md')
-    expect(entry.filename).toBe('停智慧.md')
-  })
-})
-
-describe('resolveTemplate', () => {
-  it('returns template from type entry when set', () => {
-    const typeEntry = makeEntry({ isA: 'Type', title: 'Recipe', template: '## Ingredients\n\n' })
-    expect(resolveTemplate({ entries: [typeEntry], typeName: 'Recipe' })).toBe('## Ingredients\n\n')
-  })
-
-  it('falls back to DEFAULT_TEMPLATES', () => {
-    expect(resolveTemplate({ entries: [], typeName: 'Project' })).toBe(DEFAULT_TEMPLATES.Project)
-  })
-
-  it('returns null when no template and no default', () => {
-    expect(resolveTemplate({ entries: [], typeName: 'CustomType' })).toBeNull()
-  })
-})
-
 describe('useNoteCreation hook', () => {
   const addEntry = vi.fn()
   const removeEntry = vi.fn()
@@ -211,6 +37,10 @@ describe('useNoteCreation hook', () => {
   })
 
   const tabDeps = { openTabWithContent }
+  const flushImmediateCreate = async () => {
+    await Promise.resolve()
+    await Promise.resolve()
+  }
 
   beforeEach(() => {
     vi.clearAllMocks()
@@ -230,10 +60,13 @@ describe('useNoteCreation hook', () => {
     expect(openTabWithContent.mock.calls[0][1]).toBe('---\ntitle: Test Note\ntype: Note\n---\n')
   })
 
-  it('handleCreateNoteImmediate generates timestamp-based title', () => {
+  it('handleCreateNoteImmediate generates timestamp-based title', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1700000000000)
     const { result } = renderHook(() => useNoteCreation(makeConfig(), tabDeps))
-    act(() => { result.current.handleCreateNoteImmediate() })
+    await act(async () => {
+      result.current.handleCreateNoteImmediate()
+      await flushImmediateCreate()
+    })
     expect(addEntry).toHaveBeenCalledTimes(1)
     expect(addEntry.mock.calls[0][0].title).toBe('Untitled Note 1700000000')
     expect(addEntry.mock.calls[0][0].filename).toBe('untitled-note-1700000000.md')
@@ -242,17 +75,78 @@ describe('useNoteCreation hook', () => {
     vi.restoreAllMocks()
   })
 
-  it('handleCreateNoteImmediate generates unique names on rapid calls via timestamp', () => {
+  it('handleCreateNoteImmediate can target a nested folder in a mounted vault', async () => {
+    vi.mocked(isTauri).mockReturnValue(true)
+    vi.mocked(invoke).mockResolvedValueOnce(undefined)
+    vi.spyOn(Date, 'now').mockReturnValue(1700000000000)
+    const { result } = renderHook(() => useNoteCreation(makeConfig(), tabDeps))
+
+    await act(async () => {
+      result.current.handleCreateNoteImmediate(undefined, {
+        creationPath: 'folder_header',
+        folderPath: 'Projects/2026 Planning',
+        vaultPath: '/Users/luca/Team',
+      })
+      await flushImmediateCreate()
+    })
+
+    const createdPath = '/Users/luca/Team/Projects/2026 Planning/untitled-note-1700000000.md'
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('create_note_content', {
+      path: createdPath,
+      content: '---\ntype: Note\n---\n\n# \n\n',
+      vaultPath: '/Users/luca/Team',
+    })
+    expect(addEntry).toHaveBeenCalledWith(expect.objectContaining({
+      path: createdPath,
+      workspace: expect.objectContaining({ path: '/Users/luca/Team' }),
+    }))
+    vi.restoreAllMocks()
+  })
+
+  it('handles folder create requests from the folder tree event bridge', async () => {
+    vi.mocked(isTauri).mockReturnValue(true)
+    vi.mocked(invoke).mockResolvedValueOnce(undefined)
+    vi.spyOn(Date, 'now').mockReturnValue(1700000000000)
+    renderHook(() => useNoteCreation(makeConfig(), tabDeps))
+
+    await act(async () => {
+      requestCreateNoteInFolder('Projects/2026 Planning', '/Users/luca/Team')
+      await flushImmediateCreate()
+    })
+
+    const createdPath = '/Users/luca/Team/Projects/2026 Planning/untitled-note-1700000000.md'
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('create_note_content', {
+      path: createdPath,
+      content: '---\ntype: Note\n---\n\n# \n\n',
+      vaultPath: '/Users/luca/Team',
+    })
+    expect(openTabWithContent).toHaveBeenCalledWith(
+      expect.objectContaining({ path: createdPath }),
+      '---\ntype: Note\n---\n\n# \n\n',
+    )
+    expect(addEntry).toHaveBeenCalledWith(expect.objectContaining({ path: createdPath }))
+    vi.restoreAllMocks()
+  })
+
+  it('handleCreateNoteImmediate generates unique names on rapid calls via timestamp', async () => {
     vi.useFakeTimers()
     let ts = 1700000000000
     vi.spyOn(Date, 'now').mockImplementation(() => { ts += 1000; return ts })
     const { result } = renderHook(() => useNoteCreation(makeConfig(), tabDeps))
-    act(() => {
+    await act(async () => {
       result.current.handleCreateNoteImmediate()
       result.current.handleCreateNoteImmediate()
       result.current.handleCreateNoteImmediate()
+      await flushImmediateCreate()
     })
-    act(() => { vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS * 2) })
+    await act(async () => {
+      vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS)
+      await flushImmediateCreate()
+    })
+    await act(async () => {
+      vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS)
+      await flushImmediateCreate()
+    })
     const filenames = addEntry.mock.calls.map(([e]: [VaultEntry]) => e.filename)
     // Each call consumes Date.now() multiple times (filename + buildNewEntry), so just verify uniqueness
     expect(new Set(filenames).size).toBe(3)
@@ -262,16 +156,20 @@ describe('useNoteCreation hook', () => {
     vi.restoreAllMocks()
   })
 
-  it('handleCreateNoteImmediate avoids filename collisions when called twice in the same second', () => {
+  it('handleCreateNoteImmediate avoids filename collisions when called twice in the same second', async () => {
     vi.useFakeTimers()
     vi.spyOn(Date, 'now').mockReturnValue(1700000000000)
     const { result } = renderHook(() => useNoteCreation(makeConfig(), tabDeps))
 
-    act(() => {
+    await act(async () => {
       result.current.handleCreateNoteImmediate()
       result.current.handleCreateNoteImmediate()
+      await flushImmediateCreate()
     })
-    act(() => { vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS) })
+    await act(async () => {
+      vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS)
+      await flushImmediateCreate()
+    })
 
     const filenames = addEntry.mock.calls.map(([entry]: [VaultEntry]) => entry.filename)
     expect(filenames).toEqual([
@@ -282,85 +180,205 @@ describe('useNoteCreation hook', () => {
     vi.restoreAllMocks()
   })
 
-  it('serializes rapid immediate-create bursts after the first note', () => {
+  it('serializes rapid immediate-create bursts after the first note', async () => {
     vi.useFakeTimers()
     vi.spyOn(Date, 'now').mockReturnValue(1700000000000)
     const { result } = renderHook(() => useNoteCreation(makeConfig(), tabDeps))
 
-    act(() => {
+    await act(async () => {
       result.current.handleCreateNoteImmediate()
       result.current.handleCreateNoteImmediate()
       result.current.handleCreateNoteImmediate()
+      await flushImmediateCreate()
     })
 
     expect(addEntry).toHaveBeenCalledTimes(1)
 
-    act(() => { vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS) })
+    await act(async () => {
+      vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS)
+      await flushImmediateCreate()
+    })
     expect(addEntry).toHaveBeenCalledTimes(2)
 
-    act(() => { vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS) })
+    await act(async () => {
+      vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS)
+      await flushImmediateCreate()
+    })
     expect(addEntry).toHaveBeenCalledTimes(3)
 
     vi.restoreAllMocks()
   })
 
-  it('handleCreateNoteImmediate accepts custom type', () => {
+  it('waits for slow immediate note persistence before starting the queued create', async () => {
+    vi.useFakeTimers()
+    vi.mocked(isTauri).mockReturnValue(true)
+    vi.spyOn(Date, 'now').mockReturnValue(1700000000000)
+    let resolveFirstWrite: () => void
+    const firstWrite = new Promise<void>((resolve) => {
+      resolveFirstWrite = resolve
+    })
+    vi.mocked(invoke)
+      .mockImplementationOnce(() => firstWrite)
+      .mockResolvedValue(undefined)
+    const createCalls = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'create_note_content')
     const { result } = renderHook(() => useNoteCreation(makeConfig(), tabDeps))
-    act(() => { result.current.handleCreateNoteImmediate('Project') })
-    expect(addEntry.mock.calls[0][0].isA).toBe('Project')
-    expect(addEntry.mock.calls[0][0].status).toBeNull()
-    expect(openTabWithContent.mock.calls[0][1]).toBe('---\ntype: Project\n---\n\n# \n\n## Objective\n\n\n\n## Key Results\n\n\n\n## Notes\n\n')
+
+    await act(async () => {
+      result.current.handleCreateNoteImmediate()
+      result.current.handleCreateNoteImmediate()
+      await flushImmediateCreate()
+    })
+
+    expect(createCalls()).toHaveLength(1)
+
+    await act(async () => {
+      vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS * 3)
+      await flushImmediateCreate()
+    })
+
+    expect(createCalls()).toHaveLength(1)
+
+    await act(async () => {
+      resolveFirstWrite()
+      await flushImmediateCreate()
+    })
+    await act(async () => {
+      vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS)
+      await flushImmediateCreate()
+    })
+
+    expect(createCalls()).toHaveLength(2)
+    expect(addEntry).toHaveBeenCalledTimes(2)
+    vi.restoreAllMocks()
   })
 
-  it('handleCreateNoteImmediate slugifies custom type names for filenames', () => {
+  it('handleCreateNoteImmediate accepts custom type', async () => {
+    const { result } = renderHook(() => useNoteCreation(makeConfig(), tabDeps))
+    await act(async () => {
+      result.current.handleCreateNoteImmediate('Project')
+      await flushImmediateCreate()
+    })
+    expect(addEntry.mock.calls[0][0].isA).toBe('Project')
+    expect(addEntry.mock.calls[0][0].status).toBeNull()
+    expect(openTabWithContent.mock.calls[0][1]).toBe('---\ntype: Project\n---\n\n# \n\n')
+  })
+
+  it('handleCreateNoteImmediate creates sheet-display notes without markdown body scaffolding', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1700000000000)
     const { result } = renderHook(() => useNoteCreation(makeConfig(), tabDeps))
 
-    act(() => {
+    await act(async () => {
+      result.current.handleCreateNoteImmediate(undefined, { creationPath: 'cmd_sheet', format: 'sheet' })
+      await flushImmediateCreate()
+    })
+
+    expect(addEntry.mock.calls[0][0]).toMatchObject({
+      filename: 'untitled-sheet-1700000000.md',
+      title: 'Untitled Sheet 1700000000',
+      isA: 'Note',
+    })
+    expect(openTabWithContent.mock.calls[0][1]).toBe('---\ntype: Note\n_display: sheet\n---\n')
+    vi.restoreAllMocks()
+  })
+
+  it('handleCreateNoteImmediate persists typed notes under Windows verbatim vault roots', async () => {
+    vi.mocked(isTauri).mockReturnValue(true)
+    vi.mocked(invoke).mockResolvedValueOnce(undefined)
+    vi.spyOn(Date, 'now').mockReturnValue(1700000000000)
+    const windowsVaultPath = String.raw`\\?\C:\Users\alex\Documents\Tolaria`
+    const createdPath = String.raw`\\?\C:\Users\alex\Documents\Tolaria/untitled-project-1700000000.md`
+    const { result } = renderHook(() => useNoteCreation({
+      ...makeConfig(),
+      vaultPath: windowsVaultPath,
+    }, tabDeps))
+
+    await act(async () => {
+      result.current.handleCreateNoteImmediate('Project')
+      await flushImmediateCreate()
+    })
+
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('create_note_content', {
+      path: createdPath,
+      content: expect.stringContaining('type: Project'),
+      vaultPath: windowsVaultPath,
+    })
+    expect(addEntry).toHaveBeenCalledWith(expect.objectContaining({
+      path: createdPath,
+      filename: 'untitled-project-1700000000.md',
+      isA: 'Project',
+    }))
+    expect(setToastMessage).not.toHaveBeenCalled()
+    vi.restoreAllMocks()
+  })
+
+  it('handleCreateNoteImmediate slugifies custom type names for filenames', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1700000000000)
+    const { result } = renderHook(() => useNoteCreation(makeConfig(), tabDeps))
+
+    await act(async () => {
       result.current.handleCreateNoteImmediate('Q&A / Ops')
+      await flushImmediateCreate()
     })
 
     expect(addEntry.mock.calls[0][0].filename).toBe('untitled-q-a-ops-1700000000.md')
     vi.restoreAllMocks()
   })
 
-  it('handleCreateNoteImmediate tracks unsaved state', async () => {
-    const trackUnsaved = vi.fn()
-    const markContentPending = vi.fn()
-    const config = makeConfig()
-    config.trackUnsaved = trackUnsaved
-    config.markContentPending = markContentPending
-    const { result } = renderHook(() => useNoteCreation(config, tabDeps))
-    await act(async () => { result.current.handleCreateNoteImmediate() })
-    expect(trackUnsaved).toHaveBeenCalledWith(expect.stringMatching(/untitled-note-\d+\.md$/))
-    expect(markContentPending).toHaveBeenCalled()
-  })
-
-  it('handleCreateNoteImmediate requests editor focus for the new path', () => {
-    const focusListener = vi.fn()
-    window.addEventListener('laputa:focus-editor', focusListener)
+  it('handleCreateType creates type entry', async () => {
     const { result } = renderHook(() => useNoteCreation(makeConfig(), tabDeps))
+    let created = false
+    await act(async () => {
+      created = await result.current.handleCreateType('Recipe')
+    })
 
-    act(() => { result.current.handleCreateNoteImmediate() })
-
-    expect(focusListener).toHaveBeenCalledTimes(1)
-    const event = focusListener.mock.calls[0][0] as CustomEvent
-    expect(event.detail.path).toMatch(/\/test\/vault\/untitled-note-\d+\.md$/)
-    expect(event.detail.selectTitle).toBe(true)
-
-    window.removeEventListener('laputa:focus-editor', focusListener)
-  })
-
-  it('handleCreateType creates type entry', () => {
-    const { result } = renderHook(() => useNoteCreation(makeConfig(), tabDeps))
-    act(() => { result.current.handleCreateType('Recipe') })
+    expect(created).toBe(true)
     expect(addEntry.mock.calls[0][0].isA).toBe('Type')
     expect(addEntry.mock.calls[0][0].title).toBe('Recipe')
   })
 
-  it('handleCreateType blocks when a non-type file already uses the target filename', async () => {
-    const existing = makeEntry({ path: '/test/vault/briefing.md', filename: 'briefing.md', title: 'Briefing', isA: 'Note' })
-    const { result } = renderHook(() => useNoteCreation(makeConfig([existing]), tabDeps))
+  it('handleCreateType persists type files under Windows verbatim vault roots', async () => {
+    vi.mocked(isTauri).mockReturnValue(true)
+    vi.mocked(invoke)
+      .mockRejectedValueOnce(new Error('not found'))
+      .mockResolvedValueOnce(undefined)
+    const onTypeStateChanged = vi.fn()
+    const windowsVaultPath = String.raw`\\?\C:\Users\alex\Documents\Tolaria`
+    const createdPath = String.raw`\\?\C:\Users\alex\Documents\Tolaria/recipe.md`
+    const { result } = renderHook(() => useNoteCreation({
+      ...makeConfig(),
+      vaultPath: windowsVaultPath,
+      onTypeStateChanged,
+    }, tabDeps))
+
+    let created = false
+    await act(async () => {
+      created = await result.current.handleCreateType('Recipe')
+    })
+
+    expect(created).toBe(true)
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('get_note_content', {
+      path: createdPath,
+      vaultPath: windowsVaultPath,
+    })
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('create_note_content', {
+      path: createdPath,
+      content: '---\ntype: Type\n---\n\n# Recipe\n',
+      vaultPath: windowsVaultPath,
+    })
+    expect(openTabWithContent).toHaveBeenCalledWith(expect.objectContaining({
+      path: createdPath,
+      filename: 'recipe.md',
+      title: 'Recipe',
+      isA: 'Type',
+    }), expect.stringContaining('type: Type'))
+    expect(onTypeStateChanged).toHaveBeenCalledOnce()
+    expect(setToastMessage).not.toHaveBeenCalled()
+  })
+
+  it('handleCreateType blocks when the target type file already exists', async () => {
+    vi.mocked(isTauri).mockReturnValue(true)
+    vi.mocked(invoke).mockResolvedValueOnce('---\ntype: Note\n---\n# Existing Briefing\n')
+    const { result } = renderHook(() => useNoteCreation(makeConfig(), tabDeps))
 
     let created = true
     await act(async () => {
@@ -368,9 +386,127 @@ describe('useNoteCreation hook', () => {
     })
 
     expect(created).toBe(false)
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('get_note_content', {
+      path: '/test/vault/briefing.md',
+      vaultPath: '/test/vault',
+    })
+    expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'create_note_content')).toBe(false)
     expect(addEntry).not.toHaveBeenCalled()
     expect(openTabWithContent).not.toHaveBeenCalled()
+    expect(removeEntry).not.toHaveBeenCalled()
     expect(setToastMessage).toHaveBeenCalledWith('Cannot create type "Briefing" because briefing.md already exists')
+  })
+
+  it('handleCreateType blocks the built-in Note type when stale entries omit existing note.md', async () => {
+    vi.mocked(isTauri).mockReturnValue(true)
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'get_note_content') return '---\ntype: Type\n---\n# Note\n'
+      return undefined
+    })
+    const { result } = renderHook(() => useNoteCreation(makeConfig(), tabDeps))
+
+    let created = true
+    await act(async () => {
+      created = await result.current.handleCreateType('Note')
+    })
+
+    expect(created).toBe(false)
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('get_note_content', {
+      path: '/test/vault/note.md',
+      vaultPath: '/test/vault',
+    })
+    expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'create_note_content')).toBe(false)
+    expect(addEntry).not.toHaveBeenCalled()
+    expect(openTabWithContent).not.toHaveBeenCalled()
+    expect(setToastMessage).toHaveBeenCalledWith('Cannot create type "Note" because note.md already exists')
+  })
+
+  it('handleCreateType creates the built-in Note type when notes.md is an existing ordinary note', async () => {
+    vi.mocked(isTauri).mockReturnValue(true)
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'get_note_content') throw new Error('not found')
+      if (command === 'create_note_content') return undefined
+      return undefined
+    })
+    const existingNotes = makeEntry({
+      path: '/test/vault/notes.md',
+      filename: 'notes.md',
+      title: 'Meeting Notes',
+      isA: 'Note',
+    })
+    const { result } = renderHook(() => useNoteCreation(makeConfig([existingNotes]), tabDeps))
+
+    let created = false
+    await act(async () => {
+      created = await result.current.handleCreateType('Notes')
+    })
+
+    expect(created).toBe(true)
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('get_note_content', {
+      path: '/test/vault/note.md',
+      vaultPath: '/test/vault',
+    })
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('create_note_content', {
+      path: '/test/vault/note.md',
+      content: '---\ntype: Type\n---\n\n# Note\n',
+      vaultPath: '/test/vault',
+    })
+    expect(addEntry).toHaveBeenCalledWith(expect.objectContaining({
+      path: '/test/vault/note.md',
+      filename: 'note.md',
+      title: 'Note',
+      isA: 'Type',
+    }))
+    expect(openTabWithContent).toHaveBeenCalledWith(expect.objectContaining({
+      path: '/test/vault/note.md',
+      title: 'Note',
+      isA: 'Type',
+    }), expect.stringContaining('# Note'))
+    expect(setToastMessage).not.toHaveBeenCalled()
+  })
+
+  it('handleCreateType blocks when a loaded non-Type entry collides with the target type path', async () => {
+    vi.mocked(isTauri).mockReturnValue(true)
+    const staleEntry = makeEntry({
+      path: '/test/vault/pttep.md',
+      filename: 'pttep.md',
+      title: 'Stale cache entry',
+      isA: 'Note',
+    })
+    const { result } = renderHook(() => useNoteCreation(makeConfig([staleEntry]), tabDeps))
+
+    let created = true
+    await act(async () => {
+      created = await result.current.handleCreateType('PTTEP')
+    })
+
+    expect(created).toBe(false)
+    expect(vi.mocked(invoke)).not.toHaveBeenCalled()
+    expect(addEntry).not.toHaveBeenCalled()
+    expect(openTabWithContent).not.toHaveBeenCalled()
+    expect(setToastMessage).toHaveBeenCalledWith('Cannot create type "PTTEP" because pttep.md already exists')
+  })
+
+  it('handleCreateType writes new type entries to the vault root even when older type entries live in a folder', async () => {
+    const existingType = makeEntry({
+      path: '/test/vault/types/project.md',
+      filename: 'project.md',
+      title: 'Project',
+      isA: 'Type',
+    })
+    const { result } = renderHook(() => useNoteCreation(makeConfig([existingType]), tabDeps))
+
+    await act(async () => {
+      await result.current.handleCreateType('Hotel')
+    })
+
+    expect(addEntry).toHaveBeenCalledWith(expect.objectContaining({
+      path: '/test/vault/hotel.md',
+      filename: 'hotel.md',
+      title: 'Hotel',
+      isA: 'Type',
+    }))
+    expect(setToastMessage).not.toHaveBeenCalled()
   })
 
   it('handleCreateType ignores an existing untitled draft when a unicode filename is unique', async () => {

@@ -16,13 +16,13 @@ function BacklinkEntry({ entry, context, onNavigate }: {
 }) {
   const isDimmed = entry.archived
   return (
-    <button
+    <button type="button"
       className="flex w-full cursor-pointer flex-col items-start gap-0.5 border-none bg-transparent p-0 text-left hover:underline"
       onClick={() => onNavigate(entry.title)}
       title={entryStatusTitle(entry)}
     >
       <span
-        className="flex items-center gap-1 text-xs text-primary"
+        className="flex items-center gap-1 text-xs text-[var(--accent-blue)]"
         style={isDimmed ? { color: 'var(--muted-foreground)' } : undefined}
       >
         <NoteTitleIcon icon={entry.icon} size={14} />

@@ -2,7 +2,9 @@ import type { CSSProperties, MouseEvent, ReactNode } from 'react'
 import { useEffect, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useDragRegion } from '../hooks/useDragRegion'
-import { shouldUseLinuxWindowChrome } from '../utils/platform'
+import { resolveEffectiveLocale, translate, type AppLocale } from '../lib/i18n'
+import { shouldUseCustomWindowChrome } from '../utils/platform'
+import { cleanupTauriEventListener } from '../utils/tauriEventCleanup'
 import { LinuxMenuButton } from './LinuxMenuButton'
 import { Button } from './ui/button'
 
@@ -20,6 +22,10 @@ type ResizeDirection =
   | 'SouthWest'
   | 'West'
 
+type LinuxTitlebarProps = {
+  locale?: AppLocale
+}
+
 const RESIZE_HANDLES: ReadonlyArray<{
   cursor: CSSProperties['cursor']
   direction: ResizeDirection
@@ -35,12 +41,26 @@ const RESIZE_HANDLES: ReadonlyArray<{
   { direction: 'SouthEast', cursor: 'nwse-resize', style: { bottom: 0, right: 0, width: RESIZE_EDGE, height: RESIZE_EDGE } },
 ]
 
-export function LinuxTitlebar() {
-  const linuxChromeEnabled = shouldUseLinuxWindowChrome()
-  const { onMouseDown } = useDragRegion()
-  const maximized = useLinuxMaximizedState(linuxChromeEnabled)
+export function LinuxTitlebar({ locale: localeOverride }: LinuxTitlebarProps = {}) {
+  const customChromeEnabled = shouldUseCustomWindowChrome()
+  const [documentLocale, setDocumentLocale] = useState(readDocumentLocale)
+  const locale = localeOverride ?? documentLocale
+  const { dragRegionRef } = useDragRegion<HTMLDivElement>()
+  const maximized = useLinuxMaximizedState(customChromeEnabled)
 
-  if (!linuxChromeEnabled) return null
+  useEffect(() => {
+    if (localeOverride || !customChromeEnabled || typeof document === 'undefined') return
+
+    const syncLocale = () => setDocumentLocale(readDocumentLocale())
+    syncLocale()
+
+    const observer = new MutationObserver(syncLocale)
+    observer.observe(document.documentElement, { attributeFilter: ['lang'], attributes: true })
+
+    return () => observer.disconnect()
+  }, [customChromeEnabled, localeOverride])
+
+  if (!customChromeEnabled) return null
 
   const appWindow = getCurrentWindow()
 
@@ -48,18 +68,23 @@ export function LinuxTitlebar() {
     <>
       <ResizeHandles />
       <div
-        className="fixed top-0 right-0 left-0 z-[1000] flex items-center justify-between border-b border-border bg-background select-none"
+        ref={dragRegionRef}
+        className="fixed top-0 right-0 left-0 z-[1000] flex items-center justify-between border-b border-border bg-surface-sidebar select-none"
         style={{ height: LINUX_TITLEBAR_HEIGHT }}
-        onMouseDown={onMouseDown}
         data-testid="linux-titlebar"
       >
         <div className="flex h-full items-center" data-no-drag>
-          <LinuxMenuButton />
+          <LinuxMenuButton locale={locale} />
         </div>
-        <TitlebarWindowControls appWindow={appWindow} maximized={maximized} />
+        <TitlebarWindowControls appWindow={appWindow} locale={locale} maximized={maximized} />
       </div>
     </>
   )
+}
+
+function readDocumentLocale(): AppLocale {
+  if (typeof document === 'undefined') return 'en'
+  return resolveEffectiveLocale(document.documentElement.lang)
 }
 
 function useLinuxMaximizedState(enabled: boolean): boolean {
@@ -82,7 +107,7 @@ function useLinuxMaximizedState(enabled: boolean): boolean {
 
     return () => {
       active = false
-      void unlistenPromise.then((unlisten) => unlisten()).catch(() => {})
+      void unlistenPromise.then(cleanupTauriEventListener).catch(() => {})
     }
   }, [enabled])
 
@@ -90,7 +115,7 @@ function useLinuxMaximizedState(enabled: boolean): boolean {
 }
 
 function ResizeHandles() {
-  if (!shouldUseLinuxWindowChrome()) return null
+  if (!shouldUseCustomWindowChrome()) return null
 
   const startResize = (direction: ResizeDirection) => (event: MouseEvent<HTMLDivElement>) => {
     if (event.button !== 0) return
@@ -117,24 +142,30 @@ function ResizeHandles() {
 
 function TitlebarWindowControls({
   appWindow,
+  locale,
   maximized,
 }: {
   appWindow: ReturnType<typeof getCurrentWindow>
+  locale: AppLocale
   maximized: boolean
 }) {
+  const minimizeLabel = translate(locale, 'window.minimize')
+  const resizeLabel = translate(locale, maximized ? 'window.restore' : 'window.maximize')
+  const closeLabel = translate(locale, 'window.close')
+
   return (
     <div className="flex h-full items-center" data-no-drag>
-      <TitlebarButton ariaLabel="Minimize" onClick={() => void appWindow.minimize().catch(() => {})}>
+      <TitlebarButton ariaLabel={minimizeLabel} onClick={() => void appWindow.minimize().catch(() => {})}>
         <MinimizeIcon />
       </TitlebarButton>
       <TitlebarButton
-        ariaLabel={maximized ? 'Restore' : 'Maximize'}
+        ariaLabel={resizeLabel}
         onClick={() => void appWindow.toggleMaximize().catch(() => {})}
       >
         {maximized ? <RestoreIcon /> : <MaximizeIcon />}
       </TitlebarButton>
       <TitlebarButton
-        ariaLabel="Close"
+        ariaLabel={closeLabel}
         close
         onClick={() => void appWindow.close().catch(() => {})}
       >
@@ -162,8 +193,8 @@ function TitlebarButton({
       size="icon"
       aria-label={ariaLabel}
       className={[
-        'h-full w-[46px] rounded-none text-foreground/70 hover:text-foreground',
-        close ? 'hover:bg-destructive hover:text-destructive-foreground' : 'hover:bg-foreground/10',
+        'h-full w-[46px] rounded-none text-muted-foreground hover:text-foreground',
+        close ? 'hover:bg-destructive hover:text-destructive-foreground' : 'hover:bg-state-hover-strong',
       ].join(' ')}
       onClick={onClick}
       data-no-drag
@@ -175,7 +206,7 @@ function TitlebarButton({
 
 function MinimizeIcon() {
   return (
-    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round">
+    <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round">
       <line x1="2.5" y1="6" x2="9.5" y2="6" />
     </svg>
   )
@@ -183,7 +214,7 @@ function MinimizeIcon() {
 
 function MaximizeIcon() {
   return (
-    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2">
+    <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2">
       <rect x="2.5" y="2.5" width="7" height="7" rx="0.5" />
     </svg>
   )
@@ -191,7 +222,7 @@ function MaximizeIcon() {
 
 function RestoreIcon() {
   return (
-    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2">
+    <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2">
       <rect x="2.5" y="3.8" width="6" height="6" rx="0.5" />
       <path d="M4 3.8 V 2.5 H 9.5 V 8" />
     </svg>
@@ -200,7 +231,7 @@ function RestoreIcon() {
 
 function CloseIcon() {
   return (
-    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round">
+    <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round">
       <line x1="3" y1="3" x2="9" y2="9" />
       <line x1="9" y1="3" x2="3" y2="9" />
     </svg>

@@ -1,8 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { renderHook, act } from '@testing-library/react'
+import { act, renderHook } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { isTauri, mockInvoke } from '../mock-tauri'
 import type { VaultEntry } from '../types'
-import { useNoteActions, type NoteActionsConfig } from './useNoteActions'
+import { type NoteActionsConfig, useNoteActions } from './useNoteActions'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('../mock-tauri', () => ({
@@ -11,10 +11,6 @@ vi.mock('../mock-tauri', () => ({
   updateMockContent: vi.fn(),
   trackMockChange: vi.fn(),
   mockInvoke: vi.fn().mockResolvedValue(''),
-}))
-vi.mock('./mockFrontmatterHelpers', () => ({
-  updateMockFrontmatter: vi.fn().mockReturnValue('---\ntitle: New Name\n---\n# New Name\n'),
-  deleteMockFrontmatterProperty: vi.fn().mockReturnValue('---\n---\n'),
 }))
 
 function makeEntry(overrides: Partial<VaultEntry> = {}): VaultEntry {
@@ -77,7 +73,7 @@ describe('useNoteActions title rename guard', () => {
   it('flushes pending editor work before renaming through the title property', async () => {
     const entry = makeEntry()
     const events: string[] = []
-    const flushBeforePathRename = vi.fn(async (path: string) => {
+    const flushBeforeNoteMutation = vi.fn(async (path: string) => {
       events.push(`flush:${path}`)
     })
 
@@ -90,7 +86,7 @@ describe('useNoteActions title rename guard', () => {
       return ''
     })
 
-    const { result } = renderHook(() => useNoteActions(makeConfig(entry, { flushBeforePathRename })))
+    const { result } = renderHook(() => useNoteActions(makeConfig(entry, { flushBeforeNoteMutation })))
 
     await act(async () => {
       result.current.handleSelectNote(entry)
@@ -100,17 +96,18 @@ describe('useNoteActions title rename guard', () => {
       await result.current.handleUpdateFrontmatter(entry.path, 'title', 'New Name')
     })
 
-    expect(flushBeforePathRename).toHaveBeenCalledWith(entry.path)
+    expect(flushBeforeNoteMutation).toHaveBeenCalledTimes(1)
+    expect(flushBeforeNoteMutation).toHaveBeenCalledWith(entry.path)
     expect(events).toEqual([`flush:${entry.path}`, 'rename'])
   })
 
   it('stops the title rename flow when pending editor work fails to flush', async () => {
     const entry = makeEntry()
-    const flushBeforePathRename = vi.fn().mockRejectedValue(new Error('disk full'))
+    const flushBeforeNoteMutation = vi.fn().mockRejectedValue(new Error('disk full'))
     const updateEntry = vi.fn()
 
     const { result } = renderHook(() => useNoteActions(makeConfig(entry, {
-      flushBeforePathRename,
+      flushBeforeNoteMutation,
       updateEntry,
     })))
 

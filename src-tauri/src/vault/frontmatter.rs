@@ -1,3 +1,4 @@
+use crate::frontmatter::keys::{canonical_known_frontmatter_key, FrontmatterKey};
 use crate::vault::parsing::contains_wikilink;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -7,39 +8,36 @@ use std::collections::HashMap;
 pub(crate) struct Frontmatter {
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(rename = "type", alias = "Is A", alias = "is_a")]
+    #[serde(rename = "type", default)]
     pub is_a: Option<StringOrList>,
     #[serde(default)]
     pub aliases: Option<StringOrList>,
     #[serde(
         rename = "_archived",
-        alias = "Archived",
-        alias = "archived",
         default,
         deserialize_with = "deserialize_bool_or_string"
     )]
     pub archived: Option<bool>,
-    #[serde(rename = "Status", alias = "status", default)]
+    #[serde(rename = "Status", default)]
     pub status: Option<StringOrList>,
-    #[serde(rename = "_icon", alias = "icon", default)]
+    #[serde(rename = "_icon", default)]
     pub icon: Option<StringOrList>,
     #[serde(default)]
     pub color: Option<StringOrList>,
-    #[serde(rename = "_order", alias = "order", default)]
+    #[serde(rename = "_order", default)]
     pub order: Option<i64>,
-    #[serde(
-        rename = "_sidebar_label",
-        alias = "sidebar label",
-        alias = "sidebar_label",
-        default
-    )]
+    #[serde(rename = "_sidebar_label", default)]
     pub sidebar_label: Option<StringOrList>,
     #[serde(default)]
     pub template: Option<StringOrList>,
-    #[serde(rename = "_sort", alias = "sort", default)]
+    #[serde(rename = "_sort", default)]
     pub sort: Option<StringOrList>,
     #[serde(default)]
     pub view: Option<StringOrList>,
+    #[serde(rename = "_width", default)]
+    pub note_width: Option<StringOrList>,
+    #[serde(rename = "_display", default)]
+    pub display: Option<StringOrList>,
     #[serde(default)]
     pub visible: Option<bool>,
     #[serde(
@@ -180,84 +178,52 @@ fn sanitize_value(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Parse frontmatter from raw YAML data extracted by gray_matter.
-fn parse_frontmatter(data: &HashMap<String, serde_json::Value>) -> Frontmatter {
-    static KNOWN_KEYS: &[&str] = &[
-        "title",
-        "type",
-        "Is A",
-        "is_a",
-        "aliases",
-        "_archived",
-        "Archived",
-        "archived",
-        "_icon",
-        "icon",
-        "color",
-        "_order",
-        "order",
-        "_sidebar_label",
-        "sidebar_label",
-        "sidebar label",
-        "template",
-        "_sort",
-        "sort",
-        "view",
-        "visible",
-        "notion_id",
-        "Status",
-        "status",
-        "_organized",
-        "_favorite",
-        "_favorite_index",
-        "_list_properties_display",
-    ];
-    let filtered: serde_json::Map<String, serde_json::Value> = data
-        .iter()
-        .filter(|(k, _)| KNOWN_KEYS.contains(&k.as_str()))
-        .map(|(k, v)| (k.clone(), sanitize_value(v)))
-        .collect();
-    let value = serde_json::Value::Object(filtered);
-    serde_json::from_value(value).unwrap_or_default()
+fn insert_known_frontmatter_value(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: &serde_json::Value,
+    overwrite: bool,
+) {
+    let Some(canonical_key) = canonical_known_frontmatter_key(FrontmatterKey::new(key)) else {
+        return;
+    };
+    if overwrite || !target.contains_key(canonical_key) {
+        target.insert(canonical_key.to_string(), sanitize_value(value));
+    }
 }
 
-/// Known non-relationship frontmatter keys to skip (case-insensitive comparison).
-/// Only skip keys that can never contain wikilinks.
-/// Note: owner and cadence are NOT skipped — they should appear in generic properties.
-const SKIP_KEYS: &[&str] = &[
-    "title",
-    "is_a",
-    "type",
-    "aliases",
-    "_archived",
-    "archived",
-    "icon",
-    "color",
-    "order",
-    "sidebar_label",
-    "template",
-    "sort",
-    "view",
-    "visible",
-    "status",
-    "_organized",
-    "_favorite",
-    "_favorite_index",
-    "_list_properties_display",
-];
+fn raw_frontmatter_keys(raw_content: &str) -> Vec<String> {
+    RawFrontmatter(raw_content)
+        .extract_block()
+        .map(|raw| {
+            raw.lines()
+                .filter_map(|line| YamlLine(line).key().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
-#[derive(Clone, Copy)]
-struct FrontmatterKey<'a>(&'a str);
-
-impl FrontmatterKey<'_> {
-    fn normalize(self) -> String {
-        self.0.trim().to_ascii_lowercase().replace(' ', "_")
+fn known_frontmatter_map(
+    data: &HashMap<String, serde_json::Value>,
+    raw_content: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut filtered = serde_json::Map::new();
+    for key in raw_frontmatter_keys(raw_content) {
+        if let Some(value) = data.get(&key) {
+            insert_known_frontmatter_value(&mut filtered, &key, value, true);
+        }
     }
-
-    fn should_skip(self) -> bool {
-        let normalized = self.normalize();
-        normalized.starts_with('_') || SKIP_KEYS.contains(&normalized.as_str())
+    for (key, value) in data {
+        insert_known_frontmatter_value(&mut filtered, key, value, false);
     }
+    filtered
+}
+
+/// Parse frontmatter from raw YAML data extracted by gray_matter.
+fn parse_frontmatter(data: &HashMap<String, serde_json::Value>, raw_content: &str) -> Frontmatter {
+    let filtered = known_frontmatter_map(data, raw_content);
+    let value = serde_json::Value::Object(filtered);
+    serde_json::from_value(value).unwrap_or_default()
 }
 
 /// Extract all wikilink-containing fields from raw YAML frontmatter.
@@ -267,57 +233,100 @@ pub(crate) fn extract_relationships(
     let mut relationships = HashMap::new();
 
     for (key, value) in data {
-        if FrontmatterKey(key).should_skip() {
+        if FrontmatterKey::new(key).is_reserved() {
             continue;
         }
 
-        match value {
-            serde_json::Value::String(s) if contains_wikilink(s) => {
-                relationships.insert(key.clone(), vec![s.clone()]);
-            }
-            serde_json::Value::Array(arr) => {
-                let wikilinks: Vec<String> = arr
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .filter(|s| contains_wikilink(s))
-                    .map(|s| s.to_string())
-                    .collect();
-                if !wikilinks.is_empty() {
-                    relationships.insert(key.clone(), wikilinks);
-                }
-            }
-            _ => {}
+        let wikilinks = relationship_wikilinks(value);
+        if !wikilinks.is_empty() {
+            relationships.insert(key.clone(), wikilinks);
         }
     }
 
     relationships
 }
 
-/// Extract custom scalar properties from raw YAML frontmatter.
+fn relationship_wikilinks(value: &serde_json::Value) -> Vec<String> {
+    let mut wikilinks = Vec::new();
+    collect_relationship_wikilinks(value, 0, &mut wikilinks);
+    wikilinks
+}
+
+fn collect_relationship_wikilinks(
+    value: &serde_json::Value,
+    depth: usize,
+    wikilinks: &mut Vec<String>,
+) {
+    match value {
+        serde_json::Value::String(s) if contains_wikilink(s) => wikilinks.push(s.clone()),
+        serde_json::Value::Array(arr) => {
+            if let Some(link) = nested_flow_wikilink(arr, depth) {
+                wikilinks.push(link);
+                return;
+            }
+            for item in arr {
+                collect_relationship_wikilinks(item, depth + 1, wikilinks);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn nested_flow_wikilink(arr: &[serde_json::Value], depth: usize) -> Option<String> {
+    if depth == 0 {
+        return None;
+    }
+    match arr {
+        [serde_json::Value::String(target)] if !contains_wikilink(target) => {
+            Some(format!("[[{target}]]"))
+        }
+        _ => None,
+    }
+}
+
+fn scalar_array_property_value(arr: &[serde_json::Value]) -> Option<serde_json::Value> {
+    let mut values = Vec::new();
+    for item in arr {
+        let sanitized = sanitize_array_item(item)?;
+        match sanitized {
+            serde_json::Value::String(ref s) if contains_wikilink(s) => return None,
+            serde_json::Value::String(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::Bool(_) => values.push(sanitized),
+            _ => return None,
+        }
+    }
+
+    match values.as_slice() {
+        [single] => Some(single.clone()),
+        _ => Some(serde_json::Value::Array(values)),
+    }
+}
+
+/// Extract custom scalar and scalar-array properties from raw YAML frontmatter.
 pub(crate) fn extract_properties(
     data: &HashMap<String, serde_json::Value>,
 ) -> HashMap<String, serde_json::Value> {
     let mut properties = HashMap::new();
 
     for (key, value) in data {
-        if FrontmatterKey(key).should_skip() {
+        if FrontmatterKey::new(key).is_reserved() {
             continue;
         }
 
         match value {
+            serde_json::Value::Null => {
+                properties.insert(key.clone(), value.clone());
+            }
             serde_json::Value::String(s) if !contains_wikilink(s) => {
                 properties.insert(key.clone(), value.clone());
             }
             serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
                 properties.insert(key.clone(), value.clone());
             }
-            // Handle single-element arrays: unwrap to scalar.
-            // This ensures YAML like "Owner: [Luca]" or "Owner:\n  - Luca" works correctly.
             serde_json::Value::Array(arr) => {
-                if let [serde_json::Value::String(s)] = arr.as_slice() {
-                    if !contains_wikilink(s) {
-                        properties.insert(key.clone(), serde_json::Value::String(s.clone()));
-                    }
+                if let Some(value) = scalar_array_property_value(arr) {
+                    properties.insert(key.clone(), value);
                 }
             }
             _ => {}
@@ -330,6 +339,26 @@ pub(crate) fn extract_properties(
 /// Resolve `is_a` from frontmatter only.
 pub(crate) fn resolve_is_a(fm_is_a: Option<StringOrList>) -> Option<String> {
     fm_is_a.and_then(|a| a.into_vec().into_iter().next())
+}
+
+pub(crate) fn resolve_note_width(note_width: Option<StringOrList>) -> Option<String> {
+    match note_width
+        .and_then(StringOrList::into_scalar)
+        .map(|value| value.trim().to_ascii_lowercase())
+    {
+        Some(mode) if mode == "normal" || mode == "wide" => Some(mode),
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_note_display(display: Option<StringOrList>) -> Option<String> {
+    match display
+        .and_then(StringOrList::into_scalar)
+        .map(|value| value.trim().to_ascii_lowercase())
+    {
+        Some(mode) if mode == "text" || mode == "sheet" => Some(mode),
+        _ => None,
+    }
 }
 
 /// Convert gray_matter::Pod to serde_json::Value
@@ -403,7 +432,7 @@ impl<'a> YamlLine<'a> {
             return None;
         }
         let (key, _) = self.0.split_once(':')?;
-        Some(key.trim().trim_matches('"'))
+        Some(key.trim().trim_matches('"').trim_matches('\''))
     }
 
     fn list_item(self) -> Option<&'a str> {
@@ -477,6 +506,24 @@ fn flush_list(
     }
 }
 
+/// Type status is both semantic metadata and a valued instance default.
+/// Keep its source spelling so new instances retain the author's property key.
+fn type_instance_properties(
+    data: &HashMap<String, serde_json::Value>,
+    frontmatter: &Frontmatter,
+) -> HashMap<String, serde_json::Value> {
+    let mut properties = extract_properties(data);
+    if resolve_is_a(frontmatter.is_a.clone()).as_deref() != Some("Type") {
+        return properties;
+    }
+    for (key, value) in data {
+        if FrontmatterKey::new(key).normalized() == "status" {
+            properties.insert(key.clone(), value.clone());
+        }
+    }
+    properties
+}
+
 /// Extract frontmatter, relationships, and custom properties from parsed gray_matter data.
 /// When gray_matter fails to parse YAML (e.g. malformed quotes from Notion exports),
 /// `raw_content` is used as a fallback: simple key:value pairs are extracted line-by-line
@@ -502,9 +549,7 @@ pub(crate) fn extract_fm_and_rels(
             }
         }
     };
-    (
-        parse_frontmatter(&json_map),
-        extract_relationships(&json_map),
-        extract_properties(&json_map),
-    )
+    let frontmatter = parse_frontmatter(&json_map, raw_content);
+    let properties = type_instance_properties(&json_map, &frontmatter);
+    (frontmatter, extract_relationships(&json_map), properties)
 }

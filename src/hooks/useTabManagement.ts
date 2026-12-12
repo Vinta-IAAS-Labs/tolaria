@@ -1,6 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { invoke } from '@tauri-apps/api/core'
-import { isTauri, mockInvoke } from '../mock-tauri'
 import type { VaultEntry } from '../types'
 import {
   beginNoteOpenTrace,
@@ -8,173 +6,77 @@ import {
   finishNoteOpenTrace,
   markNoteOpenTrace,
 } from '../utils/noteOpenPerformance'
-import { getNoteWindowParams, isNoteWindow } from '../utils/windowMode'
+import {
+  cacheNoteContent as cacheNoteContentInMemory,
+  clearNoteContentCache,
+  getCachedNoteContentEntry,
+  hasResolvedCachedContent,
+  isNoActiveVaultSelectedError,
+  isUnreadableNoteContentError,
+  loadContentForOpen,
+  NOTE_CONTENT_CACHE_LIMIT,
+  NOTE_CONTENT_CACHE_MAX_BYTES,
+  NOTE_CONTENT_ENTRY_MAX_BYTES,
+  NOTE_CONTENT_PREFETCH_CONCURRENCY,
+  prefetchNoteContent as prefetchNoteContentInMemory,
+  type NoteContentRequestOptions,
+} from './noteContentCache'
+import { clearParsedNoteBlockCache } from './editorParsedBlockCache'
+import { notePathsMatch } from '../utils/notePathIdentity'
+import { normalizeVaultEntry } from '../utils/vaultMetadataNormalization'
 
 interface Tab {
   entry: VaultEntry
   content: string
 }
 
-type NotePath = VaultEntry['path']
-
-// --- Content prefetch cache ---
-// Stores in-flight or recently loaded note content promises, keyed by path.
-// Cleared on vault reload to prevent stale content after external edits.
-// Latency profile: deduplicates rapid note switches and keeps revisits instant.
-interface NoteContentCacheEntry {
-  path: NotePath
-  promise: Promise<string>
-  value: string | null
-  byteSize: number
+export {
+  NOTE_CONTENT_CACHE_LIMIT,
+  NOTE_CONTENT_CACHE_MAX_BYTES,
+  NOTE_CONTENT_ENTRY_MAX_BYTES,
+  NOTE_CONTENT_PREFETCH_CONCURRENCY,
 }
 
-const prefetchCache = new Map<string, NoteContentCacheEntry>()
-const contentSizeEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
-
-export const NOTE_CONTENT_CACHE_LIMIT = 48
-export const NOTE_CONTENT_ENTRY_MAX_BYTES = 256 * 1024
-export const NOTE_CONTENT_CACHE_MAX_BYTES = 1024 * 1024
-
-function measureNoteContentBytes(content: string): number {
-  return contentSizeEncoder ? contentSizeEncoder.encode(content).byteLength : content.length
+export function prefetchNoteContent(target: string | VaultEntry, options?: NoteContentRequestOptions): void {
+  prefetchNoteContentInMemory(target, options)
 }
 
-function getRetainedPrefetchCacheBytes(): number {
-  let totalBytes = 0
-  for (const entry of prefetchCache.values()) {
-    totalBytes += entry.byteSize
-  }
-  return totalBytes
+export function cacheNoteContent(
+  path: string,
+  content: string,
+  entry?: VaultEntry,
+  options?: NoteContentRequestOptions,
+): void {
+  cacheNoteContentInMemory(path, content, entry, options)
 }
 
-function dropOldestPrefetchEntry(): void {
-  const oldestPath = prefetchCache.keys().next().value
-  if (!oldestPath) return
-  prefetchCache.delete(oldestPath)
-}
-
-function trimPrefetchCache(): void {
-  while (
-    prefetchCache.size > NOTE_CONTENT_CACHE_LIMIT
-    || getRetainedPrefetchCacheBytes() > NOTE_CONTENT_CACHE_MAX_BYTES
-  ) {
-    if (prefetchCache.size === 0) return
-    dropOldestPrefetchEntry()
-  }
-}
-
-function rememberNoteContent(entry: NoteContentCacheEntry): NoteContentCacheEntry {
-  const { path } = entry
-  if (prefetchCache.has(path)) prefetchCache.delete(path)
-  prefetchCache.set(path, entry)
-  trimPrefetchCache()
-  return entry
-}
-
-function retainResolvedNoteContent(entry: NoteContentCacheEntry, content: string): void {
-  const byteSize = measureNoteContentBytes(content)
-  if (byteSize > NOTE_CONTENT_ENTRY_MAX_BYTES) {
-    prefetchCache.delete(entry.path)
-    return
-  }
-
-  entry.value = content
-  entry.byteSize = byteSize
-  rememberNoteContent(entry)
-}
-
-function getNoteContentCommandPayload(path: string): { path: string; vaultPath?: string } {
-  if (!isNoteWindow()) {
-    return { path }
-  }
-
-  const noteWindowParams = getNoteWindowParams()
-  return noteWindowParams
-    ? { path, vaultPath: noteWindowParams.vaultPath }
-    : { path }
-}
-
-function requestNoteContent({ path }: Pick<NoteContentCacheEntry, 'path'>): NoteContentCacheEntry {
-  const cacheEntry: NoteContentCacheEntry = {
-    path,
-    promise: Promise.resolve(''),
-    value: null,
-    byteSize: 0,
-  }
-  const commandPayload = getNoteContentCommandPayload(path)
-  const promise = (isTauri()
-    ? invoke<string>('get_note_content', commandPayload)
-    : mockInvoke<string>('get_note_content', commandPayload)
-  )
-    .then((content) => {
-      retainResolvedNoteContent(cacheEntry, content)
-      return content
-    })
-    .catch((err) => {
-      prefetchCache.delete(path)
-      throw err
-    })
-
-  cacheEntry.promise = promise
-  return rememberNoteContent(cacheEntry)
-}
-
-/** Prefetch a note's content into the in-memory cache.
- *  Safe to call multiple times — deduplicates concurrent requests for the same path.
- *  Cache is short-lived: cleared on vault reload via clearPrefetchCache(). */
-export function prefetchNoteContent(path: string): void {
-  if (prefetchCache.has(path)) return
-  void requestNoteContent({ path }).promise.catch((error) => {
-    if (isNoActiveVaultSelectedError(error) || isUnreadableNoteContentError(error)) return
-    console.warn('Failed to prefetch note content:', error)
-  })
-}
-
-export function cacheNoteContent(path: string, content: string): void {
-  const byteSize = measureNoteContentBytes(content)
-  if (byteSize > NOTE_CONTENT_ENTRY_MAX_BYTES) {
-    prefetchCache.delete(path)
-    return
-  }
-
-  rememberNoteContent({
-    path,
-    promise: Promise.resolve(content),
-    value: content,
-    byteSize,
-  })
-}
-
-/** Clear the prefetch cache. Call on vault reload to prevent stale content. */
+/** Clear note-open caches. Call on vault reload to prevent stale content. */
 export function clearPrefetchCache(): void {
-  prefetchCache.clear()
-}
-
-function getCachedNoteContent(path: string): string | null {
-  return prefetchCache.get(path)?.value ?? null
-}
-
-async function loadNoteContent(path: string, forceFresh = false): Promise<string> {
-  if (forceFresh) return requestNoteContent({ path }).promise
-  return prefetchCache.get(path)?.promise ?? requestNoteContent({ path }).promise
+  clearNoteContentCache()
+  clearParsedNoteBlockCache()
 }
 
 export type { Tab }
 
 interface TabManagementOptions {
   beforeNavigate?: (fromPath: string, toPath: string) => Promise<void>
+  hasUnsavedChanges?: (path: string) => boolean
+  onMissingActiveVault?: (entry: VaultEntry, error: unknown) => void | Promise<void>
   onMissingNotePath?: (entry: VaultEntry, error: unknown) => void | Promise<void>
   onUnreadableNoteContent?: (entry: VaultEntry, error: unknown) => void | Promise<void>
 }
 
 interface NavigateToEntryOptions {
   entry: VaultEntry
+  sourceEntry?: VaultEntry
   forceReload?: boolean
   navSeqRef: React.MutableRefObject<number>
   tabsRef: React.MutableRefObject<Tab[]>
   activeTabPathRef: React.MutableRefObject<string | null>
   setTabs: React.Dispatch<React.SetStateAction<Tab[]>>
   setActiveTabPath: React.Dispatch<React.SetStateAction<string | null>>
+  hasUnsavedChanges?: (path: string) => boolean
+  onMissingActiveVault?: (entry: VaultEntry, error: unknown) => void | Promise<void>
   onMissingNotePath?: (entry: VaultEntry, error: unknown) => void | Promise<void>
   onUnreadableNoteContent?: (entry: VaultEntry, error: unknown) => void | Promise<void>
 }
@@ -188,16 +90,14 @@ function syncActiveTabPath(
   setActiveTabPath(path)
 }
 
-function normalizeComparablePath(path: string): string {
-  return path
-    .replaceAll('\\', '/')
-    .replace(/^\/private\/tmp(?=\/|$)/u, '/tmp')
-    .replace(/\/+$/u, '')
-}
-
-function pathsMatch(leftPath: string | null, rightPath: string | null): boolean {
-  if (!leftPath || !rightPath) return false
-  return normalizeComparablePath(leftPath) === normalizeComparablePath(rightPath)
+function resetRequestedPathIfStillPending(
+  requestedActiveTabPathRef: React.MutableRefObject<string | null>,
+  activeTabPathRef: React.MutableRefObject<string | null>,
+  pendingPath: string,
+) {
+  if (requestedActiveTabPathRef.current === pendingPath) {
+    requestedActiveTabPathRef.current = activeTabPathRef.current
+  }
 }
 
 function setSingleTab(
@@ -217,41 +117,46 @@ function clearTabs(
   setTabs([])
 }
 
+function normalizeOpenEntry(entry: VaultEntry): VaultEntry | null {
+  const path = typeof entry.path === 'string' ? entry.path.trim() : ''
+  if (!path) return null
+  return normalizeVaultEntry({ ...entry, path })
+}
+
+function callbackEntryForLoadFailure(entry: VaultEntry, sourceEntry?: VaultEntry): VaultEntry {
+  return sourceEntry ? { ...sourceEntry, path: entry.path } : entry
+}
+
 function isAlreadyViewingPath(
   tabsRef: React.MutableRefObject<Tab[]>,
   activeTabPathRef: React.MutableRefObject<string | null>,
   path: string,
 ) {
-  return pathsMatch(activeTabPathRef.current, path)
-    || tabsRef.current.some((tab) => pathsMatch(tab.entry.path, path))
+  return notePathsMatch(activeTabPathRef.current, path)
+    || tabsRef.current.some((tab) => notePathsMatch(tab.entry.path, path))
 }
 
 function startEntryNavigation(options: {
   entry: VaultEntry
   navSeqRef: React.MutableRefObject<number>
-  tabsRef: React.MutableRefObject<Tab[]>
   activeTabPathRef: React.MutableRefObject<string | null>
-  setTabs: React.Dispatch<React.SetStateAction<Tab[]>>
   setActiveTabPath: React.Dispatch<React.SetStateAction<string | null>>
 }) {
   const {
     entry,
     navSeqRef,
-    tabsRef,
     activeTabPathRef,
-    setTabs,
     setActiveTabPath,
   } = options
 
   const seq = ++navSeqRef.current
-  const cachedContent = getCachedNoteContent(entry.path)
+  const cachedEntry = getCachedNoteContentEntry(entry.path)
   syncActiveTabPath(activeTabPathRef, setActiveTabPath, entry.path)
-  if (cachedContent !== null) {
+  if (hasResolvedCachedContent(cachedEntry)) {
     markNoteOpenTrace(entry.path, 'cacheReady')
-    setSingleTab(tabsRef, setTabs, { entry, content: cachedContent })
   }
 
-  return { seq, cachedContent }
+  return { seq, cachedEntry }
 }
 
 function openBinaryEntry(options: {
@@ -286,46 +191,30 @@ function isMissingNotePathError(error: unknown): boolean {
   return /does not exist|not found|enoent/i.test(message)
 }
 
-function isNoActiveVaultSelectedError(error: unknown): boolean {
-  const message = error instanceof Error
-    ? error.message
-    : typeof error === 'string'
-      ? error
-      : String(error)
-  return /no active vault selected/i.test(message)
-}
-
-function isUnreadableNoteContentError(error: unknown): boolean {
-  const message = error instanceof Error
-    ? error.message
-    : typeof error === 'string'
-      ? error
-      : String(error)
-  return /not valid utf-8 text|invalid utf-8|stream did not contain valid utf-8/i.test(message)
-}
-
 function shouldApplyLoadedEntry(options: {
   seq: number
   navSeqRef: React.MutableRefObject<number>
-  cachedContent: string | null
   content: string
   forceReload: boolean
   activeTabPathRef: React.MutableRefObject<string | null>
+  tabsRef: React.MutableRefObject<Tab[]>
   path: string
 }) {
   const {
     seq,
     navSeqRef,
-    cachedContent,
     content,
     forceReload,
     activeTabPathRef,
+    tabsRef,
     path,
   } = options
 
   if (navSeqRef.current !== seq) return false
   if (forceReload) return true
-  return cachedContent !== content || !pathsMatch(activeTabPathRef.current, path)
+  if (!notePathsMatch(activeTabPathRef.current, path)) return true
+  const openTab = tabsRef.current.find((tab) => notePathsMatch(tab.entry.path, path))
+  return !openTab || openTab.content !== content
 }
 
 type EntryLoadFailureKind =
@@ -369,22 +258,26 @@ function runEntryFailureCallback(options: {
 function handleRecoverableEntryLoadFailure(options: {
   kind: RecoverableEntryLoadFailureKind
   entry: VaultEntry
+  callbackEntry: VaultEntry
   tabsRef: React.MutableRefObject<Tab[]>
   activeTabPathRef: React.MutableRefObject<string | null>
   setTabs: React.Dispatch<React.SetStateAction<Tab[]>>
   setActiveTabPath: React.Dispatch<React.SetStateAction<string | null>>
   error: unknown
+  onMissingActiveVault?: (entry: VaultEntry, error: unknown) => void | Promise<void>
   onMissingNotePath?: (entry: VaultEntry, error: unknown) => void | Promise<void>
   onUnreadableNoteContent?: (entry: VaultEntry, error: unknown) => void | Promise<void>
 }) {
   const {
     kind,
     entry,
+    callbackEntry,
     tabsRef,
     activeTabPathRef,
     setTabs,
     setActiveTabPath,
     error,
+    onMissingActiveVault,
     onMissingNotePath,
     onUnreadableNoteContent,
   } = options
@@ -401,28 +294,37 @@ function handleRecoverableEntryLoadFailure(options: {
   })
   failNoteOpenTrace(entry.path, kind)
 
+  if (kind === 'missing-active-vault') {
+    runEntryFailureCallback({
+      callback: onMissingActiveVault,
+      entry: callbackEntry,
+      error,
+      warning: 'Failed to handle missing active vault:',
+    })
+    return
+  }
+
   if (kind === 'missing-path') {
     runEntryFailureCallback({
       callback: onMissingNotePath,
-      entry,
+      entry: callbackEntry,
       error,
       warning: 'Failed to handle missing note path:',
     })
     return
   }
 
-  if (kind === 'unreadable-content') {
-    runEntryFailureCallback({
-      callback: onUnreadableNoteContent,
-      entry,
-      error,
-      warning: 'Failed to handle unreadable note content:',
-    })
-  }
+  runEntryFailureCallback({
+    callback: onUnreadableNoteContent,
+    entry: callbackEntry,
+    error,
+    warning: 'Failed to handle unreadable note content:',
+  })
 }
 
 function handleEntryLoadFailure(options: {
   entry: VaultEntry
+  callbackEntry: VaultEntry
   seq: number
   navSeqRef: React.MutableRefObject<number>
   tabsRef: React.MutableRefObject<Tab[]>
@@ -430,11 +332,13 @@ function handleEntryLoadFailure(options: {
   setTabs: React.Dispatch<React.SetStateAction<Tab[]>>
   setActiveTabPath: React.Dispatch<React.SetStateAction<string | null>>
   error: unknown
+  onMissingActiveVault?: (entry: VaultEntry, error: unknown) => void | Promise<void>
   onMissingNotePath?: (entry: VaultEntry, error: unknown) => void | Promise<void>
   onUnreadableNoteContent?: (entry: VaultEntry, error: unknown) => void | Promise<void>
 }) {
   const {
     entry,
+    callbackEntry,
     seq,
     navSeqRef,
     tabsRef,
@@ -442,6 +346,7 @@ function handleEntryLoadFailure(options: {
     setTabs,
     setActiveTabPath,
     error,
+    onMissingActiveVault,
     onMissingNotePath,
     onUnreadableNoteContent,
   } = options
@@ -454,18 +359,25 @@ function handleEntryLoadFailure(options: {
     handleRecoverableEntryLoadFailure({
       kind: failureKind,
       entry,
+      callbackEntry,
       tabsRef,
       activeTabPathRef,
       setTabs,
       setActiveTabPath,
       error,
+      onMissingActiveVault,
       onMissingNotePath,
       onUnreadableNoteContent,
     })
     return
   }
 
-  setSingleTab(tabsRef, setTabs, { entry, content: '' })
+  resetFailedEntrySelection({
+    tabsRef,
+    activeTabPathRef,
+    setTabs,
+    setActiveTabPath,
+  })
   failNoteOpenTrace(entry.path, 'load-failed')
 }
 
@@ -474,8 +386,10 @@ function reopenAlreadyViewingEntry({
   tabsRef,
   activeTabPathRef,
   setActiveTabPath,
-}: Pick<NavigateToEntryOptions, 'entry' | 'tabsRef' | 'activeTabPathRef' | 'setActiveTabPath'>): boolean {
+  hasUnsavedChanges,
+}: Pick<NavigateToEntryOptions, 'entry' | 'tabsRef' | 'activeTabPathRef' | 'setActiveTabPath' | 'hasUnsavedChanges'>): boolean {
   if (!isAlreadyViewingPath(tabsRef, activeTabPathRef, entry.path)) return false
+  if (!hasUnsavedChanges?.(entry.path)) return false
   syncActiveTabPath(activeTabPathRef, setActiveTabPath, entry.path)
   finishNoteOpenTrace(entry.path)
   return true
@@ -484,45 +398,47 @@ function reopenAlreadyViewingEntry({
 async function loadTextEntry(options: Required<Pick<NavigateToEntryOptions, 'forceReload'>> & NavigateToEntryOptions) {
   const {
     entry,
+    sourceEntry,
     forceReload,
     navSeqRef,
     tabsRef,
     activeTabPathRef,
     setTabs,
     setActiveTabPath,
+    onMissingActiveVault,
     onMissingNotePath,
     onUnreadableNoteContent,
   } = options
 
-  const { seq, cachedContent } = startEntryNavigation({
+  const { seq, cachedEntry } = startEntryNavigation({
     entry,
     navSeqRef,
-    tabsRef,
     activeTabPathRef,
-    setTabs,
     setActiveTabPath,
   })
 
   try {
     markNoteOpenTrace(entry.path, 'contentLoadStart')
-    // Cached content keeps note switches instant, but synced vaults can make
-    // the underlying path disappear between opens. Reopened notes still need a
-    // fresh disk read so missing-file recovery can run.
-    const content = await loadNoteContent(entry.path, forceReload || cachedContent !== null)
+    const content = await loadContentForOpen({
+      entry,
+      forceReload,
+      cachedEntry,
+    })
     markNoteOpenTrace(entry.path, 'contentLoadEnd')
     if (!shouldApplyLoadedEntry({
       seq,
       navSeqRef,
-      cachedContent,
       content,
       forceReload,
       activeTabPathRef,
+      tabsRef,
       path: entry.path,
     })) return
     setSingleTab(tabsRef, setTabs, { entry, content })
   } catch (err) {
     handleEntryLoadFailure({
       entry,
+      callbackEntry: callbackEntryForLoadFailure(entry, sourceEntry),
       seq,
       navSeqRef,
       tabsRef,
@@ -530,6 +446,7 @@ async function loadTextEntry(options: Required<Pick<NavigateToEntryOptions, 'for
       setTabs,
       setActiveTabPath,
       error: err,
+      onMissingActiveVault,
       onMissingNotePath,
       onUnreadableNoteContent,
     })
@@ -554,6 +471,7 @@ export function useTabManagement(options: TabManagementOptions = {}) {
   const [tabs, setTabs] = useState<Tab[]>([])
   const [activeTabPath, setActiveTabPath] = useState<string | null>(null)
   const activeTabPathRef = useRef(activeTabPath)
+  const requestedActiveTabPathRef = useRef<string | null>(activeTabPath)
   useEffect(() => { activeTabPathRef.current = activeTabPath })
   const tabsRef = useRef(tabs)
   useEffect(() => { tabsRef.current = tabs })
@@ -562,6 +480,8 @@ export function useTabManagement(options: TabManagementOptions = {}) {
   const navSeqRef = useRef(0)
   const beforeNavigateSeqRef = useRef(0)
   const beforeNavigate = options.beforeNavigate
+  const hasUnsavedChanges = options.hasUnsavedChanges
+  const onMissingActiveVault = options.onMissingActiveVault
   const onMissingNotePath = options.onMissingNotePath
   const onUnreadableNoteContent = options.onUnreadableNoteContent
 
@@ -571,7 +491,7 @@ export function useTabManagement(options: TabManagementOptions = {}) {
   ) => {
     const seq = ++beforeNavigateSeqRef.current
     const currentPath = activeTabPathRef.current
-    if (beforeNavigate && currentPath && !pathsMatch(currentPath, targetPath)) {
+    if (beforeNavigate && currentPath && !notePathsMatch(currentPath, targetPath)) {
       try {
         markNoteOpenTrace(targetPath, 'beforeNavigateStart')
         await beforeNavigate(currentPath, targetPath)
@@ -579,62 +499,93 @@ export function useTabManagement(options: TabManagementOptions = {}) {
       } catch (err) {
         console.warn('Failed to persist note before navigation:', err)
         failNoteOpenTrace(targetPath, 'before-navigate-failed')
-        return
+        return false
       }
-      if (beforeNavigateSeqRef.current !== seq) return
+      if (beforeNavigateSeqRef.current !== seq) return false
     }
     await navigate()
+    return true
   }, [beforeNavigate])
 
   /** Open a note — replaces the current note (single-note model). */
   const handleSelectNote = useCallback(async (entry: VaultEntry) => {
-    if (!pathsMatch(entry.path, activeTabPathRef.current)) {
-      beginNoteOpenTrace(entry.path, 'select-note')
+    const openEntry = normalizeOpenEntry(entry)
+    if (!openEntry) return
+    requestedActiveTabPathRef.current = openEntry.path
+    const alreadyViewingDirtyEntry = notePathsMatch(openEntry.path, activeTabPathRef.current)
+      && !!hasUnsavedChanges?.(openEntry.path)
+    if (!alreadyViewingDirtyEntry) {
+      beginNoteOpenTrace(openEntry.path, 'select-note')
     }
-    await executeNavigationWithBoundary(entry.path, () => navigateToEntry({
-      entry,
+    const navigated = await executeNavigationWithBoundary(openEntry.path, () => navigateToEntry({
+      entry: openEntry,
+      sourceEntry: entry,
       navSeqRef,
       tabsRef,
       activeTabPathRef,
       setTabs,
       setActiveTabPath,
+      hasUnsavedChanges,
+      onMissingActiveVault,
       onMissingNotePath,
       onUnreadableNoteContent,
     }))
-  }, [executeNavigationWithBoundary, onMissingNotePath, onUnreadableNoteContent])
+    if (!navigated) {
+      resetRequestedPathIfStillPending(requestedActiveTabPathRef, activeTabPathRef, openEntry.path)
+    }
+  }, [executeNavigationWithBoundary, hasUnsavedChanges, onMissingActiveVault, onMissingNotePath, onUnreadableNoteContent])
 
   const handleSwitchTab = useCallback((path: string) => {
+    requestedActiveTabPathRef.current = path
     syncActiveTabPath(activeTabPathRef, setActiveTabPath, path)
   }, [])
 
   /** Open a tab with known content — no IPC round-trip. Used for newly created notes. */
   const openTabWithContent = useCallback((entry: VaultEntry, content: string) => {
-    void executeNavigationWithBoundary(entry.path, () => {
-      setSingleTab(tabsRef, setTabs, { entry, content })
-      syncActiveTabPath(activeTabPathRef, setActiveTabPath, entry.path)
+    const openEntry = normalizeOpenEntry(entry)
+    if (!openEntry) return
+    requestedActiveTabPathRef.current = openEntry.path
+    void executeNavigationWithBoundary(openEntry.path, () => {
+      cacheNoteContent(openEntry.path, content, openEntry)
+      setSingleTab(tabsRef, setTabs, { entry: openEntry, content })
+      syncActiveTabPath(activeTabPathRef, setActiveTabPath, openEntry.path)
+    }).then((navigated) => {
+      if (!navigated) resetRequestedPathIfStillPending(requestedActiveTabPathRef, activeTabPathRef, openEntry.path)
     })
   }, [executeNavigationWithBoundary])
 
   const handleReplaceActiveTab = useCallback(async (entry: VaultEntry) => {
-    if (!pathsMatch(entry.path, activeTabPathRef.current)) {
-      beginNoteOpenTrace(entry.path, 'replace-active-tab')
+    const openEntry = normalizeOpenEntry(entry)
+    if (!openEntry) return
+    requestedActiveTabPathRef.current = openEntry.path
+    const replacingDifferentEntry = !notePathsMatch(openEntry.path, activeTabPathRef.current)
+    if (replacingDifferentEntry) {
+      beginNoteOpenTrace(openEntry.path, 'replace-active-tab')
     }
-    await executeNavigationWithBoundary(entry.path, () => navigateToEntry({
-      entry,
-      forceReload: true,
+    const navigated = await executeNavigationWithBoundary(openEntry.path, () => navigateToEntry({
+      entry: openEntry,
+      sourceEntry: entry,
+      forceReload: !replacingDifferentEntry,
       navSeqRef,
       tabsRef,
       activeTabPathRef,
       setTabs,
       setActiveTabPath,
+      onMissingActiveVault,
       onMissingNotePath,
       onUnreadableNoteContent,
     }))
-  }, [executeNavigationWithBoundary, onMissingNotePath, onUnreadableNoteContent])
+    if (!navigated) {
+      resetRequestedPathIfStillPending(requestedActiveTabPathRef, activeTabPathRef, openEntry.path)
+    }
+  }, [executeNavigationWithBoundary, onMissingActiveVault, onMissingNotePath, onUnreadableNoteContent])
 
   const closeAllTabs = useCallback(() => {
+    navSeqRef.current += 1
+    beforeNavigateSeqRef.current += 1
     tabsRef.current = []
     setTabs([])
+    requestedActiveTabPathRef.current = null
     syncActiveTabPath(activeTabPathRef, setActiveTabPath, null)
   }, [])
 
@@ -643,6 +594,7 @@ export function useTabManagement(options: TabManagementOptions = {}) {
     setTabs,
     activeTabPath,
     activeTabPathRef,
+    requestedActiveTabPathRef,
     handleSelectNote,
     openTabWithContent,
     handleSwitchTab,

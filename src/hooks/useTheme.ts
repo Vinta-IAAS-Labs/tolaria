@@ -3,6 +3,36 @@ import themeConfig from '../theme.json'
 
 type ThemeValue = string | number | Record<string, unknown> | unknown[]
 
+function isThemeBranch(value: ThemeValue): value is Record<string, ThemeValue> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+interface ThemeEntry {
+  key: string
+  cssKey: string
+  value: ThemeValue
+}
+
+function isUnitlessThemeNumber({ key, cssKey }: ThemeEntry): boolean {
+  return /weight|lineHeight|opacity/i.test(key)
+    || cssKey.includes('line-height')
+    || cssKey.includes('font-weight')
+}
+
+function themeCssValue(entry: ThemeEntry, value: string | number): string {
+  if (typeof value !== 'number') return String(value)
+  if (isUnitlessThemeNumber(entry)) return String(value)
+  return `${value}px`
+}
+
+function themeEntryVars(entry: ThemeEntry): Record<string, string> {
+  const { cssKey, value } = entry
+  if (Array.isArray(value)) return {} // skip arrays (e.g. nestedBulletSymbols)
+  if (isThemeBranch(value)) return flattenTheme(value, `${cssKey}-`)
+  if (typeof value !== 'string' && typeof value !== 'number') return {}
+  return { [cssKey]: themeCssValue(entry, value) }
+}
+
 /** Convert a nested theme config object into a flat map of CSS custom properties */
 function flattenTheme(
   obj: Record<string, ThemeValue>,
@@ -11,26 +41,23 @@ function flattenTheme(
   const result: Record<string, string> = {}
 
   for (const [key, value] of Object.entries(obj)) {
-    const cssKey = `${prefix}${camelToKebab(key)}`
-
     if (value === null || value === undefined) continue
-    if (Array.isArray(value)) continue // skip arrays (e.g. nestedBulletSymbols)
-
-    if (typeof value === 'object') {
-      Object.assign(result, flattenTheme(value as Record<string, ThemeValue>, `${cssKey}-`))
-    } else if (typeof value === 'number') {
-      // Numbers that look like px values get 'px' suffix; ratios/weights don't
-      // These are unitless values; everything else gets 'px'
-      const isUnitless = /weight|lineHeight|opacity/i.test(key) ||
-        cssKey.includes('line-height') ||
-        cssKey.includes('font-weight')
-      const needsPx = !isUnitless
-      result[cssKey] = needsPx ? `${value}px` : String(value)
-    } else {
-      result[cssKey] = String(value)
-    }
+    Object.assign(result, themeEntryVars({ key, cssKey: `${prefix}${camelToKebab(key)}`, value }))
   }
 
+  return result
+}
+
+/**
+ * Settings > Appearance sets `--editor-user-font-family` and `--editor-font-scale` on the
+ * document root (see `applyEditorTypography`); every editor font size scales together.
+ */
+function withEditorTypographyOverrides(vars: Record<string, string>): Record<string, string> {
+  const result: Record<string, string> = {}
+  for (const [key, value] of Object.entries(vars)) {
+    Reflect.set(result, key, key.endsWith('-font-size') ? `calc(${value} * var(--editor-font-scale, 1))` : value)
+  }
+  result['--editor-font-family'] = `var(--editor-user-font-family, ${vars['--editor-font-family']})`
   return result
 }
 
@@ -40,7 +67,7 @@ function camelToKebab(str: string): string {
 
 export function useEditorTheme() {
   const { cssVars, styleString } = useMemo(() => {
-    const vars = flattenTheme(themeConfig as Record<string, ThemeValue>)
+    const vars = withEditorTypographyOverrides(flattenTheme(themeConfig as Record<string, ThemeValue>))
     const str = Object.entries(vars)
       .map(([k, v]) => `${k}: ${v};`)
       .join('\n')

@@ -1,27 +1,45 @@
-import { useRef, useState, useCallback, useEffect, useMemo } from 'react'
-import { trackEvent } from '../lib/telemetry'
 import type { EditorView } from '@codemirror/view'
-import { MIN_QUERY_LENGTH } from '../utils/wikilinkSuggestions'
-import { buildTypeEntryMap } from '../utils/typeColors'
-import { NoteSearchList } from './NoteSearchList'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCodeMirror } from '../hooks/useCodeMirror'
+import { useCodeMirrorReadOnly } from '../hooks/useCodeMirrorReadOnly'
+import type { AppLocale } from '../lib/i18n'
+import { trackEvent } from '../lib/telemetry'
+import type { VaultEntry } from '../types'
+import { isLargeTextDocument } from '../utils/largeTextDocument'
 import {
-  buildRawEditorAutocompleteState,
-  buildRawEditorBaseItems,
+  activatePlainTextPasteTarget,
+  type PlainTextPasteTarget,
+  registerPlainTextPasteTarget,
+} from '../utils/plainTextPaste'
+import { rawEditorLanguageIdForPath } from '../utils/rawEditorLanguage'
+import {
   detectYamlError,
-  extractWikilinkQuery,
   getRawEditorDropdownPosition,
-  replaceActiveWikilinkQuery,
   type RawEditorAutocompleteState,
 } from '../utils/rawEditorUtils'
-import { useCodeMirror } from '../hooks/useCodeMirror'
-import type { VaultEntry } from '../types'
-import { translate, type AppLocale } from '../lib/i18n'
+import {
+  clipboardRemoteImages,
+  importRemoteImages,
+  type RemoteImageImportResult,
+  rawRemoteImagePasteText,
+  replaceImportedRemoteImages,
+} from '../utils/remoteImagePaste'
+import { LargeDocumentFallback } from './LargeDocumentFallback'
+import { RawEditorAutocompleteDropdown } from './RawEditorAutocompleteDropdown'
 import { RawEditorFindBar, type RawEditorFindRequest } from './RawEditorFindBar'
+import {
+  RAW_EDITOR_DROPDOWN_MAX_HEIGHT,
+  type RawEditorPendingChangeRefs,
+  type RawEditorSetAutocomplete,
+  useRawEditorAutocompleteController,
+  useRawEditorWikilinkInsertion,
+} from './rawEditorAutocomplete'
 
 export interface RawEditorViewProps {
   content: string
   path: string
   entries: VaultEntry[]
+  sourceEntry?: VaultEntry
   onContentChange: (path: string, content: string) => void
   vaultPath?: string
   onSave: () => void
@@ -30,21 +48,19 @@ export interface RawEditorViewProps {
   latestContentRef?: React.MutableRefObject<string | null>
   locale?: AppLocale
   findRequest?: RawEditorFindRequest | null
+  onImageImportResult?: (result: Pick<RemoteImageImportResult, 'failedCount' | 'totalCount'>) => void
+  /** Offline on the web: the source stays readable and selectable, but cannot change. */
+  readOnly?: boolean
 }
 
 const DEBOUNCE_MS = 500
-const DROPDOWN_MAX_HEIGHT = 200
-
-type PendingChangeRefs = {
-  debounceRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>
-  latestDocRef: React.MutableRefObject<string>
-  onContentChangeRef: React.MutableRefObject<RawEditorViewProps['onContentChange']>
-  pathRef: React.MutableRefObject<string>
-}
+type PendingChangeRefs = RawEditorPendingChangeRefs
 
 function useLatestRef<T>(value: T): React.MutableRefObject<T> {
   const ref = useRef(value)
-  useEffect(() => { ref.current = value }, [value])
+  useEffect(() => {
+    ref.current = value
+  }, [value])
   return ref
 }
 
@@ -59,17 +75,6 @@ function flushPendingRawEditorChange({
   clearTimeout(debounceRef.current)
   debounceRef.current = null
   onContentChangeRef.current(pathRef.current, latestDocRef.current)
-}
-
-function moveRawEditorAutocompleteSelection(
-  autocomplete: RawEditorAutocompleteState,
-  direction: 'next' | 'previous',
-): RawEditorAutocompleteState {
-  const selectedIndex = direction === 'next'
-    ? Math.min(autocomplete.selectedIndex + 1, autocomplete.items.length - 1)
-    : Math.max(autocomplete.selectedIndex - 1, 0)
-
-  return { ...autocomplete, selectedIndex }
 }
 
 function RawEditorYamlErrorBanner({ error }: { error: string | null }) {
@@ -92,41 +97,8 @@ function RawEditorYamlErrorBanner({ error }: { error: string | null }) {
   )
 }
 
-function RawEditorAutocompleteDropdown({
-  autocomplete,
-  onItemHover,
-  position,
-}: {
-  autocomplete: RawEditorAutocompleteState | null
-  onItemHover: (index: number) => void
-  position: { top: number; left: number }
-}) {
-  if (!autocomplete || autocomplete.items.length === 0) return null
-
-  return (
-    <div
-      className="fixed z-50 min-w-64 max-w-xs overflow-auto rounded-md border shadow-[0_12px_30px_var(--shadow-dialog)]"
-      style={{
-        top: position.top,
-        left: position.left,
-        maxHeight: DROPDOWN_MAX_HEIGHT,
-        background: 'var(--popover)',
-        borderColor: 'var(--border)',
-      }}
-      data-testid="raw-editor-wikilink-dropdown"
-    >
-      <NoteSearchList
-        items={autocomplete.items}
-        selectedIndex={autocomplete.selectedIndex}
-        getItemKey={(item, i) => `${item.title}-${item.path ?? i}`}
-        onItemClick={(item) => item.onItemClick()}
-        onItemHover={onItemHover}
-      />
-    </div>
-  )
-}
-
 type RawEditorPendingChanges = PendingChangeRefs & {
+  flush: () => void
   handleDocChange: (doc: string) => void
   handleSave: () => void
   yamlError: string | null
@@ -138,7 +110,10 @@ function useRawEditorPendingChanges({
   onContentChange,
   onSave,
   path,
-}: Pick<RawEditorViewProps, 'content' | 'latestContentRef' | 'onContentChange' | 'onSave' | 'path'>): RawEditorPendingChanges {
+}: Pick<
+  RawEditorViewProps,
+  'content' | 'latestContentRef' | 'onContentChange' | 'onSave' | 'path'
+>): RawEditorPendingChanges {
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pathRef = useLatestRef(path)
   const onContentChangeRef = useLatestRef(onContentChange)
@@ -147,10 +122,15 @@ function useRawEditorPendingChanges({
   const latestDocRef = useRef(content)
   const [yamlError, setYamlError] = useState<string | null>(() => detectYamlError(content))
 
-  useEffect(() => { if (latestContentRef) latestContentRef.current = content }, [latestContentRef, content])
-  useEffect(() => { latestContentRefStable.current = latestContentRef }, [latestContentRef])
+  useEffect(() => {
+    if (latestContentRef) latestContentRef.current = content
+  }, [latestContentRef, content])
+  useEffect(() => {
+    latestContentRefStable.current = latestContentRef
+  }, [latestContentRef])
 
-  const handleDocChange = useCallback((doc: string) => {
+  const handleDocChange = useCallback(
+    (doc: string) => {
     latestDocRef.current = doc
     if (latestContentRefStable.current) latestContentRefStable.current.current = doc
     setYamlError(detectYamlError(doc))
@@ -158,21 +138,29 @@ function useRawEditorPendingChanges({
     debounceRef.current = setTimeout(() => {
       onContentChangeRef.current(pathRef.current, doc)
     }, DEBOUNCE_MS)
-  }, [latestContentRefStable, onContentChangeRef, pathRef])
+    },
+    [onContentChangeRef, pathRef],
+  )
+
+  const flush = useCallback(() => {
+    flushPendingRawEditorChange({
+      debounceRef,
+      latestDocRef,
+      onContentChangeRef,
+      pathRef,
+    })
+  }, [onContentChangeRef, pathRef])
 
   const handleSave = useCallback(() => {
-    flushPendingRawEditorChange({ debounceRef, latestDocRef, onContentChangeRef, pathRef })
+    flush()
     onSaveRef.current()
-  }, [onContentChangeRef, onSaveRef, pathRef])
+  }, [flush, onSaveRef])
 
-  useEffect(() => {
-    return () => {
-      flushPendingRawEditorChange({ debounceRef, latestDocRef, onContentChangeRef, pathRef })
-    }
-  }, [onContentChangeRef, pathRef])
+  useEffect(() => flush, [flush])
 
   return {
     debounceRef,
+    flush,
     handleDocChange,
     handleSave,
     latestDocRef,
@@ -182,190 +170,332 @@ function useRawEditorPendingChanges({
   }
 }
 
-type RawEditorAutocompleteDirection = 'next' | 'previous'
-type RawEditorSetAutocomplete = React.Dispatch<React.SetStateAction<RawEditorAutocompleteState | null>>
-type RawEditorTypeEntryMap = ReturnType<typeof buildTypeEntryMap>
-
-function getRawEditorAutocompleteDirection(key: string): RawEditorAutocompleteDirection | null {
-  if (key === 'ArrowDown') return 'next'
-  if (key === 'ArrowUp') return 'previous'
-  return null
-}
-
-function buildNextRawEditorAutocomplete({
-  baseItems,
-  insertWikilinkRef,
-  typeEntryMap,
-  vaultPath,
-  view,
-}: {
-  baseItems: ReturnType<typeof buildRawEditorBaseItems>
-  insertWikilinkRef: React.MutableRefObject<(target: string) => void>
-  typeEntryMap: RawEditorTypeEntryMap
-  vaultPath?: string
-  view: EditorView
-}): RawEditorAutocompleteState | null {
-  const doc = view.state.doc.toString()
-  const cursor = view.state.selection.main.head
-  const query = extractWikilinkQuery(doc, cursor)
-  if (query === null || query.length < MIN_QUERY_LENGTH) return null
-
-  return buildRawEditorAutocompleteState({
-    view,
-    baseItems,
-    query,
-    typeEntryMap,
-    onInsertTarget: (target: string) => insertWikilinkRef.current(target),
-    vaultPath: vaultPath ?? '',
-  })
-}
-
-function useRawEditorAutocompleteEscape(
-  autocomplete: RawEditorAutocompleteState | null,
-  setAutocomplete: RawEditorSetAutocomplete,
-) {
-  return useCallback(() => {
-    if (autocomplete) { setAutocomplete(null); return true }
-    return false
-  }, [autocomplete, setAutocomplete])
-}
-
-function useRawEditorAutocompleteKeyboard(
-  autocomplete: RawEditorAutocompleteState | null,
-  setAutocomplete: RawEditorSetAutocomplete,
-) {
-  return useCallback((e: React.KeyboardEvent) => {
-    if (!autocomplete) return
-
-    if (e.key === 'Enter') {
-      e.preventDefault()
-      autocomplete.items[autocomplete.selectedIndex]?.onItemClick()
-      return
-    }
-
-    const direction = getRawEditorAutocompleteDirection(e.key)
-    if (!direction) return
-
-    e.preventDefault()
-    setAutocomplete(prev => prev ? moveRawEditorAutocompleteSelection(prev, direction) : null)
-  }, [autocomplete, setAutocomplete])
-}
-
-function useRawEditorAutocompleteController({
-  entries,
-  vaultPath,
-}: Pick<RawEditorViewProps, 'entries' | 'vaultPath'>) {
-  const [autocomplete, setAutocomplete] = useState<RawEditorAutocompleteState | null>(null)
-  const typeEntryMap = useMemo(() => buildTypeEntryMap(entries), [entries])
-  const baseItems = useMemo(() => buildRawEditorBaseItems(entries), [entries])
-  const insertWikilinkRef = useRef<(target: string) => void>(() => {})
-
-  const handleCursorActivity = useCallback((view: EditorView) => {
-    setAutocomplete(buildNextRawEditorAutocomplete({
-      baseItems,
-      insertWikilinkRef,
-      typeEntryMap,
-      vaultPath,
-      view,
-    }))
-  }, [baseItems, typeEntryMap, vaultPath])
-
-  const handleItemHover = useCallback((index: number) => {
-    setAutocomplete(prev => prev ? { ...prev, selectedIndex: index } : null)
-  }, [])
-
-  const handleEscape = useRawEditorAutocompleteEscape(autocomplete, setAutocomplete)
-  const handleAutocompleteKey = useRawEditorAutocompleteKeyboard(autocomplete, setAutocomplete)
-
-  return {
-    autocomplete,
-    handleAutocompleteKey,
-    handleCursorActivity,
-    handleEscape,
-    handleItemHover,
-    insertWikilinkRef,
-    setAutocomplete,
-  }
-}
-
-function useRawEditorWikilinkInsertion({
-  debounceRef,
-  insertWikilinkRef,
-  latestDocRef,
-  onContentChangeRef,
-  pathRef,
+function useRawEditorPlainTextPasteTarget({
+  containerRef,
   setAutocomplete,
   viewRef,
-}: PendingChangeRefs & {
-  insertWikilinkRef: React.MutableRefObject<(target: string) => void>
+}: {
+  containerRef: React.RefObject<HTMLDivElement | null>
   setAutocomplete: RawEditorSetAutocomplete
   viewRef: React.MutableRefObject<EditorView | null>
 }) {
-  const applyWikilinkChange = useCallback((view: EditorView, next: { text: string; cursor: number }) => {
-    const doc = view.state.doc.toString()
+  const targetRef = useRef<PlainTextPasteTarget | null>(null)
 
-    view.dispatch({
-      changes: { from: 0, to: doc.length, insert: next.text },
-      selection: { anchor: next.cursor },
-    })
-    trackEvent('wikilink_inserted')
-    setAutocomplete(null)
+  useEffect(() => {
+    const target: PlainTextPasteTarget = {
+      surface: 'raw_editor',
+      contains: (element) => Boolean(element && containerRef.current?.contains(element)),
+      isConnected: () => containerRef.current?.isConnected === true,
+      insert: (text) => {
+        const view = viewRef.current
+        if (!view) return false
 
-    if (debounceRef.current) clearTimeout(debounceRef.current)
-    debounceRef.current = null
-    latestDocRef.current = next.text
-    onContentChangeRef.current(pathRef.current, next.text)
+        view.dispatch({
+          ...view.state.replaceSelection(text),
+          userEvent: 'input.paste',
+        })
+        setAutocomplete(null)
+        view.focus()
+        return true
+      },
+    }
+    targetRef.current = target
+    const unregister = registerPlainTextPasteTarget(target)
 
-    view.focus()
-  }, [debounceRef, latestDocRef, onContentChangeRef, pathRef, setAutocomplete])
+    return () => {
+      unregister()
+      if (targetRef.current === target) {
+        targetRef.current = null
+      }
+    }
+  }, [containerRef, setAutocomplete, viewRef])
 
-  const insertAutocompleteWikilink = useCallback((target: string) => {
-    const view = viewRef.current
-    if (!view) return
-
-    const cursor = view.state.selection.main.head
-    const doc = view.state.doc.toString()
-    const replacement = replaceActiveWikilinkQuery(doc, cursor, target)
-    if (!replacement) return
-
-    applyWikilinkChange(view, replacement)
-  }, [applyWikilinkChange, viewRef])
-
-  useEffect(() => { insertWikilinkRef.current = insertAutocompleteWikilink }, [insertAutocompleteWikilink, insertWikilinkRef])
+  return useCallback(() => {
+    if (targetRef.current) {
+      activatePlainTextPasteTarget(targetRef.current)
+    }
+  }, [])
 }
 
-export function RawEditorView({ content, path, entries, onContentChange, onSave, latestContentRef, vaultPath, locale = 'en', findRequest }: RawEditorViewProps) {
-  const containerRef = useRef<HTMLDivElement>(null)
-  const [rawDoc, setRawDoc] = useState(content)
-  const [findOpen, setFindOpen] = useState(false)
-  const [replaceOpen, setReplaceOpen] = useState(false)
-  const pendingChanges = useRawEditorPendingChanges({ content, latestContentRef, onContentChange, onSave, path })
-  const {
-    autocomplete,
-    handleAutocompleteKey,
-    handleCursorActivity,
-    handleEscape: handleAutocompleteEscape,
-    handleItemHover,
-    insertWikilinkRef,
-    setAutocomplete,
-  } = useRawEditorAutocompleteController({ entries, vaultPath })
+function useRawEditorRemoteImagePaste({
+  onImageImportResult,
+  vaultPath,
+  viewRef,
+}: Pick<RawEditorViewProps, 'onImageImportResult' | 'vaultPath'> & {
+  viewRef: React.MutableRefObject<EditorView | null>
+}) {
+  return useCallback(
+    (event: React.ClipboardEvent<HTMLDivElement>) => {
+    const view = viewRef.current
+    const images = clipboardRemoteImages(event.clipboardData)
+    if (!view || !vaultPath || images.length === 0) return
+
+    event.preventDefault()
+    event.stopPropagation()
+    const insertedText = rawRemoteImagePasteText(event.clipboardData)
+    const selection = view.state.selection.main
+    const insertedFrom = selection.from
+    const insertedTo = insertedFrom + insertedText.length
+    view.dispatch({
+        changes: {
+          from: selection.from,
+          to: selection.to,
+          insert: insertedText,
+        },
+      selection: { anchor: insertedTo },
+      userEvent: 'input.paste',
+    })
+    view.focus()
+
+      void importRemoteImages({ images, vaultPath }).then((result) => {
+      const importedText = replaceImportedRemoteImages({
+        text: insertedText,
+        replacements: result.replacements,
+      })
+        if (
+          canRewriteRawImagePaste({
+        importedText,
+        insertedFrom,
+        insertedText,
+        insertedTo,
+        view,
+        viewRef,
+          })
+        ) {
+        view.dispatch({
+            changes: {
+              from: insertedFrom,
+              to: insertedTo,
+              insert: importedText,
+            },
+          userEvent: 'input.paste',
+        })
+      }
+      onImageImportResult?.({
+        failedCount: result.failedCount,
+        totalCount: result.totalCount,
+      })
+      trackEvent('remote_images_paste_imported', {
+        surface: 'raw_editor',
+        total_count: result.totalCount,
+        success_count: result.totalCount - result.failedCount,
+        failure_count: result.failedCount,
+      })
+    })
+    },
+    [onImageImportResult, vaultPath, viewRef],
+  )
+}
+
+function canRewriteRawImagePaste({
+  importedText,
+  insertedFrom,
+  insertedText,
+  insertedTo,
+  view,
+  viewRef,
+}: {
+  importedText: string
+  insertedFrom: number
+  insertedText: string
+  insertedTo: number
+  view: EditorView
+  viewRef: React.MutableRefObject<EditorView | null>
+}): boolean {
+  if (viewRef.current !== view) return false
+  if (importedText === insertedText) return false
+  return view.state.doc.sliceString(insertedFrom, insertedTo) === insertedText
+}
+
+function useRawEditorDomEvents(
+  rootRef: React.RefObject<HTMLDivElement | null>,
+  activatePlainTextPaste: () => void,
+  flushPendingChange: () => void,
+): void {
+  useEffect(() => {
+    const root = rootRef.current
+    if (!root) return
+    const handleFocusOut = (event: FocusEvent) => {
+      if (event.relatedTarget instanceof Node && root.contains(event.relatedTarget)) return
+      flushPendingChange()
+    }
+    root.addEventListener('focusin', activatePlainTextPaste)
+    root.addEventListener('focusout', handleFocusOut)
+    root.addEventListener('mousedown', activatePlainTextPaste, { capture: true })
+    return () => {
+      root.removeEventListener('focusin', activatePlainTextPaste)
+      root.removeEventListener('focusout', handleFocusOut)
+      root.removeEventListener('mousedown', activatePlainTextPaste, { capture: true })
+    }
+  }, [activatePlainTextPaste, flushPendingChange, rootRef])
+}
+
+function useRawEditorContentSync(options: {
+  content: string
+  findRequest?: RawEditorFindRequest | null
+  path: string
+  setAutocomplete: (value: RawEditorAutocompleteState | null) => void
+  setFindOpen: (value: boolean) => void
+  setRawDoc: (value: string) => void
+  setReplaceOpen: (value: boolean) => void
+}): void {
+  const { content, findRequest, path, setAutocomplete, setFindOpen, setRawDoc, setReplaceOpen } = options
+  useEffect(() => setRawDoc(content), [content, setRawDoc])
+  useEffect(() => {
+    if (!findRequest || findRequest.path !== path) return
+    setAutocomplete(null)
+    setFindOpen(true)
+    setReplaceOpen(findRequest.replace)
+  }, [findRequest, path, setAutocomplete, setFindOpen, setReplaceOpen])
+}
+
+interface RawEditorSurfaceProps {
+  autocomplete: RawEditorAutocompleteState | null
+  containerRef: React.RefObject<HTMLDivElement | null>
+  findOpen: boolean
+  findRequest?: RawEditorFindRequest | null
+  handleItemHover: (index: number) => void
+  handleRemoteImagePaste: (event: React.ClipboardEvent<HTMLDivElement>) => void
+  locale: AppLocale
+  path: string
+  pendingChanges: ReturnType<typeof useRawEditorPendingChanges>
+  rawDoc: string
+  replaceOpen: boolean
+  rootRef: React.RefObject<HTMLDivElement | null>
+  setFindOpen: (value: boolean) => void
+  setReplaceOpen: (value: boolean) => void
+  showFrontmatterWarning: boolean
+  viewRef: React.MutableRefObject<EditorView | null>
+}
+
+function RawEditorSurface(options: RawEditorSurfaceProps) {
+  const { autocomplete, containerRef, findOpen, findRequest, handleItemHover, handleRemoteImagePaste, locale, path, pendingChanges, rawDoc, replaceOpen, rootRef, setFindOpen, setReplaceOpen, showFrontmatterWarning, viewRef } = options
+  const dropdownPosition = getRawEditorDropdownPosition(autocomplete, RAW_EDITOR_DROPDOWN_MAX_HEIGHT, window)
+  return (
+    <div ref={rootRef} className="flex flex-1 flex-col min-h-0 relative" style={{ background: 'var(--background)' }} onPasteCapture={handleRemoteImagePaste}>
+      <RawEditorYamlErrorBanner error={showFrontmatterWarning ? pendingChanges.yamlError : null} />
+      <RawEditorFindBar doc={rawDoc} locale={locale} onClose={() => setFindOpen(false)} onReplaceOpenChange={setReplaceOpen} open={findOpen} path={path} replaceOpen={replaceOpen} request={findRequest} viewRef={viewRef} />
+      <div ref={containerRef} className="raw-editor-codemirror flex flex-1 min-h-0" data-testid="raw-editor-codemirror" role="presentation" />
+      <RawEditorAutocompleteDropdown autocomplete={autocomplete} onItemHover={handleItemHover} position={dropdownPosition} />
+    </div>
+  )
+}
+
+function useRawEditorViewRef(options: {
+  autocompleteController: ReturnType<typeof useRawEditorAutocompleteController>
+  containerRef: React.RefObject<HTMLDivElement | null>
+  content: string
+  findOpen: boolean
+  path: string
+  pendingChanges: ReturnType<typeof useRawEditorPendingChanges>
+  setFindOpen: React.Dispatch<React.SetStateAction<boolean>>
+  setRawDoc: React.Dispatch<React.SetStateAction<string>>
+}) {
+  const { autocompleteController, containerRef, content, findOpen, path, pendingChanges, setFindOpen, setRawDoc } = options
   const handleDocChange = useCallback((doc: string) => {
     setRawDoc(doc)
     pendingChanges.handleDocChange(doc)
-  }, [pendingChanges])
+  }, [pendingChanges, setRawDoc])
   const handleEscape = useCallback(() => {
-    if (handleAutocompleteEscape()) return true
+    if (autocompleteController.handleEscape()) return true
     if (!findOpen) return false
 
     setFindOpen(false)
     return true
-  }, [findOpen, handleAutocompleteEscape])
-  const viewRef = useCodeMirror(containerRef, content, {
-    onDocChange: handleDocChange,
-    onCursorActivity: handleCursorActivity,
-    onSave: pendingChanges.handleSave,
-    onEscape: handleEscape,
+  }, [autocompleteController, findOpen, setFindOpen])
+
+  return useCodeMirror(
+    containerRef,
+    content,
+    {
+      onDocChange: handleDocChange,
+      onCursorActivity: autocompleteController.handleCursorActivity,
+      onSave: pendingChanges.handleSave,
+      onEscape: handleEscape,
+      onSuggestionKey: autocompleteController.handleSuggestionKey,
+    },
+    path,
+  )
+}
+
+function useRawEditorState(options: RawEditorViewProps) {
+  const { content, entries, findRequest, latestContentRef, locale = 'en', onContentChange, onSave, path, sourceEntry, vaultPath } = options
+  const rootRef = useRef<HTMLDivElement>(null)
+  const containerRef = useRef<HTMLDivElement>(null)
+  const [rawDoc, setRawDoc] = useState(content)
+  const [findOpen, setFindOpen] = useState(false)
+  const [replaceOpen, setReplaceOpen] = useState(false)
+  const showFrontmatterWarning = rawEditorLanguageIdForPath(path) === 'markdown'
+  const pendingChanges = useRawEditorPendingChanges({
+    content,
+    latestContentRef,
+    onContentChange,
+    onSave,
+    path,
   })
+  const autocompleteController = useRawEditorAutocompleteController({ entries, sourceEntry, vaultPath })
+  const viewRef = useRawEditorViewRef({
+    autocompleteController,
+    containerRef,
+    content,
+    findOpen,
+    path,
+    pendingChanges,
+    setFindOpen,
+    setRawDoc,
+  })
+
+  return {
+    autocomplete: autocompleteController.autocomplete,
+    containerRef,
+    findOpen,
+    findRequest,
+    handleItemHover: autocompleteController.handleItemHover,
+    insertWikilinkRef: autocompleteController.insertWikilinkRef,
+    locale,
+    path,
+    pendingChanges,
+    rawDoc,
+    replaceOpen,
+    rootRef,
+    setAutocomplete: autocompleteController.setAutocomplete,
+    setFindOpen,
+    setRawDoc,
+    setReplaceOpen,
+    showFrontmatterWarning,
+    vaultPath,
+    viewRef,
+  }
+}
+
+function useRawEditorEffects(
+  options: RawEditorViewProps,
+  state: ReturnType<typeof useRawEditorState>,
+) {
+  const { content, findRequest, onImageImportResult, path } = options
+  const {
+    containerRef,
+    insertWikilinkRef,
+    pendingChanges,
+    rootRef,
+    setAutocomplete,
+    setFindOpen,
+    setRawDoc,
+    setReplaceOpen,
+    vaultPath,
+    viewRef,
+  } = state
+  const handleRemoteImagePaste = useRawEditorRemoteImagePaste({
+    onImageImportResult,
+    vaultPath,
+    viewRef,
+  })
+  const activatePlainTextPaste = useRawEditorPlainTextPasteTarget({
+    containerRef,
+    setAutocomplete,
+    viewRef,
+  })
+  useRawEditorDomEvents(rootRef, activatePlainTextPaste, pendingChanges.flush)
 
   useRawEditorWikilinkInsertion({
     debounceRef: pendingChanges.debounceRef,
@@ -377,44 +507,40 @@ export function RawEditorView({ content, path, entries, onContentChange, onSave,
     viewRef,
   })
 
-  useEffect(() => {
-    setRawDoc(content)
-  }, [content])
+  useRawEditorContentSync({ content, findRequest, path, setAutocomplete, setFindOpen, setRawDoc, setReplaceOpen })
+  return { handleRemoteImagePaste }
+}
 
-  useEffect(() => {
-    if (!findRequest || findRequest.path !== path) return
-    setAutocomplete(null)
-    setFindOpen(true)
-    setReplaceOpen(findRequest.replace)
-  }, [findRequest, path, setAutocomplete])
+export function RawEditorView(options: RawEditorViewProps) {
+  if (isLargeTextDocument(options.content)) {
+    return <LargeDocumentFallback locale={options.locale} />
+  }
+  return <ActiveRawEditorView {...options} />
+}
 
-  const dropdownPosition = getRawEditorDropdownPosition(autocomplete, DROPDOWN_MAX_HEIGHT, window)
+function ActiveRawEditorView(options: RawEditorViewProps) {
+  const state = useRawEditorState(options)
+  useCodeMirrorReadOnly(state.viewRef, options.readOnly === true)
+  const { handleRemoteImagePaste } = useRawEditorEffects(options, state)
 
   return (
-    <div className="flex flex-1 flex-col min-h-0 relative" style={{ background: 'var(--background)' }} onKeyDown={handleAutocompleteKey} role="presentation">
-      <RawEditorYamlErrorBanner error={pendingChanges.yamlError} />
-      <RawEditorFindBar
-        doc={rawDoc}
-        locale={locale}
-        onClose={() => setFindOpen(false)}
-        onReplaceOpenChange={setReplaceOpen}
-        open={findOpen}
-        path={path}
-        replaceOpen={replaceOpen}
-        request={findRequest}
-        viewRef={viewRef}
-      />
-      <div
-        ref={containerRef}
-        className="raw-editor-codemirror flex flex-1 min-h-0"
-        data-testid="raw-editor-codemirror"
-        aria-label={translate(locale, 'editor.raw.label')}
-      />
-      <RawEditorAutocompleteDropdown
-        autocomplete={autocomplete}
-        onItemHover={handleItemHover}
-        position={dropdownPosition}
-      />
-    </div>
+    <RawEditorSurface
+      autocomplete={state.autocomplete}
+      containerRef={state.containerRef}
+      findOpen={state.findOpen}
+      findRequest={state.findRequest}
+      handleItemHover={state.handleItemHover}
+      handleRemoteImagePaste={handleRemoteImagePaste}
+      locale={state.locale}
+      path={state.path}
+      pendingChanges={state.pendingChanges}
+      rawDoc={state.rawDoc}
+      replaceOpen={state.replaceOpen}
+      rootRef={state.rootRef}
+      setFindOpen={state.setFindOpen}
+      setReplaceOpen={state.setReplaceOpen}
+      showFrontmatterWarning={state.showFrontmatterWarning}
+      viewRef={state.viewRef}
+    />
   )
 }

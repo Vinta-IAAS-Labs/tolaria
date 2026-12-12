@@ -1,3 +1,4 @@
+pub(crate) mod keys;
 mod ops;
 #[cfg(test)]
 mod ops_update_tests;
@@ -6,8 +7,32 @@ mod yaml;
 use std::fs;
 use std::path::Path;
 
-pub use ops::update_frontmatter_content;
-pub use yaml::{format_yaml_key, FrontmatterValue};
+pub(crate) use ops::frontmatter_body;
+pub use ops::{extract_frontmatter_title, update_frontmatter_content};
+pub use yaml::{format_yaml_key, FrontmatterScalar, FrontmatterValue};
+
+fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+        })
+}
+
+fn validate_frontmatter_path(path: &str, file_path: &Path) -> Result<(), String> {
+    if !file_path.exists() {
+        return Err(format!("File does not exist: {}", path));
+    }
+
+    if !is_markdown_path(file_path) {
+        return Err(format!(
+            "Frontmatter can only be updated on Markdown notes: {}",
+            path
+        ));
+    }
+
+    Ok(())
+}
 
 /// Helper to read a file, apply a frontmatter transformation, and write back.
 pub fn with_frontmatter<F>(path: &str, transform: F) -> Result<String, String>
@@ -15,9 +40,7 @@ where
     F: FnOnce(&str) -> Result<String, String>,
 {
     let file_path = Path::new(path);
-    if !file_path.exists() {
-        return Err(format!("File does not exist: {}", path));
-    }
+    validate_frontmatter_path(path, file_path)?;
 
     let content =
         fs::read_to_string(file_path).map_err(|e| format!("Failed to read {}: {}", path, e))?;
@@ -59,6 +82,25 @@ mod tests {
     }
 
     #[test]
+    fn test_update_frontmatter_rejects_binary_attachment_before_utf8_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let attachment_dir = dir.path().join("attachments");
+        fs::create_dir_all(&attachment_dir).unwrap();
+        let attachment_path = attachment_dir.join("screenshot.png");
+        fs::write(&attachment_path, [0xff, 0xfe, 0xfd]).unwrap();
+
+        let err = update_frontmatter(
+            attachment_path.to_str().unwrap(),
+            "Status",
+            FrontmatterValue::String("Done".to_string()),
+        )
+        .unwrap_err();
+
+        assert!(err.contains("Frontmatter can only be updated on Markdown notes"));
+        assert!(err.contains("screenshot.png"));
+    }
+
+    #[test]
     fn test_roundtrip_update_string() {
         let content = "---\nStatus: Draft\n---\n# Test\n";
         let updated = update_frontmatter_content(
@@ -84,8 +126,8 @@ mod tests {
             content,
             "aliases",
             Some(FrontmatterValue::List(vec![
-                "A".to_string(),
-                "B".to_string(),
+                FrontmatterScalar::String("A".to_string()),
+                FrontmatterScalar::String("B".to_string()),
             ])),
         )
         .unwrap();
@@ -139,13 +181,13 @@ mod tests {
             (
                 "---\ntype: Type\n---\n# Project\n",
                 "## Objective\n\n## Timeline",
-                &["template: |", "  ## Objective", "type: Type"][..],
+                &["template: \"## Objective\\n\\n## Timeline\"", "type: Type"][..],
                 &[][..],
             ),
             (
                 "---\ntype: Type\ntemplate: |\n  ## Old\n  \n  ## Stuff\ncolor: green\n---\n# Project\n",
                 "## New\n\n## Content",
-                &["  ## New", "color: green"][..],
+                &["template: \"## New\\n\\n## Content\"", "color: green"][..],
                 &["## Old"][..],
             ),
         ];
@@ -208,6 +250,120 @@ mod tests {
             assert!(roundtripped.contains("Describe the goal."));
         } else {
             panic!("Expected hash");
+        }
+    }
+
+    #[test]
+    fn test_desktop_yaml_reader_uses_yaml_12_scalar_types() {
+        let matter = gray_matter::Matter::<gray_matter::engine::YAML>::new();
+        let parsed = matter.parse(
+            "---\nyes_value: yes\nno_value: no\nhex_value: 0x10\noctal_value: 0o17\ntrue_value: true\n---\nBody",
+        );
+        let gray_matter::Pod::Hash(map) = parsed.data.unwrap() else {
+            panic!("Expected frontmatter mapping")
+        };
+
+        assert!(
+            matches!(map.get("yes_value"), Some(gray_matter::Pod::String(value)) if value == "yes")
+        );
+        assert!(
+            matches!(map.get("no_value"), Some(gray_matter::Pod::String(value)) if value == "no")
+        );
+        assert!(matches!(
+            map.get("hex_value"),
+            Some(gray_matter::Pod::Integer(16))
+        ));
+        assert!(matches!(
+            map.get("octal_value"),
+            Some(gray_matter::Pod::Integer(15))
+        ));
+        assert!(matches!(
+            map.get("true_value"),
+            Some(gray_matter::Pod::Boolean(true))
+        ));
+    }
+
+    #[test]
+    fn test_roundtrip_yaml_ambiguous_strings() {
+        let values = [
+            "C:\\notes\\new",
+            "line one\nline two",
+            "yes",
+            "no",
+            "null",
+            "true",
+            "false",
+            "on",
+            "off",
+            "~",
+            "007",
+            "1.5",
+            "0x10",
+            "#tag",
+            ":value",
+            "- item",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{80}",
+            "\u{9f}",
+        ];
+        let matter = gray_matter::Matter::<gray_matter::engine::YAML>::new();
+        for value in values {
+            let updated = update_frontmatter_content(
+                "---\ntype: Type\n---\nBody\n",
+                "v",
+                Some(FrontmatterValue::String(value.to_string())),
+            )
+            .unwrap();
+            let parsed = matter.parse(&updated).data.unwrap();
+            let gray_matter::Pod::Hash(map) = parsed else {
+                panic!("Expected mapping")
+            };
+            assert_eq!(
+                map.get("v").unwrap().as_string().unwrap(),
+                value,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_roundtrip_yaml_escape_sequences() {
+        let matter = gray_matter::Matter::<gray_matter::engine::YAML>::new();
+        for escape in [
+            "\\\\",
+            "\\\"",
+            "\\0",
+            "\\a",
+            "\\b",
+            "\\t",
+            "\\n",
+            "\\v",
+            "\\f",
+            "\\r",
+            "\\e",
+            "\\/",
+            "\\ ",
+            "\\N",
+            "\\_",
+            "\\L",
+            "\\P",
+            "\\x41",
+            "\\u0041",
+            "\\U00000041",
+        ] {
+            let value = format!("prefix {escape}: suffix");
+            let updated = update_frontmatter_content(
+                "---\ntype: Type\n---\nBody\n",
+                "v",
+                Some(FrontmatterValue::String(value.clone())),
+            )
+            .unwrap();
+            let parsed = matter.parse(&updated).data.unwrap();
+            let gray_matter::Pod::Hash(map) = parsed else {
+                panic!("Expected hash")
+            };
+            assert_eq!(map.get("v").unwrap().as_string().unwrap(), value);
         }
     }
 }

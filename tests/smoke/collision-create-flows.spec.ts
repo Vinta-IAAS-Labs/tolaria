@@ -1,4 +1,5 @@
-import { test, expect } from '@playwright/test'
+import { expect, type Page, test } from '@playwright/test'
+
 import fs from 'fs'
 import path from 'path'
 import { createFixtureVaultCopy, openFixtureVaultDesktopHarness, removeFixtureVaultCopy } from '../helpers/fixtureVault'
@@ -12,11 +13,11 @@ function writeFixtureNote(vaultPath: string, filename: string, content: string):
   return notePath
 }
 
-function toast(page: import('@playwright/test').Page) {
+function toast(page: Page) {
   return page.locator('.fixed.bottom-8')
 }
 
-async function createTypeFromCommandPalette(page: import('@playwright/test').Page, typeName: string): Promise<void> {
+async function createTypeFromCommandPalette(page: Page, typeName: string): Promise<void> {
   await openCommandPalette(page)
   await page.locator('input[placeholder="Type a command..."]').fill('new type')
   await page.keyboard.press('Enter')
@@ -95,6 +96,47 @@ test.describe('Collision-safe create flows', () => {
     await expect(input).toBeVisible()
     await expect(toast(page)).toContainText('Cannot create note "Briefing!" because briefing.md already exists')
     expect(fs.readFileSync(collidingPath, 'utf8')).toContain('# Weekly Sync')
+  })
+
+  test('command palette type creation handles the built-in Note type without an unhandled write', async ({ page }) => {
+    const defaultNoteTypePath = writeFixtureNote(
+      tempVaultDir,
+      'note.md',
+      '---\ntype: Type\n---\n# Note\n',
+    )
+
+    await openFixtureVaultDesktopHarness(page, tempVaultDir)
+    await openCommandPalette(page)
+    await page.locator('input[placeholder="Type a command..."]').fill('new type')
+    await page.keyboard.press('Enter')
+
+    const dialog = page.getByRole('dialog', { name: 'Create New Type' })
+    const typeInput = dialog.getByPlaceholder('e.g. Recipe, Book, Habit...')
+    await expect(dialog.getByText('Create New Type', { exact: true })).toBeVisible()
+    await typeInput.fill('Note')
+    await dialog.getByRole('button', { name: 'Create' }).click()
+
+    await expect(dialog).toBeVisible()
+    await expect(toast(page)).toContainText('Type "Note" already exists')
+    expect(fs.readFileSync(defaultNoteTypePath, 'utf8')).toContain('# Note')
+  })
+
+  test('command palette type creation maps the built-in Notes label away from notes.md collisions', async ({ page }) => {
+    const existingNotesPath = writeFixtureNote(
+      tempVaultDir,
+      'notes.md',
+      '---\ntype: Note\n---\n# Meeting Notes\n',
+    )
+    fs.rmSync(path.join(tempVaultDir, 'type', 'note.md'), { force: true })
+    const defaultNoteTypePath = path.join(tempVaultDir, 'note.md')
+
+    await openFixtureVaultDesktopHarness(page, tempVaultDir)
+    await createTypeFromCommandPalette(page, 'Notes')
+
+    await expect.poll(() => fs.existsSync(defaultNoteTypePath)).toBe(true)
+    await expect(toast(page)).toContainText('Type "Notes" created')
+    expect(fs.readFileSync(defaultNoteTypePath, 'utf8')).toContain('# Note')
+    expect(fs.readFileSync(existingNotesPath, 'utf8')).toContain('# Meeting Notes')
   })
 
   test('unicode type creation ignores an unrelated untitled draft filename', async ({ page }) => {

@@ -1,6 +1,4 @@
-import { useCallback, useDeferredValue, useEffect, useRef, useState } from 'react'
-
-const NOTE_LIST_SEARCH_DEBOUNCE_MS = 180
+import { useCallback, useEffect, useRef, useState, useTransition } from 'react'
 
 function normalizeSearch(search: string): string {
   return search.trim().toLowerCase()
@@ -9,18 +7,20 @@ function normalizeSearch(search: string): string {
 export function useNoteListSearchState() {
   const [search, setSearch] = useState('')
   const [searchVisible, setSearchVisible] = useState(false)
-  const [debouncedQuery, setDebouncedQuery] = useState('')
+  const [isSearchPending, startSearchTransition] = useTransition()
   const searchInputRef = useRef<HTMLInputElement>(null)
-  const normalizedSearch = normalizeSearch(search)
-  const query = useDeferredValue(debouncedQuery)
+  const query = normalizeSearch(search)
 
-  useEffect(() => {
-    const timeoutId = window.setTimeout(() => {
-      setDebouncedQuery(normalizedSearch)
-    }, NOTE_LIST_SEARCH_DEBOUNCE_MS)
+  const updateSearch = useCallback((value: string) => {
+    if (normalizeSearch(value).length === 0) {
+      setSearch('')
+      return
+    }
 
-    return () => window.clearTimeout(timeoutId)
-  }, [normalizedSearch])
+    startSearchTransition(() => {
+      setSearch(value)
+    })
+  }, [])
 
   useEffect(() => {
     if (!searchVisible) return
@@ -34,7 +34,6 @@ export function useNoteListSearchState() {
 
   const clearSearch = useCallback(() => {
     setSearch('')
-    setDebouncedQuery('')
   }, [])
 
   const openSearch = useCallback(() => {
@@ -53,18 +52,15 @@ export function useNoteListSearchState() {
     })
   }, [clearSearch])
 
-  const isSearching = normalizedSearch.length > 0
-    && (normalizedSearch !== debouncedQuery || debouncedQuery !== query)
-
   return {
     closeSearch,
-    isSearching,
+    isSearching: isSearchPending,
     openSearch,
     query,
     search,
     searchInputRef,
     searchVisible,
-    setSearch,
+    setSearch: updateSearch,
     toggleSearch,
   }
 }

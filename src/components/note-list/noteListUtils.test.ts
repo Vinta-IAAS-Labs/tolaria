@@ -1,8 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
-import { resolveHeaderTitle, routeNoteClick, type ClickActions } from './noteListUtils'
-import type { SidebarSelection, VaultEntry } from '../../types'
+import { createNoteStatusResolver, resolveHeaderTitle, routeNoteClick } from './noteListUtils'
 
-function makeEntry(path = '/test.md'): VaultEntry {
+function makeEntry(path = '/test.md') {
   return {
     path, filename: 'test.md', title: 'Test', isA: null,
     aliases: [], belongsTo: [], relatedTo: [], status: null,
@@ -15,7 +14,7 @@ function makeEntry(path = '/test.md'): VaultEntry {
   }
 }
 
-function makeActions(): ClickActions {
+function makeActions() {
   return {
     onReplace: vi.fn(),
     onEnterNeighborhood: vi.fn(),
@@ -28,23 +27,31 @@ function makeActions(): ClickActions {
   }
 }
 
-function makeMouseEvent(overrides: Partial<React.MouseEvent> = {}): React.MouseEvent {
-  return { metaKey: false, ctrlKey: false, shiftKey: false, ...overrides } as React.MouseEvent
+function makeMouseEvent(overrides = {}) {
+  return { metaKey: false, ctrlKey: false, shiftKey: false, ...overrides }
+}
+
+function makeStatusResolver(activeStatus, modifiedFiles) {
+  return createNoteStatusResolver(
+    () => activeStatus,
+    modifiedFiles,
+    new Set(modifiedFiles.map((file) => file.path)),
+  )
 }
 
 describe('resolveHeaderTitle', () => {
   it('returns History for the pulse filter', () => {
-    const selection: SidebarSelection = { kind: 'filter', filter: 'pulse' }
+    const selection = { kind: 'filter', filter: 'pulse' }
     expect(resolveHeaderTitle(selection, null)).toBe('History')
   })
 
   it('localizes built-in note list titles', () => {
-    const selection: SidebarSelection = { kind: 'filter', filter: 'archived' }
-    expect(resolveHeaderTitle(selection, null, [], 'zh-Hans')).toBe('归档')
+    const selection = { kind: 'filter', filter: 'archived' }
+    expect(resolveHeaderTitle(selection, null, [], 'zh-CN')).toBe('归档')
   })
 
   it('keeps user-authored view names unchanged', () => {
-    const selection: SidebarSelection = { kind: 'view', filename: 'custom.yml' }
+    const selection = { kind: 'view', filename: 'custom.yml' }
 
     expect(resolveHeaderTitle(selection, null, [{
       filename: 'custom.yml',
@@ -101,5 +108,30 @@ describe('routeNoteClick', () => {
     routeNoteClick(entry, makeMouseEvent({ metaKey: true, shiftKey: true }), actions)
     expect(actions.onReplace).not.toHaveBeenCalled()
     expect(actions.onEnterNeighborhood).not.toHaveBeenCalled()
+  })
+})
+
+describe('createNoteStatusResolver', () => {
+  it('keeps transient note status ahead of repository status', () => {
+    const modifiedFiles = [{
+      path: '/vault/note.md',
+      relativePath: 'note.md',
+      status: 'modified',
+    }]
+    const resolver = makeStatusResolver('unsaved', modifiedFiles)
+
+    expect(resolver('/vault/note.md')).toBe('unsaved')
+  })
+
+  it('uses modified files when active-vault status says the note is clean', () => {
+    const modifiedFiles = [{
+      path: '/other-vault/note.md',
+      relativePath: 'note.md',
+      status: 'untracked',
+      vaultPath: '/other-vault',
+    }]
+    const resolver = makeStatusResolver('clean', modifiedFiles)
+
+    expect(resolver('/other-vault/note.md')).toBe('new')
   })
 })

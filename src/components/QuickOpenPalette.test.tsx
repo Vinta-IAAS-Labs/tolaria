@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { useLayoutEffect } from 'react'
 import { QuickOpenPalette } from './QuickOpenPalette'
 import type { VaultEntry } from '../types'
 
@@ -34,6 +35,18 @@ const entries: VaultEntry[] = [
   makeEntry({ path: '/vault/note/beta.md', title: 'Beta Notes', isA: 'Note', modifiedAt: 1700000002 }),
   makeEntry({ path: '/vault/note/gamma.md', title: 'Gamma Experiment', isA: 'Experiment', modifiedAt: 1700000001 }),
 ]
+
+function CommitKeyPalette({ current, commitKey, onSelect, onClose }: {
+  current: VaultEntry[]
+  commitKey?: string
+  onSelect: (entry: VaultEntry) => void
+  onClose: () => void
+}) {
+  useLayoutEffect(() => {
+    if (commitKey) window.dispatchEvent(new KeyboardEvent('keydown', { key: commitKey }))
+  }, [current, commitKey])
+  return <QuickOpenPalette open entries={current} onSelect={onSelect} onClose={onClose} />
+}
 
 // jsdom doesn't implement scrollIntoView
 Element.prototype.scrollIntoView = vi.fn()
@@ -74,12 +87,67 @@ describe('QuickOpenPalette', () => {
     expect(screen.queryByText('Beta Notes')).not.toBeInTheDocument()
   })
 
+  it('selects the committed results before passive keyboard subscriptions update', () => {
+    const { rerender } = render(
+      <CommitKeyPalette current={[entries[0]]} onSelect={onSelect} onClose={onClose} />,
+    )
+    rerender(<CommitKeyPalette current={[entries[1]]} commitKey="Enter" onSelect={onSelect} onClose={onClose} />)
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(entries[1])
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
   it('shows "No matching notes" when query has no results', () => {
     render(<QuickOpenPalette open={true} entries={entries} onSelect={onSelect} onClose={onClose} />)
     const input = screen.getByPlaceholderText('Search notes...')
     fireEvent.change(input, { target: { value: 'zzzzzzz' } })
 
     expect(screen.getByText('No matching notes')).toBeInTheDocument()
+  })
+
+  it('creates a note from an unmatched query when pressing Enter', async () => {
+    const onCreateNote = vi.fn()
+    render(
+      <QuickOpenPalette
+        open={true}
+        entries={entries}
+        onSelect={onSelect}
+        onCreateNote={onCreateNote}
+        onClose={onClose}
+      />,
+    )
+    fireEvent.change(screen.getByPlaceholderText('Search notes...'), { target: { value: 'New Research Brief' } })
+
+    expect(screen.getByText('Create note "New Research Brief"')).toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'Enter' })
+
+    await waitFor(() => {
+      expect(onCreateNote).toHaveBeenCalledWith('New Research Brief')
+    })
+    expect(onSelect).not.toHaveBeenCalled()
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalled()
+    })
+  })
+
+  it('keeps the palette open when unmatched note creation is rejected', async () => {
+    const onCreateNote = vi.fn().mockResolvedValue(false)
+    render(
+      <QuickOpenPalette
+        open={true}
+        entries={entries}
+        onSelect={onSelect}
+        onCreateNote={onCreateNote}
+        onClose={onClose}
+      />,
+    )
+    fireEvent.change(screen.getByPlaceholderText('Search notes...'), { target: { value: 'Externally Created Note' } })
+    fireEvent.keyDown(window, { key: 'Enter' })
+
+    await waitFor(() => {
+      expect(onCreateNote).toHaveBeenCalledWith('Externally Created Note')
+    })
+    expect(onSelect).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
   })
 
   it('shows type badge for entries with isA', () => {
@@ -115,6 +183,71 @@ describe('QuickOpenPalette', () => {
     expect(onClose).toHaveBeenCalled()
   })
 
+  it('keeps keyboard selection stable when the mouse is already over a result', () => {
+    render(<QuickOpenPalette open={true} entries={entries} onSelect={onSelect} onClose={onClose} />)
+
+    fireEvent.mouseMove(screen.getByText('Gamma Experiment'), {
+      clientX: 10,
+      clientY: 10,
+      screenX: 10,
+      screenY: 10,
+    })
+    fireEvent.keyDown(window, { key: 'ArrowDown' })
+    fireEvent.keyDown(window, { key: 'Enter' })
+
+    expect(onSelect).toHaveBeenCalledWith(entries[1])
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('lets mouse movement take over after the cursor position actually changes', () => {
+    render(<QuickOpenPalette open={true} entries={entries} onSelect={onSelect} onClose={onClose} />)
+
+    fireEvent.mouseMove(screen.getByText('Gamma Experiment'), {
+      clientX: 10,
+      clientY: 10,
+      screenX: 10,
+      screenY: 10,
+    })
+    fireEvent.mouseMove(screen.getByText('Gamma Experiment'), {
+      clientX: 10,
+      clientY: 11,
+      screenX: 10,
+      screenY: 11,
+    })
+    fireEvent.keyDown(window, { key: 'Enter' })
+
+    expect(onSelect).toHaveBeenCalledWith(entries[2])
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('ignores stationary mouse hover again after keyboard navigation changes selection', () => {
+    render(<QuickOpenPalette open={true} entries={entries} onSelect={onSelect} onClose={onClose} />)
+
+    fireEvent.mouseMove(screen.getByText('Gamma Experiment'), {
+      clientX: 10,
+      clientY: 10,
+      screenX: 10,
+      screenY: 10,
+    })
+    fireEvent.mouseMove(screen.getByText('Gamma Experiment'), {
+      clientX: 10,
+      clientY: 11,
+      screenX: 10,
+      screenY: 11,
+    })
+    fireEvent.keyDown(window, { key: 'ArrowUp' })
+    fireEvent.mouseMove(screen.getByText('Gamma Experiment'), {
+      clientX: 10,
+      clientY: 11,
+      screenX: 10,
+      screenY: 11,
+    })
+    fireEvent.keyDown(window, { key: 'Enter' })
+
+    expect(onSelect).toHaveBeenCalledWith(entries[1])
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
   it('does not go below the last item with ArrowDown', () => {
     render(<QuickOpenPalette open={true} entries={entries} onSelect={onSelect} onClose={onClose} />)
 
@@ -141,9 +274,7 @@ describe('QuickOpenPalette', () => {
   it('calls onClose when clicking the backdrop', () => {
     render(<QuickOpenPalette open={true} entries={entries} onSelect={onSelect} onClose={onClose} />)
 
-    // Click the backdrop (outermost div)
-    const backdrop = screen.getByPlaceholderText('Search notes...').closest('.fixed')!
-    fireEvent.click(backdrop)
+    fireEvent.click(screen.getByRole('button', { name: 'Close quick open' }))
 
     expect(onClose).toHaveBeenCalled()
   })

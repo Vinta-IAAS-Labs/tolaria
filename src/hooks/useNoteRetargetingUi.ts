@@ -1,13 +1,12 @@
-import { useCallback, useMemo, useState, type Dispatch, type SetStateAction } from 'react'
+import { type Dispatch, type SetStateAction, useCallback, useMemo, useState } from 'react'
 import type { RetargetOption } from '../components/note-retargeting/RetargetNoteDialog'
 import type { FolderNode, SidebarSelection, VaultEntry } from '../types'
+import { folderPathForRetargetEntry, prependVaultRootFolderDestination } from '../utils/noteRetargetingPaths'
 import type { FrontmatterOpOptions } from './frontmatterOps'
-import { useNoteRetargeting } from './useNoteRetargeting'
+import { type RetargetFolderOption, useNoteRetargeting } from './useNoteRetargeting'
+import { useSidebarNoteDropTargets } from './useSidebarNoteDropTargets'
 
-type DialogState =
-  | { kind: 'type'; notePath: string }
-  | { kind: 'folder'; notePath: string }
-  | null
+type DialogState = { kind: 'type'; notePath: string } | { kind: 'folder'; notePath: string } | null
 
 interface NoteRetargetingUiInput {
   activeEntry: VaultEntry | null
@@ -18,31 +17,13 @@ interface NoteRetargetingUiInput {
   setSelection: (selection: SidebarSelection) => void
   setToastMessage: (message: string | null) => void
   vaultPath: string
-  updateFrontmatter: (
-    path: string,
-    key: string,
-    value: string,
-    options?: FrontmatterOpOptions,
-  ) => Promise<void>
+  updateFrontmatter: (path: string, key: string, value: string, options?: FrontmatterOpOptions) => Promise<void>
   moveNoteToFolder: (
     path: string,
     folderPath: string,
     vaultPath: string,
-    onEntryRenamed: (
-      oldPath: string,
-      newEntry: Partial<VaultEntry> & { path: string },
-      newContent: string,
-    ) => void,
+    onEntryRenamed: (oldPath: string, newEntry: Partial<VaultEntry> & { path: string }, newContent: string) => void,
   ) => Promise<{ new_path: string } | null>
-}
-
-function folderPathForNote(notePath: string, vaultPath: string): string {
-  const normalizedVaultPath = vaultPath.replace(/\/+$/, '')
-  const relativePath = notePath.startsWith(`${normalizedVaultPath}/`)
-    ? notePath.slice(normalizedVaultPath.length + 1)
-    : notePath
-  const lastSlashIndex = relativePath.lastIndexOf('/')
-  return lastSlashIndex >= 0 ? relativePath.slice(0, lastSlashIndex) : ''
 }
 
 function buildTypeOptions(types: string[], entry: VaultEntry | null): RetargetOption[] {
@@ -55,13 +36,13 @@ function buildTypeOptions(types: string[], entry: VaultEntry | null): RetargetOp
 }
 
 function buildFolderOptions(
-  folders: Array<{ path: string; label: string }>,
+  folders: RetargetFolderOption[],
   entry: VaultEntry | null,
   vaultPath: string,
 ): RetargetOption[] {
   if (!entry) return []
 
-  const currentFolderPath = folderPathForNote(entry.path, vaultPath)
+  const currentFolderPath = folderPathForRetargetEntry({ entry, vaultPath })
   return folders.map((folder) => ({
     id: folder.path,
     label: folder.label,
@@ -76,23 +57,29 @@ function resolveDialogEntry(
   activeEntry: VaultEntry | null,
 ): VaultEntry | null {
   if (!dialogState) return null
-  return entries.find((entry) => entry.path === dialogState.notePath)
-    ?? (activeEntry?.path === dialogState.notePath ? activeEntry : null)
+  return (
+    entries.find((entry) => entry.path === dialogState.notePath) ??
+    (activeEntry?.path === dialogState.notePath ? activeEntry : null)
+  )
 }
 
-function hasTypeRetargetDestination(activeEntry: VaultEntry | null, activeNoteBlocked: boolean, types: string[]): boolean {
+function hasTypeRetargetDestination(
+  activeEntry: VaultEntry | null,
+  activeNoteBlocked: boolean,
+  types: string[],
+): boolean {
   return !!activeEntry && !activeNoteBlocked && types.some((type) => type !== activeEntry.isA)
 }
 
 function hasFolderRetargetDestination(
   activeEntry: VaultEntry | null,
   activeNoteBlocked: boolean,
-  folders: Array<{ path: string; label: string }>,
+  folders: RetargetFolderOption[],
   canDropNoteOnFolder: (notePath: string, folderPath: string) => boolean,
 ): boolean {
-  return !!activeEntry
-    && !activeNoteBlocked
-    && folders.some((folder) => canDropNoteOnFolder(activeEntry.path, folder.path))
+  return (
+    !!activeEntry && !activeNoteBlocked && folders.some((folder) => canDropNoteOnFolder(activeEntry.path, folder.path))
+  )
 }
 
 function openDialogForActiveEntry(
@@ -143,13 +130,19 @@ function useNoteRetargetDialogState({
     setDialogState(null)
   }, [])
 
-  const selectType = useCallback(async (type: string) => {
-    return selectFromDialogState(dialogState, 'type', type, changeNoteType)
-  }, [changeNoteType, dialogState])
+  const selectType = useCallback(
+    async (type: string) => {
+      return selectFromDialogState(dialogState, 'type', type, changeNoteType)
+    },
+    [changeNoteType, dialogState],
+  )
 
-  const selectFolder = useCallback(async (folderPath: string) => {
-    return selectFromDialogState(dialogState, 'folder', folderPath, moveIntoFolder)
-  }, [dialogState, moveIntoFolder])
+  const selectFolder = useCallback(
+    async (folderPath: string) => {
+      return selectFromDialogState(dialogState, 'folder', folderPath, moveIntoFolder)
+    },
+    [dialogState, moveIntoFolder],
+  )
 
   return {
     dialogState,
@@ -163,7 +156,7 @@ function useNoteRetargetDialogState({
 
 function buildDialogOptions(
   availableTypes: string[],
-  availableFolders: Array<{ path: string; label: string }>,
+  availableFolders: RetargetFolderOption[],
   dialogEntry: VaultEntry | null,
   vaultPath: string,
 ) {
@@ -180,6 +173,8 @@ function buildNoteRetargetingUiState(params: {
   canMoveActiveNoteToFolder: boolean
   openChangeNoteTypeDialog: () => void
   openMoveNoteToFolderDialog: () => void
+  canDropNoteOnFolder: (notePath: string, folderPath: string) => boolean
+  moveIntoFolder: (notePath: string, folderPath: string) => Promise<'updated' | 'noop' | 'error'>
   typeOptions: RetargetOption[]
   folderOptions: RetargetOption[]
   closeDialog: () => void
@@ -194,6 +189,8 @@ function buildNoteRetargetingUiState(params: {
     canMoveActiveNoteToFolder: params.canMoveActiveNoteToFolder,
     openChangeNoteTypeDialog: params.openChangeNoteTypeDialog,
     openMoveNoteToFolderDialog: params.openMoveNoteToFolderDialog,
+    canDropNoteOnFolder: params.canDropNoteOnFolder,
+    moveIntoFolder: params.moveIntoFolder,
     typeOptions: params.typeOptions,
     folderOptions: params.folderOptions,
     closeDialog: params.closeDialog,
@@ -202,21 +199,57 @@ function buildNoteRetargetingUiState(params: {
   }
 }
 
-export function useNoteRetargetingUi({
-  activeEntry, activeNoteBlocked, entries, folders, selection, setSelection, setToastMessage, vaultPath, updateFrontmatter, moveNoteToFolder,
-}: NoteRetargetingUiInput) {
-  const {
-    availableTypes, availableFolders, canDropNoteOnFolder, changeNoteType, moveIntoFolder,
-  } = useNoteRetargeting({ entries, folders, selection, setSelection, setToastMessage, vaultPath, updateFrontmatter, moveNoteToFolder })
-  const canChangeActiveNoteType = hasTypeRetargetDestination(activeEntry, activeNoteBlocked, availableTypes)
-  const canMoveActiveNoteToFolder = hasFolderRetargetDestination(activeEntry, activeNoteBlocked, availableFolders, canDropNoteOnFolder)
-  const { dialogState, openChangeNoteTypeDialog, openMoveNoteToFolderDialog, closeDialog, selectType, selectFolder } = useNoteRetargetDialogState({
-    activeEntry, canChangeActiveNoteType, canMoveActiveNoteToFolder, changeNoteType, moveIntoFolder,
+function useNoteRetargetingRuntime(options: NoteRetargetingUiInput) {
+  const runtime = useNoteRetargeting(options)
+  useSidebarNoteDropTargets({
+    canDropNoteOnType: runtime.canDropNoteOnType,
+    canDropNoteOnFolder: runtime.canDropNoteOnFolder,
+    changeNoteType: runtime.changeNoteType,
+    moveNoteToFolder: runtime.moveIntoFolder,
   })
-  const dialogEntry = useMemo(() => resolveDialogEntry(dialogState, entries, activeEntry), [activeEntry, dialogState, entries])
-  const { typeOptions, folderOptions } = buildDialogOptions(availableTypes, availableFolders, dialogEntry, vaultPath)
+  return runtime
+}
+
+export function useNoteRetargetingUi(options: NoteRetargetingUiInput) {
+  const { activeEntry, activeNoteBlocked, entries, vaultPath } = options
+  const { availableTypes, availableFolders, canDropNoteOnFolder, changeNoteType, moveIntoFolder } =
+    useNoteRetargetingRuntime(options)
+  const folderDestinations = useMemo<RetargetFolderOption[]>(() => {
+    return prependVaultRootFolderDestination(availableFolders, vaultPath)
+  }, [availableFolders, vaultPath])
+  const canChangeActiveNoteType = hasTypeRetargetDestination(activeEntry, activeNoteBlocked, availableTypes)
+  const canMoveActiveNoteToFolder = hasFolderRetargetDestination(
+    activeEntry,
+    activeNoteBlocked,
+    folderDestinations,
+    canDropNoteOnFolder,
+  )
+  const { dialogState, openChangeNoteTypeDialog, openMoveNoteToFolderDialog, closeDialog, selectType, selectFolder } =
+    useNoteRetargetDialogState({
+      activeEntry,
+      canChangeActiveNoteType,
+      canMoveActiveNoteToFolder,
+      changeNoteType,
+      moveIntoFolder,
+    })
+  const dialogEntry = useMemo(
+    () => resolveDialogEntry(dialogState, entries, activeEntry),
+    [activeEntry, dialogState, entries],
+  )
+  const { typeOptions, folderOptions } = buildDialogOptions(availableTypes, folderDestinations, dialogEntry, vaultPath)
   return buildNoteRetargetingUiState({
-    dialogState, dialogEntry, canChangeActiveNoteType, canMoveActiveNoteToFolder,
-    openChangeNoteTypeDialog, openMoveNoteToFolderDialog, typeOptions, folderOptions, closeDialog, selectType, selectFolder,
+    dialogState,
+    dialogEntry,
+    canChangeActiveNoteType,
+    canMoveActiveNoteToFolder,
+    openChangeNoteTypeDialog,
+    openMoveNoteToFolderDialog,
+    canDropNoteOnFolder,
+    moveIntoFolder,
+    typeOptions,
+    folderOptions,
+    closeDialog,
+    selectType,
+    selectFolder,
   })
 }

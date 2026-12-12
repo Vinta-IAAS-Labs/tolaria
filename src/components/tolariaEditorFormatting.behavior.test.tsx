@@ -2,6 +2,8 @@ import { act, fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 
+const COVERAGE_SHARD_TEST_TIMEOUT_MS = 30_000
+
 const {
   blockHasTypeMock,
   editorHasBlockWithTypeMock,
@@ -33,6 +35,7 @@ vi.mock('@blocknote/react', () => ({
     <div key="boldStyleButton" />,
     <div key="italicStyleButton" />,
     <div key="strikeStyleButton" />,
+    <div key="fileDownloadButton" />,
     <div key="createLinkButton" />,
   ],
   PositionPopover: (props: Record<string, unknown> & { children?: ReactNode }) => {
@@ -61,6 +64,16 @@ vi.mock('@blocknote/react', () => ({
       ),
     },
   }),
+  useDictionary: () => ({
+    formatting_toolbar: {
+      file_download: {
+        tooltip: {
+          file: 'Download file',
+          image: 'Download image',
+        },
+      },
+    },
+  }),
   useEditorState: ({ editor, selector }: { editor: unknown; selector: (context: { editor: unknown }) => unknown }) => selector({ editor }),
   useExtension: () => ({ store: formattingToolbarStore }),
   useExtensionState: () => showState.value,
@@ -68,6 +81,7 @@ vi.mock('@blocknote/react', () => ({
 
 vi.mock('@blocknote/core', () => ({
   blockHasType: blockHasTypeMock,
+  createExtension: (factory: unknown) => factory,
   defaultProps: { textAlignment: 'left' },
   editorHasBlockWithType: editorHasBlockWithTypeMock,
 }))
@@ -89,12 +103,14 @@ vi.mock('@mantine/core', () => ({
   ),
 }))
 
-vi.mock('lucide-react', () => ({
-  Bold: MockIcon,
-  ChevronDown: MockIcon,
-  Code2: MockIcon,
-  Italic: MockIcon,
-  Strikethrough: MockIcon,
+vi.mock('@phosphor-icons/react', () => ({
+  ArrowSquareOut: MockIcon,
+  CaretDown: MockIcon,
+  Code: MockIcon,
+  Highlighter: MockIcon,
+  TextB: MockIcon,
+  TextItalic: MockIcon,
+  TextStrikethrough: MockIcon,
 }))
 
 vi.mock('./tolariaEditorFormattingConfig', () => ({
@@ -109,16 +125,25 @@ vi.mock('./blockNoteFormattingToolbarHoverGuard', () => ({
   useBlockNoteFormattingToolbarHoverGuard: hoverGuardMock,
 }))
 
+vi.mock('../utils/url', () => ({
+  normalizeExternalUrl: vi.fn((url: string) => url),
+  openExternalUrl: vi.fn().mockResolvedValue(undefined),
+  openLocalFile: vi.fn().mockResolvedValue(undefined),
+}))
+
+import { openLocalFile } from '../utils/url'
 import {
   TolariaFormattingToolbar,
   TolariaFormattingToolbarController,
 } from './tolariaEditorFormatting'
 
-function createMockEditor(blockType = 'image') {
+const mockOpenLocalFile = vi.mocked(openLocalFile)
+
+function createMockEditor(blockType = 'image', props: Record<string, unknown> = {}) {
   const selectedBlock = {
     id: 'file-block',
     type: blockType,
-    props: { textAlignment: 'center', level: 1 },
+    props: { textAlignment: 'center', level: 1, ...props },
     content: [{ type: 'text', text: 'Selected block' }],
   }
   const domElement = document.createElement('div')
@@ -133,12 +158,14 @@ function createMockEditor(blockType = 'image') {
         italic: { type: 'italic', propSchema: 'boolean' },
         strike: { type: 'strike', propSchema: 'boolean' },
         code: { type: 'code', propSchema: 'boolean' },
+        highlight: { type: 'highlight', propSchema: 'boolean' },
       },
     },
     prosemirrorState: { selection: { from: 1, to: 5 } },
     domElement,
     focus: vi.fn(),
     getActiveStyles: () => ({ bold: true }),
+    getBlock: vi.fn((id: string) => (id === selectedBlock.id ? selectedBlock : undefined)),
     getSelection: () => ({ blocks: [selectedBlock] }),
     getTextCursorPosition: () => ({ block: selectedBlock }),
     toggleStyles: vi.fn(),
@@ -164,16 +191,48 @@ describe('tolariaEditorFormatting behavior', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /bold/i }))
     fireEvent.click(screen.getByRole('button', { name: /inline code/i }))
+    fireEvent.click(screen.getByRole('button', { name: /highlight/i }))
     fireEvent.click(screen.getByRole('button', { name: 'Heading 1' }))
 
     expect(editor.focus).toHaveBeenCalled()
     expect(editor.toggleStyles).toHaveBeenCalledWith({ bold: true })
     expect(editor.toggleStyles).toHaveBeenCalledWith({ code: true })
+    expect(editor.toggleStyles).toHaveBeenCalledWith({ highlight: true })
     expect(editor.transact).toHaveBeenCalledTimes(1)
     expect(editor.updateBlock).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'file-block' }),
+      'file-block',
       { type: 'heading', props: { level: 1 } },
     )
+  })
+
+  it('ignores stale block-type clicks when the selected block disappeared before the action', () => {
+    const editor = createMockEditor('paragraph')
+    editor.getBlock.mockImplementation(() => {
+      throw new Error('Block with ID file-block not found')
+    })
+    useBlockNoteEditorMock.mockReturnValue(editor)
+
+    render(<TolariaFormattingToolbar />)
+
+    expect(() => {
+      fireEvent.click(screen.getByRole('button', { name: 'Heading 1' }))
+    }).not.toThrow()
+    expect(editor.transact).not.toHaveBeenCalled()
+    expect(editor.updateBlock).not.toHaveBeenCalled()
+  }, COVERAGE_SHARD_TEST_TIMEOUT_MS)
+
+  it('opens selected file blocks through the active vault path', () => {
+    const editor = createMockEditor('file', {
+      url: 'asset://localhost/%2Fvault%2Fattachments%2Freport.pdf',
+    })
+    useBlockNoteEditorMock.mockReturnValue(editor)
+
+    render(<TolariaFormattingToolbar vaultPath="/vault" />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Download file' }))
+
+    expect(editor.focus).toHaveBeenCalled()
+    expect(mockOpenLocalFile).toHaveBeenCalledWith('/vault/attachments/report.pdf', '/vault')
   })
 
   it('controls the floating toolbar placement, hover guard, and escape-key close behavior', () => {
@@ -232,6 +291,29 @@ describe('tolariaEditorFormatting behavior', () => {
         placement: 'top-end',
       }),
     }))
+  })
+
+  it('adds viewport-clamping middleware and preserves caller middleware', () => {
+    const editor = createMockEditor('paragraph')
+    useBlockNoteEditorMock.mockReturnValue(editor)
+
+    render(
+      <TolariaFormattingToolbarController
+        floatingUIOptions={{
+          useFloatingOptions: {
+            middleware: [{ name: 'custom-middleware' } as never],
+          },
+        }}
+      />,
+    )
+
+    const floatingOptions = positionPopoverState.lastProps?.useFloatingOptions as {
+      middleware: Array<{ name: string }>
+    }
+
+    expect(floatingOptions.middleware.map((middleware) => middleware.name)).toEqual(
+      expect.arrayContaining(['custom-middleware', 'tolariaViewportClamp']),
+    )
   })
 
   it('falls back to top-start and focuses the block type trigger on mouse down', () => {
@@ -305,6 +387,181 @@ describe('tolariaEditorFormatting behavior', () => {
     expect(formattingToolbarStore.setState).toHaveBeenCalledWith(false)
   })
 
+  it('deduplicates floating toolbar store writes during close races', () => {
+    const editor = createMockEditor('paragraph')
+    useBlockNoteEditorMock.mockReturnValue(editor)
+
+    render(
+      <TolariaFormattingToolbarController
+        formattingToolbar={() => <button data-testid="toolbar-action" type="button">Toolbar</button>}
+      />,
+    )
+
+    const toolbarWrapper = screen.getByTestId('toolbar-action').parentElement as HTMLElement
+    const floatingOptions = positionPopoverState.lastProps?.useFloatingOptions as {
+      onOpenChange: (open: boolean, event: unknown, reason?: string) => void
+    }
+
+    floatingOptions.onOpenChange(true, undefined)
+    floatingOptions.onOpenChange(false, undefined)
+    floatingOptions.onOpenChange(false, undefined)
+    fireEvent.blur(toolbarWrapper, { relatedTarget: document.body })
+
+    expect(formattingToolbarStore.setState).toHaveBeenCalledTimes(1)
+    expect(formattingToolbarStore.setState).toHaveBeenCalledWith(false)
+  })
+
+  it('hides the floating toolbar while the editor is composing IME text', () => {
+    vi.useFakeTimers()
+    try {
+      const editor = createMockEditor('paragraph')
+      const editorInput = editor.domElement.firstElementChild as HTMLElement
+
+      useBlockNoteEditorMock.mockReturnValue(editor)
+
+      render(<TolariaFormattingToolbarController />)
+
+      expect(positionPopoverState.lastProps).toEqual(expect.objectContaining({
+        position: { from: 1, to: 5 },
+        useFloatingOptions: expect.objectContaining({ open: true }),
+      }))
+
+      act(() => {
+        fireEvent.compositionStart(editorInput)
+      })
+
+      expect(positionPopoverState.lastProps).toEqual(expect.objectContaining({
+        position: undefined,
+        useFloatingOptions: expect.objectContaining({ open: false }),
+      }))
+
+      act(() => {
+        fireEvent.compositionEnd(editorInput)
+      })
+
+      expect(positionPopoverState.lastProps).toEqual(expect.objectContaining({
+        position: undefined,
+        useFloatingOptions: expect.objectContaining({ open: false }),
+      }))
+
+      act(() => {
+        vi.advanceTimersByTime(250)
+      })
+
+      expect(positionPopoverState.lastProps).toEqual(expect.objectContaining({
+        position: { from: 1, to: 5 },
+        useFloatingOptions: expect.objectContaining({ open: true }),
+      }))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the floating toolbar hidden through rapid Zhuyin composition settle cycles', () => {
+    vi.useFakeTimers()
+    try {
+      const editor = createMockEditor('paragraph')
+      const editorInput = editor.domElement.firstElementChild as HTMLElement
+
+      useBlockNoteEditorMock.mockReturnValue(editor)
+
+      render(<TolariaFormattingToolbarController />)
+
+      act(() => {
+        fireEvent.compositionStart(editorInput)
+        fireEvent.compositionEnd(editorInput)
+      })
+
+      expect(positionPopoverState.lastProps).toEqual(expect.objectContaining({
+        position: undefined,
+        useFloatingOptions: expect.objectContaining({ open: false }),
+      }))
+
+      act(() => {
+        vi.advanceTimersByTime(120)
+        fireEvent.compositionStart(editorInput)
+        fireEvent.compositionEnd(editorInput)
+      })
+
+      expect(positionPopoverState.lastProps).toEqual(expect.objectContaining({
+        position: undefined,
+        useFloatingOptions: expect.objectContaining({ open: false }),
+      }))
+
+      act(() => {
+        vi.advanceTimersByTime(249)
+      })
+
+      expect(positionPopoverState.lastProps).toEqual(expect.objectContaining({
+        position: undefined,
+        useFloatingOptions: expect.objectContaining({ open: false }),
+      }))
+
+      act(() => {
+        vi.advanceTimersByTime(1)
+      })
+
+      expect(positionPopoverState.lastProps).toEqual(expect.objectContaining({
+        position: { from: 1, to: 5 },
+        useFloatingOptions: expect.objectContaining({ open: true }),
+      }))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('ignores composition events that start outside the editor', () => {
+    const editor = createMockEditor('paragraph')
+    const outsideInput = document.createElement('input')
+    document.body.appendChild(outsideInput)
+
+    useBlockNoteEditorMock.mockReturnValue(editor)
+
+    render(<TolariaFormattingToolbarController />)
+
+    act(() => {
+      fireEvent.compositionStart(outsideInput)
+    })
+
+    expect(positionPopoverState.lastProps).toEqual(expect.objectContaining({
+      position: { from: 1, to: 5 },
+      useFloatingOptions: expect.objectContaining({ open: true }),
+    }))
+  })
+
+  it('binds composition listeners after BlockNote provides its editor element', () => {
+    const editor = createMockEditor('paragraph')
+    const lateEditorElement = editor.domElement
+    const editorInput = lateEditorElement.firstElementChild as HTMLElement
+
+    editor.domElement = undefined as unknown as HTMLElement
+    useBlockNoteEditorMock.mockReturnValue(editor)
+
+    const { rerender } = render(<TolariaFormattingToolbarController />)
+
+    expect(positionPopoverState.lastProps).toEqual(expect.objectContaining({
+      position: undefined,
+      useFloatingOptions: expect.objectContaining({ open: false }),
+    }))
+
+    editor.domElement = lateEditorElement
+    rerender(<TolariaFormattingToolbarController />)
+
+    expect(positionPopoverState.lastProps).toEqual(expect.objectContaining({
+      position: { from: 1, to: 5 },
+      useFloatingOptions: expect.objectContaining({ open: true }),
+    }))
+
+    act(() => {
+      fireEvent.compositionStart(editorInput)
+    })
+
+    expect(positionPopoverState.lastProps).toEqual(expect.objectContaining({
+      position: undefined,
+      useFloatingOptions: expect.objectContaining({ open: false }),
+    }))
+  })
+
   it('does not open the floating toolbar when the editor anchor element is unavailable', () => {
     const editor = createMockEditor()
     editor.domElement = document.createElement('div')
@@ -330,6 +587,27 @@ describe('tolariaEditorFormatting behavior', () => {
     editor.getTextCursorPosition = vi.fn(() => {
       throw selectionError
     })
+    useBlockNoteEditorMock.mockReturnValue(editor)
+
+    expect(() => {
+      render(
+        <>
+          <TolariaFormattingToolbar />
+          <TolariaFormattingToolbarController />
+        </>,
+      )
+    }).not.toThrow()
+  })
+
+  it('stays stable when BlockNote exposes malformed selection blocks during remount churn', () => {
+    const editor = createMockEditor('paragraph')
+
+    editor.getSelection = vi.fn(() => ({
+      blocks: [undefined, { id: 'partial-block' }],
+    }) as never)
+    editor.getTextCursorPosition = vi.fn(() => ({
+      block: undefined,
+    }) as never)
     useBlockNoteEditorMock.mockReturnValue(editor)
 
     expect(() => {

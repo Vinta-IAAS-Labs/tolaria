@@ -23,6 +23,17 @@ const localStorageMock = (() => {
 })()
 Object.defineProperty(globalThis, 'localStorage', { value: localStorageMock, writable: true })
 
+function withTimezone<T>(timezone: string, fn: () => T): T {
+  const previousTimezone = process.env.TZ
+  process.env.TZ = timezone
+  try {
+    return fn()
+  } finally {
+    if (previousTimezone === undefined) delete process.env.TZ
+    else process.env.TZ = previousTimezone
+  }
+}
+
 describe('detectPropertyType', () => {
   it('detects boolean from value type', () => {
     expect(detectPropertyType('archived', true)).toBe('boolean')
@@ -54,6 +65,19 @@ describe('detectPropertyType', () => {
   it('detects date from date-like key names with date value', () => {
     expect(detectPropertyType('start_date', '2026-06-01')).toBe('date')
     expect(detectPropertyType('scheduled', '2026-02-25')).toBe('date')
+  })
+
+  it('detects empty semantic date properties by key', () => {
+    for (const key of ['date', 'start date', 'due_date', 'deadline', 'due', 'start', 'end', 'scheduled']) {
+      expect(detectPropertyType(key, null)).toBe('date')
+      expect(detectPropertyType(key, '')).toBe('date')
+    }
+    for (const key of ['sender', 'backend', 'weekend', 'candidate', 'updated by']) {
+      expect(detectPropertyType(key, null)).toBe('text')
+      expect(detectPropertyType(key, '')).toBe('text')
+    }
+    expect(detectPropertyType('owner', null)).toBe('text')
+    expect(detectPropertyType('owner', '')).toBe('text')
   })
 
   it('detects date from ISO string even without date key', () => {
@@ -142,6 +166,12 @@ describe('formatDateValue', () => {
     expect(result).toBe('Feb 25, 2026')
   })
 
+  it('formats dates with the selected display format', () => {
+    expect(formatDateValue('2026-05-11', 'us')).toBe('5/11/2026')
+    expect(formatDateValue('2026-05-11', 'european')).toBe('11/5/2026')
+    expect(formatDateValue('2026-05-11', 'iso')).toBe('2026-05-11')
+  })
+
   it('returns original value for non-date strings', () => {
     expect(formatDateValue('not a date')).toBe('not a date')
   })
@@ -154,6 +184,12 @@ describe('toISODate', () => {
 
   it('extracts date from ISO datetime', () => {
     expect(toISODate('2026-02-25T10:00:00')).toBe('2026-02-25')
+  })
+
+  it('keeps local ISO datetime dates stable in positive-offset timezones', () => {
+    withTimezone('Europe/Rome', () => {
+      expect(toISODate('2026-04-29T00:00:00')).toBe('2026-04-29')
+    })
   })
 
   it('returns original value for non-date strings', () => {

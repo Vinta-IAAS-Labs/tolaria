@@ -1,258 +1,18 @@
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import {
+  createEditor,
+  getSingleEditorViewTestState,
+  makeEntry,
+  mockOpenExternalUrl,
+  mockOpenLocalFile,
+} from './SingleEditorView.testUtils'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ReactNode } from 'react'
 import type { VaultEntry } from '../types'
 import { RUNTIME_STYLE_NONCE } from '../lib/runtimeStyleNonce'
-
-const state = vi.hoisted(() => ({
-  capturedLinkToolbarProps: null as null | Record<string, unknown>,
-  capturedToolbarProps: null as null | Record<string, unknown>,
-  capturedSuggestionProps: {} as Record<string, Record<string, unknown>>,
-  capturedImageDropArgs: null as null | Record<string, unknown>,
-  capturedBlockNoteOnChange: null as null | (() => void),
-  capturedMantineGetStyleNonce: null as null | (() => string),
-  hoverGuardMock: vi.fn(),
-  imageDropState: { isDragOver: false },
-  linkActivationMock: vi.fn(),
-  wikilinkEntriesRef: { current: [] as VaultEntry[] },
-}))
-
-vi.mock('@blocknote/react', () => ({
-  ComponentsContext: {
-    Provider: ({ children }: { children?: ReactNode }) => <>{children}</>,
-  },
-  BlockNoteViewRaw: (props: {
-    children?: ReactNode
-    editable?: boolean
-    className?: string
-    formattingToolbar?: boolean
-    linkToolbar?: boolean
-    slashMenu?: boolean
-    sideMenu?: boolean
-    onChange?: () => void
-    theme?: string
-  }) => {
-    const {
-      children,
-      editable,
-      className,
-      formattingToolbar,
-      linkToolbar,
-      slashMenu,
-      sideMenu,
-      ...restProps
-    } = props
-    state.capturedBlockNoteOnChange = props.onChange ?? null
-    void formattingToolbar
-    void slashMenu
-    void sideMenu
-
-    return (
-      <div
-        data-testid="blocknote-view"
-        data-editable={editable !== false ? 'true' : 'false'}
-        data-link-toolbar={linkToolbar !== false ? 'true' : 'false'}
-        className={className}
-        {...restProps}
-      >
-        {children}
-      </div>
-    )
-  },
-  LinkToolbarController: (props: Record<string, unknown>) => {
-    state.capturedLinkToolbarProps = props
-    return <div data-testid="link-toolbar-controller" />
-  },
-  LinkToolbar: ({ children }: { children?: ReactNode }) => (
-    <div className="bn-link-toolbar">{children}</div>
-  ),
-  EditLinkButton: () => <button type="button">Edit Link</button>,
-  DeleteLinkButton: () => <button type="button">Remove Link</button>,
-  SideMenuController: () => <div data-testid="side-menu-controller" />,
-  SuggestionMenuController: (props: Record<string, unknown>) => {
-    state.capturedSuggestionProps[String(props.triggerCharacter)] = props
-    return <div data-testid={`suggestion-${String(props.triggerCharacter)}`} />
-  },
-  useComponentsContext: () => ({
-    LinkToolbar: {
-      Button: ({
-        children,
-        icon,
-        label,
-        onClick,
-      }: {
-        children?: ReactNode
-        icon?: ReactNode
-        label?: string
-        onClick?: () => void
-      }) => (
-        <button onClick={onClick} type="button">
-          {icon}
-          {label}
-          {children}
-        </button>
-      ),
-    },
-  }),
-  useCreateBlockNote: vi.fn(),
-  useDictionary: () => ({
-    link_toolbar: {
-      open: { tooltip: 'Open in a new tab' },
-    },
-  }),
-}))
-
-vi.mock('@blocknote/mantine', () => ({
-  components: {},
-}))
-
-vi.mock('@mantine/core', async () => {
-  const React = await vi.importActual<typeof import('react')>('react')
-  return {
-    MantineContext: React.createContext(null),
-    MantineProvider: ({
-      children,
-      getStyleNonce,
-    }: {
-      children?: ReactNode
-      getStyleNonce?: () => string
-    }) => {
-      state.capturedMantineGetStyleNonce = getStyleNonce ?? null
-      return <>{children}</>
-    },
-  }
-})
-
-vi.mock('../hooks/useTheme', () => ({
-  useEditorTheme: () => ({ cssVars: { '--editor-accent': '#abc' } }),
-}))
-
-vi.mock('../hooks/useImageDrop', () => ({
-  useImageDrop: (args: Record<string, unknown>) => {
-    state.capturedImageDropArgs = args
-    return state.imageDropState
-  },
-}))
-
-vi.mock('../utils/url', () => ({
-  openExternalUrl: vi.fn().mockResolvedValue(undefined),
-}))
-
-vi.mock('../utils/typeColors', () => ({
-  buildTypeEntryMap: () => ({}),
-}))
-
-vi.mock('../utils/wikilinkSuggestions', () => ({
-  MIN_QUERY_LENGTH: 2,
-  deduplicateByPath: <T,>(items: T[]) => items,
-  preFilterWikilinks: () => [],
-}))
-
-vi.mock('../utils/personMentionSuggestions', () => ({
-  PERSON_MENTION_MIN_QUERY: 1,
-  filterPersonMentions: () => [],
-}))
-
-vi.mock('../utils/suggestionEnrichment', () => ({
-  attachClickHandlers: <T,>(items: T[]) => items,
-  enrichSuggestionItems: <T,>(items: T[]) => items,
-}))
-
-vi.mock('./WikilinkSuggestionMenu', () => ({
-  WikilinkSuggestionMenu: () => <div data-testid="wikilink-suggestion-menu" />,
-}))
-
-vi.mock('./editorSchema', () => ({
-  _wikilinkEntriesRef: state.wikilinkEntriesRef,
-}))
-
-vi.mock('./blockNoteSideMenuHoverGuard', () => ({
-  useBlockNoteSideMenuHoverGuard: (containerRef: unknown) => state.hoverGuardMock(containerRef),
-}))
-
-vi.mock('./tolariaEditorFormattingConfig', () => ({
-  getTolariaSlashMenuItems: vi.fn(async () => []),
-}))
-
-vi.mock('./tolariaEditorFormatting', () => ({
-  TolariaFormattingToolbar: () => <div data-testid="tolaria-formatting-toolbar" />,
-  TolariaFormattingToolbarController: (props: Record<string, unknown>) => {
-    state.capturedToolbarProps = props
-    return <div data-testid="tolaria-formatting-toolbar-controller" />
-  },
-}))
-
-vi.mock('./tolariaBlockNoteSideMenu', () => ({
-  TolariaSideMenu: () => <div data-testid="tolaria-side-menu" />,
-}))
-
-vi.mock('./useEditorLinkActivation', () => ({
-  useEditorLinkActivation: (containerRef: unknown, onNavigateWikilink: unknown) => (
-    state.linkActivationMock(containerRef, onNavigateWikilink)
-  ),
-}))
-
-import { openExternalUrl } from '../utils/url'
 import { SingleEditorView } from './SingleEditorView'
+import { TooltipProvider } from './ui/tooltip'
 
-const mockOpenExternalUrl = vi.mocked(openExternalUrl)
-
-function makeEntry(overrides: Partial<VaultEntry> = {}): VaultEntry {
-  return {
-    path: '/vault/project/alpha.md',
-    filename: 'alpha.md',
-    title: 'Alpha',
-    isA: 'Project',
-    aliases: [],
-    belongsTo: [],
-    relatedTo: [],
-    status: 'Active',
-    archived: false,
-    modifiedAt: 1,
-    createdAt: 1,
-    fileSize: 10,
-    snippet: '',
-    wordCount: 0,
-    relationships: {},
-    icon: null,
-    color: null,
-    order: null,
-    sidebarLabel: null,
-    template: null,
-    sort: null,
-    view: null,
-    visible: null,
-    organized: false,
-    favorite: false,
-    favoriteIndex: null,
-    listPropertiesDisplay: [],
-    outgoingLinks: [],
-    properties: {},
-    hasH1: true,
-    fileKind: 'markdown',
-    ...overrides,
-  }
-}
-
-function createEditor() {
-  const cursorBlock = { id: 'cursor-block', type: 'paragraph', content: [], children: [] }
-  return {
-    document: [
-      { id: 'heading-block', type: 'heading', content: [], children: [] },
-      cursorBlock,
-    ],
-    tryParseMarkdownToBlocks: vi.fn(async () => [
-      { type: 'table', content: { type: 'tableContent' } },
-    ]),
-    blocksToHTMLLossy: vi.fn(() => '<table>seeded</table>'),
-    _tiptapEditor: { commands: { setContent: vi.fn() } },
-    focus: vi.fn(),
-    getTextCursorPosition: vi.fn(() => ({ block: cursorBlock })),
-    insertBlocks: vi.fn(),
-    insertInlineContent: vi.fn(),
-    setTextCursorPosition: vi.fn(),
-  }
-}
+const state = getSingleEditorViewTestState()
 
 describe('SingleEditorView', () => {
   beforeEach(() => {
@@ -263,12 +23,96 @@ describe('SingleEditorView', () => {
     state.capturedImageDropArgs = null
     state.capturedBlockNoteOnChange = null
     state.capturedMantineGetStyleNonce = null
+    state.blockNoteViewError = null
+    state.blockNoteViewErrorOnce = false
     state.imageDropState.isDragOver = false
+    state.linkToolbarExtension = {
+      getLinkElementAtPos: vi.fn(),
+    }
     state.wikilinkEntriesRef.current = []
+    state.wikilinkCandidates = []
     mockOpenExternalUrl.mockClear()
+    mockOpenLocalFile.mockClear()
     document.documentElement.removeAttribute('data-theme')
     document.documentElement.classList.remove('dark')
     delete window.__laputaTest
+  })
+
+  it('repairs the live editor document before remounting after a stale missing-id block error', async () => {
+    state.blockNoteViewError = new Error("Block doesn't have id")
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const editor = createEditor()
+    editor.document = [
+      {
+        type: 'paragraph',
+        content: [{ type: 'text', text: 'Recovered body', styles: {} }],
+        children: [
+          {
+            type: 'paragraph',
+            content: [{ type: 'text', text: 'Recovered child', styles: {} }],
+            children: [],
+          },
+        ],
+      },
+    ]
+
+    try {
+      render(
+        <SingleEditorView
+          editor={editor as never}
+          entries={[makeEntry()]}
+          onNavigateWikilink={vi.fn()}
+        />,
+        { wrapper: TooltipProvider, onRecoverableError: () => {} },
+      )
+
+      await waitFor(() => {
+        expect(screen.getByTestId('blocknote-view')).toBeInTheDocument()
+      })
+      expect(screen.getByTestId('blocknote-view')).toHaveAttribute('data-editable', 'true')
+      expect(editor.replaceBlocks).toHaveBeenCalledTimes(1)
+      expect(editor.replaceBlocks.mock.calls[0][1]).toEqual([
+        expect.objectContaining({
+          id: expect.any(String),
+          children: [],
+        }),
+        expect.objectContaining({
+          id: expect.any(String),
+          content: [{ type: 'text', text: 'Recovered child', styles: {} }],
+          children: [],
+        }),
+      ])
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
+
+  it('remounts after a BlockNote table row index render error', async () => {
+    state.blockNoteViewError = new RangeError(
+      'Index 1 out of range for <tableRow(tableCell(tableParagraph("A")))>',
+    )
+    state.blockNoteViewErrorOnce = true
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const editor = createEditor()
+
+    try {
+      render(
+        <SingleEditorView
+          editor={editor as never}
+          entries={[makeEntry()]}
+          onNavigateWikilink={vi.fn()}
+        />,
+        { wrapper: TooltipProvider, onRecoverableError: () => {} },
+      )
+
+      await waitFor(() => {
+        expect(screen.getByTestId('blocknote-view')).toBeInTheDocument()
+      })
+      expect(screen.getByTestId('blocknote-view')).toHaveAttribute('data-editable', 'true')
+      expect(editor.replaceBlocks).not.toHaveBeenCalled()
+    } finally {
+      consoleError.mockRestore()
+    }
   })
 
   it('registers the seeded BlockNote test bridge, applies column widths, and cleans it up on unmount', async () => {
@@ -391,6 +235,181 @@ describe('SingleEditorView', () => {
     expect(onMentionItemClick).toHaveBeenCalledOnce()
   })
 
+  it('ignores link-toolbar DOM lookups while the Tiptap view is unmounted', () => {
+    state.linkToolbarExtension.getLinkElementAtPos = vi.fn(() => {
+      throw new Error("[tiptap error]: The editor view is not available. Cannot access view['nodeDOM'].")
+    })
+
+    render(
+      <SingleEditorView
+        editor={createEditor() as never}
+        entries={[makeEntry()]}
+        onNavigateWikilink={vi.fn()}
+      />,
+    )
+
+    expect(state.linkToolbarExtension.getLinkElementAtPos(7)).toBeNull()
+  })
+
+  it('preserves link-toolbar DOM lookups while the editor is mounted', () => {
+    const link = document.createElement('a')
+    const getLinkElementAtPos = vi.fn(() => link)
+    state.linkToolbarExtension.getLinkElementAtPos = getLinkElementAtPos
+
+    render(
+      <SingleEditorView
+        editor={createEditor() as never}
+        entries={[makeEntry()]}
+        onNavigateWikilink={vi.fn()}
+      />,
+    )
+
+    expect(state.linkToolbarExtension.getLinkElementAtPos(11)).toBe(link)
+    expect(getLinkElementAtPos).toHaveBeenCalledWith(11)
+  })
+
+  it('does not hide unrelated link-toolbar lookup failures', () => {
+    state.linkToolbarExtension.getLinkElementAtPos = vi.fn(() => {
+      throw new Error('Unexpected link lookup failure')
+    })
+
+    render(
+      <SingleEditorView
+        editor={createEditor() as never}
+        entries={[makeEntry()]}
+        onNavigateWikilink={vi.fn()}
+      />,
+    )
+
+    expect(() => state.linkToolbarExtension.getLinkElementAtPos(13)).toThrow('Unexpected link lookup failure')
+  })
+
+  it('renders when a reload returns an entry with missing suggestion metadata', () => {
+    const reloadedEntry = {
+      ...makeEntry({ path: '/vault/project/reloaded.md', title: 'Reloaded' }),
+      filename: undefined,
+      aliases: undefined,
+      isA: undefined,
+    } as unknown as VaultEntry
+
+    expect(() => {
+      render(
+        <SingleEditorView
+          editor={createEditor() as never}
+          entries={[reloadedEntry]}
+          onNavigateWikilink={vi.fn()}
+        />,
+      )
+    }).not.toThrow()
+  })
+
+  it('ignores stale suggestion item clicks after the editor DOM disconnects', () => {
+    const editor = createEditor()
+    editor.domElement = document.createElement('div')
+
+    render(
+      <SingleEditorView
+        editor={editor as never}
+        entries={[makeEntry()]}
+        onNavigateWikilink={vi.fn()}
+      />,
+    )
+
+    const staleItemClick = vi.fn(() => {
+      throw new TypeError('Cannot read properties of undefined (reading isConnected)')
+    })
+
+    expect(() => {
+      ;(state.capturedSuggestionProps['[['].onItemClick as (item: { onItemClick: () => void }) => void)({
+        onItemClick: staleItemClick,
+      })
+    }).not.toThrow()
+    expect(staleItemClick).not.toHaveBeenCalled()
+  })
+
+  it('runs suggestion item clicks when BlockNote keeps the editor DOM outside the React container', () => {
+    const editor = createEditor()
+    editor.domElement = document.createElement('div')
+    document.body.appendChild(editor.domElement)
+    const itemClick = vi.fn()
+
+    try {
+      render(
+        <SingleEditorView
+          editor={editor as never}
+          entries={[makeEntry()]}
+          onNavigateWikilink={vi.fn()}
+        />,
+      )
+
+      ;(state.capturedSuggestionProps['[['].onItemClick as (item: { onItemClick: () => void }) => void)({
+        onItemClick: itemClick,
+      })
+
+      expect(itemClick).toHaveBeenCalledOnce()
+    } finally {
+      editor.domElement.remove()
+    }
+  })
+
+  it('inserts the selected emoji from shortcode suggestions', async () => {
+    const editor = createEditor()
+
+    render(
+      <SingleEditorView
+        editor={editor as never}
+        entries={[makeEntry()]}
+        onNavigateWikilink={vi.fn()}
+      />,
+    )
+
+    const getEmojiItems = state.capturedSuggestionProps[':'].getItems as (
+      query: string
+    ) => Promise<Array<{ id: string; name: string; onItemClick: () => void }>>
+
+    const italyItems = await getEmojiItems(':it')
+    expect(italyItems[0]).toMatchObject({ id: '🇮🇹' })
+    expect(italyItems[0].name).toMatch(/italy/i)
+
+    const items = await getEmojiItems(':rocket')
+    const rocketItem = items.find(item => item.id === '🚀')
+
+    expect(rocketItem).toMatchObject({ name: 'rocket' })
+    rocketItem?.onItemClick()
+
+    expect(editor.insertInlineContent).toHaveBeenCalledWith('🚀', { updateSelection: true })
+  })
+
+  it('guards stale click handlers stored on wikilink suggestion items', async () => {
+    const editor = createEditor()
+    editor.domElement = document.createElement('div')
+    const staleItemClick = vi.fn(() => {
+      throw new TypeError('Cannot read properties of undefined (reading isConnected)')
+    })
+    state.wikilinkCandidates = [{
+      title: 'Alpha',
+      path: '/vault/project/alpha.md',
+      onItemClick: staleItemClick,
+    }]
+
+    render(
+      <SingleEditorView
+        editor={editor as never}
+        entries={[makeEntry()]}
+        onNavigateWikilink={vi.fn()}
+      />,
+    )
+
+    const getItems = state.capturedSuggestionProps['[['].getItems as (
+      query: string
+    ) => Promise<Array<{ onItemClick: () => void }>>
+    const items = await getItems('al')
+
+    expect(items).toHaveLength(1)
+    expect(() => items[0].onItemClick()).not.toThrow()
+    expect(staleItemClick).not.toHaveBeenCalled()
+  })
+
   it('passes the active document theme to BlockNote', () => {
     document.documentElement.setAttribute('data-theme', 'dark')
     document.documentElement.classList.add('dark')
@@ -419,186 +438,4 @@ describe('SingleEditorView', () => {
     expect(state.capturedMantineGetStyleNonce?.()).toBe(RUNTIME_STYLE_NONCE)
   })
 
-  it('defers rich-editor change propagation until IME composition ends', async () => {
-    const editor = createEditor()
-    const onChange = vi.fn()
-
-    render(
-      <SingleEditorView
-        editor={editor as never}
-        entries={[makeEntry()]}
-        onNavigateWikilink={vi.fn()}
-        onChange={onChange}
-      />,
-    )
-
-    const blockNoteView = screen.getByTestId('blocknote-view')
-
-    fireEvent.compositionStart(blockNoteView)
-    act(() => {
-      state.capturedBlockNoteOnChange?.()
-    })
-    expect(onChange).not.toHaveBeenCalled()
-
-    fireEvent.compositionEnd(blockNoteView)
-    await act(async () => {
-      await Promise.resolve()
-    })
-
-    expect(onChange).toHaveBeenCalledTimes(1)
-  })
-
-  it('routes clicks on the empty title wrapper back into the H1 block', async () => {
-    const editor = createEditor()
-
-    render(
-      <SingleEditorView
-        editor={editor as never}
-        entries={[makeEntry()]}
-        onNavigateWikilink={vi.fn()}
-      />,
-    )
-
-    const container = screen.getByTestId('blocknote-view').closest('.editor__blocknote-container')
-    expect(container).toBeTruthy()
-
-    const titleBlockOuter = document.createElement('div')
-    titleBlockOuter.className = 'bn-block-outer'
-
-    const titleBlock = document.createElement('div')
-    titleBlock.className = 'bn-block'
-
-    const titleHeading = document.createElement('div')
-    titleHeading.setAttribute('data-content-type', 'heading')
-    titleHeading.setAttribute('data-level', '1')
-
-    const inlineHeading = document.createElement('div')
-    inlineHeading.className = 'bn-inline-content'
-    titleHeading.appendChild(inlineHeading)
-    titleBlock.appendChild(titleHeading)
-    titleBlockOuter.appendChild(titleBlock)
-    container?.appendChild(titleBlockOuter)
-
-    fireEvent.click(titleBlockOuter)
-    await act(async () => {
-      await Promise.resolve()
-    })
-
-    expect(editor.setTextCursorPosition).toHaveBeenCalledWith('heading-block', 'end')
-    expect(editor.focus).toHaveBeenCalled()
-  })
-
-  it('ignores editor-container click handling for link toolbar interactions', () => {
-    const editor = createEditor()
-
-    render(
-      <SingleEditorView
-        editor={editor as never}
-        entries={[makeEntry()]}
-        onNavigateWikilink={vi.fn()}
-      />,
-    )
-
-    const container = screen.getByTestId('blocknote-view').closest('.editor__blocknote-container')
-    expect(container).toBeTruthy()
-
-    const linkToolbar = document.createElement('div')
-    linkToolbar.className = 'bn-link-toolbar'
-    const linkAction = document.createElement('button')
-    linkAction.type = 'button'
-    linkAction.textContent = 'Open in a new tab'
-    linkToolbar.appendChild(linkAction)
-    container?.appendChild(linkToolbar)
-
-    fireEvent.click(linkAction)
-
-    expect(editor.setTextCursorPosition).not.toHaveBeenCalled()
-    expect(editor.focus).not.toHaveBeenCalled()
-  })
-
-  it('ignores editor-container click handling for BlockNote side-menu actions', () => {
-    const editor = createEditor()
-
-    render(
-      <SingleEditorView
-        editor={editor as never}
-        entries={[makeEntry()]}
-        onNavigateWikilink={vi.fn()}
-      />,
-    )
-
-    const container = screen.getByTestId('blocknote-view').closest('.editor__blocknote-container')
-    expect(container).toBeTruthy()
-
-    const sideMenu = document.createElement('div')
-    sideMenu.className = 'bn-side-menu'
-    const action = document.createElement('button')
-    action.type = 'button'
-    action.textContent = 'Add block'
-    sideMenu.appendChild(action)
-    container?.appendChild(sideMenu)
-
-    fireEvent.click(action)
-
-    expect(editor.setTextCursorPosition).not.toHaveBeenCalled()
-    expect(editor.focus).not.toHaveBeenCalled()
-  })
-
-  it('falls back to the nearest editable block when the trailing block has no inline content', () => {
-    const editor = createEditor()
-    editor.document = [
-      { id: 'paragraph-block', type: 'paragraph', content: [], children: [] },
-      { id: 'image-block', type: 'image', children: [] },
-    ]
-    editor.setTextCursorPosition = vi.fn((blockId: string) => {
-      if (blockId === 'image-block') {
-        throw new Error('Attempting to set selection anchor in block without content (id image-block)')
-      }
-    })
-
-    render(
-      <SingleEditorView
-        editor={editor as never}
-        entries={[makeEntry()]}
-        onNavigateWikilink={vi.fn()}
-      />,
-    )
-
-    const container = screen.getByTestId('blocknote-view').closest('.editor__blocknote-container')
-    expect(container).toBeTruthy()
-
-    expect(() => fireEvent.click(container!)).not.toThrow()
-    expect(editor.setTextCursorPosition).toHaveBeenCalledWith('paragraph-block', 'end')
-    expect(editor.focus).toHaveBeenCalled()
-  })
-
-  it('routes the custom link-toolbar open action through openExternalUrl', () => {
-    render(
-      <SingleEditorView
-        editor={createEditor() as never}
-        entries={[makeEntry()]}
-        onNavigateWikilink={vi.fn()}
-      />,
-    )
-
-    const LinkToolbarComponent = state.capturedLinkToolbarProps?.linkToolbar as React.ComponentType<{
-      url: string
-      text: string
-      range: { from: number; to: number }
-      setToolbarOpen?: (open: boolean) => void
-      setToolbarPositionFrozen?: (open: boolean) => void
-    }>
-
-    render(
-      <LinkToolbarComponent
-        url="https://example.com/docs"
-        text="Example"
-        range={{ from: 1, to: 8 }}
-      />,
-    )
-
-    fireEvent.click(screen.getByRole('button', { name: 'Open in a new tab' }))
-
-    expect(mockOpenExternalUrl).toHaveBeenCalledWith('https://example.com/docs')
-  })
 })

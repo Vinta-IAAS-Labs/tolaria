@@ -1,16 +1,16 @@
-export type AiAgentId = 'claude_code' | 'codex'
+export type AiAgentId = 'claude_code' | 'codex' | 'copilot' | 'opencode' | 'pi' | 'antigravity' | 'kiro' | 'hermes'
+type LegacyAiAgentId = 'gemini'
+type AiAgentsStatusPayload = Partial<Record<AiAgentId | LegacyAiAgentId, { installed?: boolean | null; version?: string | null }>>
 
 export type AiAgentStatus = 'checking' | 'installed' | 'missing'
+export type AiAgentReadiness = 'checking' | 'ready' | 'missing'
 
 export interface AiAgentAvailability {
   status: AiAgentStatus
   version: string | null
 }
 
-export interface AiAgentsStatus {
-  claude_code: AiAgentAvailability
-  codex: AiAgentAvailability
-}
+export type AiAgentsStatus = Record<AiAgentId, AiAgentAvailability>
 
 export interface AiAgentDefinition {
   id: AiAgentId
@@ -34,28 +34,68 @@ export const AI_AGENT_DEFINITIONS: readonly AiAgentDefinition[] = [
     shortLabel: 'Codex',
     installUrl: 'https://developers.openai.com/codex/cli',
   },
+  {
+    id: 'copilot',
+    label: 'GitHub Copilot',
+    shortLabel: 'Copilot',
+    installUrl: 'https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli',
+  },
+  {
+    id: 'opencode',
+    label: 'OpenCode',
+    shortLabel: 'OpenCode',
+    installUrl: 'https://opencode.ai/docs/',
+  },
+  {
+    id: 'pi',
+    label: 'Pi',
+    shortLabel: 'Pi',
+    installUrl: 'https://pi.dev',
+  },
+  {
+    id: 'antigravity',
+    label: 'Antigravity CLI',
+    shortLabel: 'Antigravity',
+    installUrl: 'https://antigravity.google/docs/cli/install',
+  },
+  {
+    id: 'kiro',
+    label: 'Kiro',
+    shortLabel: 'Kiro',
+    installUrl: 'https://kiro.dev/docs/cli',
+  },
+  {
+    id: 'hermes',
+    label: 'Hermes Agent',
+    shortLabel: 'Hermes',
+    installUrl: 'https://hermes-agent.nousresearch.com/docs/getting-started/quickstart',
+  },
 ] as const
 
 export function createAiAgentAvailability(status: AiAgentStatus = 'checking', version: string | null = null): AiAgentAvailability {
   return { status, version }
 }
 
+function createAiAgentsStatus(status: AiAgentStatus): AiAgentsStatus {
+  return Object.fromEntries(
+    AI_AGENT_DEFINITIONS.map((definition) => [
+      definition.id,
+      createAiAgentAvailability(status),
+    ]),
+  ) as AiAgentsStatus
+}
+
 export function createCheckingAiAgentsStatus(): AiAgentsStatus {
-  return {
-    claude_code: createAiAgentAvailability(),
-    codex: createAiAgentAvailability(),
-  }
+  return createAiAgentsStatus('checking')
 }
 
 export function createMissingAiAgentsStatus(): AiAgentsStatus {
-  return {
-    claude_code: createAiAgentAvailability('missing'),
-    codex: createAiAgentAvailability('missing'),
-  }
+  return createAiAgentsStatus('missing')
 }
 
 export function normalizeStoredAiAgent(value: string | null | undefined): AiAgentId | null {
-  if (value === 'claude_code' || value === 'codex') return value
+  if (value === 'gemini') return 'antigravity'
+  if (AI_AGENT_DEFINITIONS.some((definition) => definition.id === value)) return value as AiAgentId
   return null
 }
 
@@ -75,22 +115,32 @@ function normalizeAvailability(agent: { installed?: boolean | null; version?: st
   return createAiAgentAvailability('missing', agent?.version ?? null)
 }
 
-export function normalizeAiAgentsStatus(payload: Partial<Record<AiAgentId, { installed?: boolean | null; version?: string | null }>> | null | undefined): AiAgentsStatus {
-  return {
-    claude_code: normalizeAvailability(payload?.claude_code),
-    codex: normalizeAvailability(payload?.codex),
-  }
+function payloadForAgent(payload: AiAgentsStatusPayload | null | undefined, agent: AiAgentId) {
+  return agent === 'antigravity' ? payload?.antigravity ?? payload?.gemini : payload?.[agent]
 }
 
-export function isAiAgentsStatusChecking(statuses: AiAgentsStatus): boolean {
-  return AI_AGENT_DEFINITIONS.some((definition) => statuses[definition.id].status === 'checking')
+export function normalizeAiAgentsStatus(payload: AiAgentsStatusPayload | null | undefined): AiAgentsStatus {
+  return Object.fromEntries(
+    AI_AGENT_DEFINITIONS.map((definition) => [
+      definition.id,
+      normalizeAvailability(payloadForAgent(payload, definition.id)),
+    ]),
+  ) as AiAgentsStatus
 }
 
-export function isAiAgentInstalled(statuses: AiAgentsStatus, agent: AiAgentId): boolean {
-  return statuses[agent].status === 'installed'
+export function getAiAgentAvailability(statuses: Partial<AiAgentsStatus>, agent: AiAgentId): AiAgentAvailability {
+  return statuses[agent] ?? createAiAgentAvailability('missing')
 }
 
-export function hasAnyInstalledAiAgent(statuses: AiAgentsStatus): boolean {
+export function isAiAgentsStatusChecking(statuses: Partial<AiAgentsStatus>): boolean {
+  return AI_AGENT_DEFINITIONS.some((definition) => getAiAgentAvailability(statuses, definition.id).status === 'checking')
+}
+
+export function isAiAgentInstalled(statuses: Partial<AiAgentsStatus>, agent: AiAgentId): boolean {
+  return getAiAgentAvailability(statuses, agent).status === 'installed'
+}
+
+export function hasAnyInstalledAiAgent(statuses: Partial<AiAgentsStatus>): boolean {
   return AI_AGENT_DEFINITIONS.some((definition) => isAiAgentInstalled(statuses, definition.id))
 }
 

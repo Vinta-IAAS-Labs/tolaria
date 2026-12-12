@@ -1,0 +1,119 @@
+import { Archive, ArrowSquareIn, ArrowSquareOut, GearSix, WarningCircle, X } from '@phosphor-icons/react'
+import { Button } from '@/components/ui/button'
+import { useDragRegion } from '../hooks/useDragRegion'
+import { type AppLocale, translate } from '../lib/i18n'
+import {
+  getVaultAiGuidanceSummary,
+  type VaultAiGuidanceStatus,
+  vaultAiGuidanceNeedsRestore,
+} from '../lib/vaultAiGuidance'
+import type { AiConversation } from './aiWorkspaceConversations'
+import type { AiWorkspaceMode } from './aiWorkspaceSizing'
+
+export function GuidanceWarning({
+  locale,
+  onRestore,
+  status,
+}: {
+  locale: AppLocale
+  onRestore?: () => void
+  status?: VaultAiGuidanceStatus
+}) {
+  if (!status || !vaultAiGuidanceNeedsRestore(status)) return null
+
+  return (
+    <div className="mx-3 my-1 flex shrink-0 items-center gap-2 rounded-xl border-x border-y border-border bg-[var(--surface-button)] px-3 py-2 text-[12px] text-muted-foreground shadow-[var(--shadow-card)]">
+      <WarningCircle size={15} className="shrink-0 text-[var(--accent-yellow)]" />
+      <span className="min-w-0 flex-1">
+        {translate(locale, 'ai.workspace.guidanceWarning', {
+          summary: getVaultAiGuidanceSummary(status),
+        })}
+      </span>
+      {status.canRestore && onRestore && (
+        <Button type="button" variant="outline" size="xs" onClick={onRestore}>
+          {translate(locale, 'ai.workspace.restoreGuidance')}
+        </Button>
+      )}
+    </div>
+  )
+}
+
+interface WorkspaceHeaderProps {
+  conversation: AiConversation
+  archiveDisabled: boolean
+  locale: AppLocale
+  mode: AiWorkspaceMode
+  onArchive: () => void
+  onClose: () => void
+  onDock?: () => void
+  onOpenAiSettings?: () => void
+  onPopOut?: (context?: { activeConversationId?: string }) => void
+}
+
+export function WorkspaceHeader(options: WorkspaceHeaderProps) {
+  const { conversation, archiveDisabled, locale, mode, onArchive, onClose, onDock, onOpenAiSettings, onPopOut } =
+    options
+  const { dragRegionRef } = useDragRegion<HTMLDivElement>()
+  const isDocked = mode === 'docked'
+  const placementLabel = translate(locale, isDocked ? 'ai.workspace.popOut' : 'ai.workspace.dock')
+  const handlePlacement = isDocked ? () => onPopOut?.({ activeConversationId: conversation.id }) : onDock
+
+  return (
+    <div
+      ref={dragRegionRef}
+      className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-3"
+      data-testid="ai-workspace-chat-header"
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="min-w-0 max-w-[260px]">
+          <div className="truncate text-[13px] font-semibold text-foreground">{conversation.title}</div>
+        </div>
+      </div>
+      <div className="flex items-center gap-1">
+        {onOpenAiSettings && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={translate(locale, 'ai.workspace.settings')}
+            title={translate(locale, 'ai.workspace.settings')}
+            onClick={onOpenAiSettings}
+          >
+            <GearSix size={16} />
+          </Button>
+        )}
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label={translate(locale, 'ai.workspace.archive')}
+          title={translate(locale, 'ai.workspace.archive')}
+          disabled={archiveDisabled}
+          onClick={onArchive}
+        >
+          <Archive size={16} />
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label={placementLabel}
+          title={placementLabel}
+          onClick={handlePlacement}
+        >
+          {isDocked ? <ArrowSquareOut size={16} /> : <ArrowSquareIn size={16} />}
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label={translate(locale, 'ai.workspace.close')}
+          title={translate(locale, 'ai.workspace.close')}
+          onClick={onClose}
+        >
+          <X size={16} />
+        </Button>
+      </div>
+    </div>
+  )
+}

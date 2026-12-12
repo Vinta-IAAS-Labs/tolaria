@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { render, screen, act } from '@testing-library/react'
+import { language, syntaxTree } from '@codemirror/language'
+import type { EditorView } from '@codemirror/view'
 import { RawEditorView } from './RawEditorView'
 
 function entry(title: string, path = `/vault/note/${title}.md`) {
@@ -20,6 +22,10 @@ const defaultProps = {
   entries: [entry('Project Alpha'), entry('Meeting Notes')],
   onContentChange: vi.fn(),
   onSave: vi.fn(),
+}
+
+type CodeMirrorHost = HTMLElement & {
+  __cmView?: EditorView
 }
 
 describe('RawEditorView', () => {
@@ -43,15 +49,39 @@ describe('RawEditorView', () => {
     expect(content?.textContent).toContain('title: My Note')
   })
 
-  it('disables native text assistance on the editable CodeMirror surface', () => {
+  it('uses the file extension to parse raw text files for syntax highlighting', () => {
+    render(<RawEditorView
+      {...defaultProps}
+      content="SELECT id FROM notes WHERE archived = false"
+      path="/vault/queries/open-notes.sql"
+    />)
+
+    const container = screen.getByTestId('raw-editor-codemirror') as CodeMirrorHost
+    expect(syntaxTree(container.__cmView!.state).toString()).toContain('Keyword')
+  })
+
+  it('uses the HTML language for standalone HTML source', () => {
+    render(<RawEditorView
+      {...defaultProps}
+      path="/vault/reports/dashboard.html"
+    />)
+
+    const container = screen.getByTestId('raw-editor-codemirror') as CodeMirrorHost
+    const view = container.__cmView
+    expect(view).toBeDefined()
+    if (!view) return
+    expect(view.state.facet(language)?.name).toBe('html')
+  })
+
+  it('keeps the editable CodeMirror surface out of spellcheck without disabling IME autocorrection', () => {
     render(<RawEditorView {...defaultProps} />)
     const container = screen.getByTestId('raw-editor-codemirror')
     const content = container.querySelector('.cm-content')
 
     expect(content).toHaveAttribute('spellcheck', 'false')
-    expect(content).toHaveAttribute('autocorrect', 'off')
     expect(content).toHaveAttribute('autocomplete', 'off')
-    expect(content).toHaveAttribute('autocapitalize', 'off')
+    expect(content).toHaveAttribute('autocorrect', 'on')
+    expect(content).toHaveAttribute('autocapitalize', 'sentences')
   })
 
   it('calls onContentChange when editor content changes (debounced)', async () => {
@@ -80,6 +110,16 @@ describe('RawEditorView', () => {
     render(<RawEditorView {...defaultProps} content="---\ntitle: Bad\n\n# Title" />)
     expect(screen.getByTestId('raw-editor-yaml-error')).toBeInTheDocument()
     expect(screen.getByTestId('raw-editor-yaml-error')).toHaveTextContent('Unclosed frontmatter')
+  })
+
+  it('does not treat YAML document delimiters as Markdown frontmatter errors', () => {
+    render(<RawEditorView
+      {...defaultProps}
+      content="---\nname: raw-yaml\nitems:\n  - one"
+      path="/vault/config/workflow.yaml"
+    />)
+
+    expect(screen.queryByTestId('raw-editor-yaml-error')).not.toBeInTheDocument()
   })
 
   it('does not show YAML error for valid content', () => {

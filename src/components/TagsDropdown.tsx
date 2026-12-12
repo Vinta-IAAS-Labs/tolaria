@@ -1,17 +1,16 @@
 import { useState, useRef, useCallback, useMemo } from 'react'
 import { createPortal } from 'react-dom'
 import { getTagStyle, setTagColor, getTagColorKey } from '../utils/tagStyles'
-import { ACCENT_COLORS } from '../utils/typeColors'
 import {
   getNextHighlightIndex,
   getPreviousHighlightIndex,
   isCreateOptionVisible,
-  useAnchoredDropdownPosition,
   useAutoFocus,
 } from './propertyDropdownUtils'
+import { AccentColorPicker } from './AccentColorPicker'
+import { getAnchoredDropdownStyle, useAnchoredDropdownPosition } from './anchoredDropdown'
 
 const PROPERTY_DROPDOWN_WIDTH = 208
-const SELECTED_SWATCH_CHECK_STYLE = { color: 'var(--text-inverse)', fontSize: 8, lineHeight: 1 } as const
 
 export function TagPill({ tag, className }: { tag: string; className?: string }) {
   const style = getTagStyle(tag)
@@ -36,48 +35,55 @@ export function TagPill({ tag, className }: { tag: string; className?: string })
   )
 }
 
-function ColorPickerRow({ tag, onColorChange }: { tag: string; onColorChange: (tag: string, colorKey: string) => void }) {
+function ColorPickerRow({
+  tag,
+  onColorChange,
+}: {
+  tag: string
+  onColorChange: (tag: string, colorKey: string) => void
+}) {
   const currentKey = getTagColorKey(tag)
   return (
     <div className="flex items-center gap-1 px-3 py-1.5" data-testid={`tag-color-picker-${tag}`}>
-      {ACCENT_COLORS.map(c => (
-        <button
-          key={c.key}
-          className="flex size-4 shrink-0 items-center justify-center rounded-full border-none p-0 transition-transform hover:scale-125"
-          style={{ backgroundColor: c.css }}
-          onClick={(e) => { e.stopPropagation(); onColorChange(tag, c.key) }}
-          title={c.label}
-          data-testid={`tag-color-option-${c.key}`}
-        >
-          {currentKey === c.key && (
-            <span style={SELECTED_SWATCH_CHECK_STYLE}>{'\u2713'}</span>
-          )}
-        </button>
-      ))}
+      <AccentColorPicker
+        className="gap-1"
+        getOptionTestId={(key) => `tag-color-option-${key}`}
+        indicator="check"
+        selectedColor={currentKey}
+        onSelectColor={(colorKey) => onColorChange(tag, colorKey)}
+        size={16}
+        stopPropagation
+      />
     </div>
   )
 }
 
-function TagOption({
-  tag, selected, highlighted, onToggle, onMouseEnter,
-  colorEditing, onToggleColor, onColorChange,
-}: {
-  tag: string; selected: boolean; highlighted: boolean
-  onToggle: (tag: string) => void; onMouseEnter: () => void
+function TagOption(options: {
+  tag: string
+  selected: boolean
+  highlighted: boolean
+  onToggle: (tag: string) => void
+  onMouseEnter: () => void
   colorEditing: boolean
-  onToggleColor: (tag: string) => void; onColorChange: (tag: string, colorKey: string) => void
+  onToggleColor: (tag: string) => void
+  onColorChange: (tag: string, colorKey: string) => void
 }) {
+  const { tag, selected, highlighted, onToggle, onMouseEnter, colorEditing, onToggleColor, onColorChange } = options
   const style = getTagStyle(tag)
   return (
     <>
       <div
         className="flex w-full items-center gap-1 px-2 py-1 transition-colors"
-        style={{ borderRadius: 4, backgroundColor: highlighted ? 'var(--muted)' : 'transparent' }}
-        onMouseEnter={onMouseEnter}
+        style={{
+          borderRadius: 4,
+          backgroundColor: highlighted ? 'var(--muted)' : 'transparent',
+        }}
       >
         <button
+          type="button"
           className="flex min-w-0 flex-1 items-center gap-1.5 border-none bg-transparent p-0 text-left"
           onClick={() => onToggle(tag)}
+          onMouseEnter={onMouseEnter}
           data-testid={`tag-option-${tag}`}
         >
           <span className="w-3.5 text-center text-[10px]" style={{ color: style.color }}>
@@ -86,9 +92,11 @@ function TagOption({
           <TagPill tag={tag} />
         </button>
         <button
+          type="button"
           className="flex size-4 shrink-0 items-center justify-center rounded-full border-none p-0"
           style={{ backgroundColor: style.color }}
           onClick={() => onToggleColor(tag)}
+          onMouseEnter={onMouseEnter}
           title="Change color"
           data-testid={`tag-color-swatch-${tag}`}
         />
@@ -108,7 +116,9 @@ const SECTION_LABEL_STYLE = {
 function SectionLabel({ children }: { children: string }) {
   return (
     <div className="px-2 py-1">
-      <span className="text-muted-foreground" style={SECTION_LABEL_STYLE}>{children}</span>
+      <span className="text-muted-foreground" style={SECTION_LABEL_STYLE}>
+        {children}
+      </span>
     </div>
   )
 }
@@ -116,7 +126,7 @@ function SectionLabel({ children }: { children: string }) {
 function useTagFiltering(query: string, vaultTags: string[]) {
   return useMemo(() => {
     const lowerQuery = query.toLowerCase()
-    const filtered = vaultTags.filter(t => t.toLowerCase().includes(lowerQuery))
+    const filtered = vaultTags.filter((t) => t.toLowerCase().includes(lowerQuery))
     return { filtered }
   }, [query, vaultTags])
 }
@@ -129,43 +139,53 @@ interface TagSelectionOptions {
   selectedTags: Set<string>
 }
 
-function getTagValueToToggle({
-  highlightIndex,
-  filtered,
-  showCreateOption,
-  query,
-  selectedTags,
-}: TagSelectionOptions) {
+function getTagValueToToggle({ highlightIndex, filtered, showCreateOption, query, selectedTags }: TagSelectionOptions) {
   const trimmed = query.trim()
-  if (highlightIndex >= 0 && highlightIndex < filtered.length) return filtered[highlightIndex]
+  if (highlightIndex >= 0 && highlightIndex < filtered.length) return filtered.at(highlightIndex)
   if (showCreateOption && highlightIndex === filtered.length && trimmed) return trimmed
   if (trimmed && !selectedTags.has(trimmed)) return trimmed
   return null
 }
 
 function useTagKeyboard(opts: {
-  filtered: string[]; totalOptions: number; showCreateOption: boolean
-  query: string; selectedTags: Set<string>
-  onToggle: (tag: string) => void; onClose: () => void
+  filtered: string[]
+  totalOptions: number
+  showCreateOption: boolean
+  query: string
+  selectedTags: Set<string>
+  onToggle: (tag: string) => void
+  onClose: () => void
   listRef: React.RefObject<HTMLDivElement | null>
 }) {
   const { filtered, totalOptions, showCreateOption, query, selectedTags, onToggle, onClose, listRef } = opts
   const [highlightIndex, setHighlightIndex] = useState(-1)
 
-  const scrollIntoView = useCallback((index: number) => {
+  const scrollIntoView = useCallback(
+    (index: number) => {
     const list = listRef.current
     if (!list) return
     const items = list.querySelectorAll('[data-testid^="tag-option-"], [data-testid="tag-create-option"]')
-    items[index]?.scrollIntoView({ block: 'nearest' })
-  }, [listRef])
+    items.item(index)?.scrollIntoView({ block: 'nearest' })
+    },
+    [listRef],
+  )
 
-  const moveHighlight = useCallback((nextIndex: number) => {
+  const moveHighlight = useCallback(
+    (nextIndex: number) => {
     setHighlightIndex(nextIndex)
     scrollIntoView(nextIndex)
-  }, [scrollIntoView])
+    },
+    [scrollIntoView],
+  )
 
   const submitHighlightedTag = useCallback(() => {
-    const value = getTagValueToToggle({ highlightIndex, filtered, showCreateOption, query, selectedTags })
+    const value = getTagValueToToggle({
+      highlightIndex,
+      filtered,
+      showCreateOption,
+      query,
+      selectedTags,
+    })
     if (value) onToggle(value)
   }, [highlightIndex, filtered, showCreateOption, query, selectedTags, onToggle])
 
@@ -202,10 +222,15 @@ function useTagKeyboard(opts: {
 }
 
 export function TagsDropdown({
-  selectedTags, vaultTags, onToggle, onClose,
+  selectedTags,
+  vaultTags,
+  onToggle,
+  onClose,
 }: {
-  selectedTags: string[]; vaultTags: string[]
-  onToggle: (tag: string) => void; onClose: () => void
+  selectedTags: string[]
+  vaultTags: string[]
+  onToggle: (tag: string) => void
+  onClose: () => void
 }) {
   const [query, setQuery] = useState('')
   const [colorEditingTag, setColorEditingTag] = useState<string | null>(null)
@@ -216,7 +241,12 @@ export function TagsDropdown({
 
   const selectedSet = useMemo(() => new Set(selectedTags), [selectedTags])
 
-  useAnchoredDropdownPosition({ anchorRef, dropdownRef, width: PROPERTY_DROPDOWN_WIDTH })
+  useAnchoredDropdownPosition({
+    anchorRef,
+    dropdownRef,
+    anchorElement: 'parent',
+    width: PROPERTY_DROPDOWN_WIDTH,
+  })
   useAutoFocus(inputRef)
 
   const { filtered } = useTagFiltering(query, vaultTags)
@@ -225,11 +255,19 @@ export function TagsDropdown({
 
   const totalOptions = filtered.length + (showCreateOption ? 1 : 0)
 
-  const { highlightIndex, setHighlightIndex, handleKeyDown, resetHighlight } =
-    useTagKeyboard({ filtered, totalOptions, showCreateOption, query, selectedTags: selectedSet, onToggle, onClose, listRef })
+  const { highlightIndex, setHighlightIndex, handleKeyDown, resetHighlight } = useTagKeyboard({
+    filtered,
+    totalOptions,
+    showCreateOption,
+    query,
+    selectedTags: selectedSet,
+    onToggle,
+    onClose,
+    listRef,
+  })
 
   const handleToggleColor = useCallback((tag: string) => {
-    setColorEditingTag(prev => prev === tag ? null : tag)
+    setColorEditingTag((prev) => (prev === tag ? null : tag))
   }, [])
 
   const handleColorChange = useCallback((tag: string, colorKey: string) => {
@@ -238,19 +276,29 @@ export function TagsDropdown({
     setColorEditingTag(null)
   }, [])
 
-  const handleQueryChange = useCallback((value: string) => {
+  const handleQueryChange = useCallback(
+    (value: string) => {
     setQuery(value)
     resetHighlight()
-  }, [resetHighlight])
+    },
+    [resetHighlight],
+  )
 
   return (
     <span ref={anchorRef} data-testid="tags-dropdown">
       {createPortal(
         <>
-          <div className="fixed inset-0 z-[12000]" onClick={onClose} data-testid="tags-dropdown-backdrop" />
+          <button
+            type="button"
+            aria-label="Close tags menu"
+            className="fixed inset-0 z-[12000] cursor-default border-0 bg-transparent p-0"
+            onClick={onClose}
+            data-testid="tags-dropdown-backdrop"
+          />
           <div
             ref={dropdownRef}
             className="fixed z-[12001] w-52 overflow-hidden rounded-lg border border-border bg-background shadow-lg"
+            style={getAnchoredDropdownStyle(null, PROPERTY_DROPDOWN_WIDTH)}
             data-testid="tags-dropdown-popover"
           >
             <div className="border-b border-border px-2 py-1.5">
@@ -259,7 +307,7 @@ export function TagsDropdown({
                 className="w-full border-none bg-transparent text-[12px] text-foreground outline-none placeholder:text-muted-foreground"
                 placeholder="Type a tag..."
                 value={query}
-                onChange={e => handleQueryChange(e.target.value)}
+                onChange={(e) => handleQueryChange(e.target.value)}
                 onKeyDown={handleKeyDown}
                 data-testid="tags-search-input"
               />
@@ -304,16 +352,9 @@ interface VaultTagSectionProps {
   onColorChange: (tag: string, colorKey: string) => void
 }
 
-function VaultTagSection({
-  tags,
-  selectedTags,
-  highlightIndex,
-  colorEditingTag,
-  onToggle,
-  onHighlight,
-  onToggleColor,
-  onColorChange,
-}: VaultTagSectionProps) {
+function VaultTagSection(options: VaultTagSectionProps) {
+  const { tags, selectedTags, highlightIndex, colorEditingTag, onToggle, onHighlight, onToggleColor, onColorChange } =
+    options
   if (tags.length === 0) return null
   return (
     <div>
@@ -335,9 +376,20 @@ function VaultTagSection({
   )
 }
 
-function CreateTagSection({ show, query, showDivider, highlighted, onToggle, onMouseEnter }: {
-  show: boolean; query: string; showDivider: boolean; highlighted: boolean
-  onToggle: (tag: string) => void; onMouseEnter: () => void
+function CreateTagSection({
+  show,
+  query,
+  showDivider,
+  highlighted,
+  onToggle,
+  onMouseEnter,
+}: {
+  show: boolean
+  query: string
+  showDivider: boolean
+  highlighted: boolean
+  onToggle: (tag: string) => void
+  onMouseEnter: () => void
 }) {
   if (!show) return null
   const trimmed = query.trim()
@@ -345,6 +397,7 @@ function CreateTagSection({ show, query, showDivider, highlighted, onToggle, onM
     <>
       {showDivider && <div className="my-1 h-px bg-border" />}
       <button
+        type="button"
         className="flex w-full items-center gap-1.5 border-none bg-transparent px-2 py-1 text-left text-[11px] transition-colors"
         style={{
           borderRadius: 4,
@@ -363,9 +416,5 @@ function CreateTagSection({ show, query, showDivider, highlighted, onToggle, onM
 
 function EmptyTagMessage({ show }: { show: boolean }) {
   if (!show) return null
-  return (
-    <div className="px-2 py-2 text-center text-[11px] text-muted-foreground">
-      No matching tags
-    </div>
-  )
+  return <div className="px-2 py-2 text-center text-[11px] text-muted-foreground">No matching tags</div>
 }

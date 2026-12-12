@@ -4,6 +4,7 @@ import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { cn } from '@/lib/utils'
 import type { FilterCondition, FilterOp, FilterGroup, FilterNode } from '../types'
+import { compileSafeUserRegex } from '../utils/safeRegex'
 import { FilterFieldCombobox } from './FilterFieldCombobox'
 import { DateValueInput } from './filter-builder/DateValueInput'
 
@@ -32,12 +33,7 @@ function normalizeRegexFlag(op: FilterOp, enabled: boolean): boolean | undefined
 
 function hasInvalidRegex(value: string, regexEnabled: boolean): boolean {
   if (!regexEnabled) return false
-  try {
-    new RegExp(value, 'i')
-    return false
-  } catch {
-    return true
-  }
+  return !compileSafeUserRegex(value, 'i').ok
 }
 
 function isFilterGroup(node: FilterNode): node is FilterGroup {
@@ -54,6 +50,18 @@ function getGroupMode(group: FilterGroup): 'all' | 'any' {
 
 function setGroupChildren(mode: 'all' | 'any', children: FilterNode[]): FilterGroup {
   return mode === 'all' ? { all: children } : { any: children }
+}
+
+function keyedFilterNodes(children: FilterNode[]): Array<{ key: string; node: FilterNode }> {
+  const occurrences = new Map<string, number>()
+  return children.map((node) => {
+    const identity = isFilterGroup(node)
+      ? JSON.stringify({ mode: getGroupMode(node) })
+      : JSON.stringify({ field: node.field, op: node.op })
+    const occurrence = occurrences.get(identity) ?? 0
+    occurrences.set(identity, occurrence + 1)
+    return { key: `${identity}:${occurrence}`, node }
+  })
 }
 
 function OperatorSelect({ value, onChange }: {
@@ -92,7 +100,7 @@ function TextValueInput({ value, onChange, regexEnabled, regexSupported, invalid
         <Input
           className={cn(
             'h-8 w-full min-w-0 text-sm',
-            invalidRegex && 'border-destructive pr-7 focus-visible:ring-destructive/20',
+            invalidRegex && 'border-destructive pr-7 focus-visible:ring-destructive-halo',
           )}
           placeholder="value"
           value={value}
@@ -103,7 +111,7 @@ function TextValueInput({ value, onChange, regexEnabled, regexSupported, invalid
         {invalidRegex && (
           <WarningCircle
             size={14}
-            className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-destructive"
+            className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[var(--accent-red)]"
             data-testid="filter-regex-invalid"
             aria-hidden="true"
           />
@@ -195,7 +203,7 @@ function FilterGroupView({ group, fields, depth, onChange, onRemove }: {
 
   const updateChild = (index: number, node: FilterNode) => {
     const next = [...children]
-    next[index] = node
+    next.splice(index, 1, node)
     onChange(setGroupChildren(mode, next))
   }
 
@@ -243,10 +251,10 @@ function FilterGroupView({ group, fields, depth, onChange, onRemove }: {
         )}
       </div>
       <div className="space-y-2">
-        {children.map((child, i) =>
+        {keyedFilterNodes(children).map(({ key, node: child }, i) =>
           isFilterGroup(child) ? (
             <FilterGroupView
-              key={i}
+              key={key}
               group={child}
               fields={fields}
               depth={depth + 1}
@@ -255,7 +263,7 @@ function FilterGroupView({ group, fields, depth, onChange, onRemove }: {
             />
           ) : (
             <FilterRow
-              key={i}
+              key={key}
               condition={child}
               fields={fields}
               onUpdate={(c) => updateChild(i, c)}

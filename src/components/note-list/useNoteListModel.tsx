@@ -1,22 +1,28 @@
-import { useEffect, useMemo, useCallback } from 'react'
+import { useCallback, useEffect, useMemo } from 'react'
+import { collectionFromSelection } from '../../collections/collectionFromSelection'
+import { useAppLocale, useDateDisplayFormat } from '../../hooks/useAppPreferences'
+import type { MultiSelectState } from '../../hooks/useMultiSelect'
+import type { ImmediateCreateOptions } from '../../hooks/useNoteCreation'
+import { prefetchNoteContent } from '../../hooks/useTabManagement'
+import type { AppLocale } from '../../lib/i18n'
 import type {
-  VaultEntry,
-  SidebarSelection,
+  InboxPeriod,
   ModifiedFile,
   NoteStatus,
-  InboxPeriod,
+  SidebarSelection,
+  VaultEntry,
   ViewDefinition,
   ViewFile,
 } from '../../types'
-import type { AppLocale } from '../../lib/i18n'
-import type { NoteListFilter } from '../../utils/noteListHelpers'
-import { countByFilter, countAllByFilter, countAllNotesByFilter } from '../../utils/noteListHelpers'
+import type { AllNotesFileVisibility } from '../../utils/allNotesFileVisibility'
+import type { GitRepositoryOption } from '../../utils/gitRepositories'
+import type { NoteListFilter, RelationshipGroup } from '../../utils/noteListHelpers'
+import { countAllByFilter, countAllNotesByFilter, countByFilter } from '../../utils/noteListHelpers'
+import { addNoteListSearchToggleListener, dispatchNoteListSearchAvailability } from '../../utils/noteListSearchEvents'
 import { NoteItem } from '../NoteItem'
-import { prefetchNoteContent } from '../../hooks/useTabManagement'
-import type { MultiSelectState } from '../../hooks/useMultiSelect'
-import { isDeletedNoteEntry, resolveHeaderTitle, type DeletedNoteEntry } from './noteListUtils'
-import { filterEntriesByNoteListQuery, filterGroupsByNoteListQuery } from './noteListSearch'
-import { useNoteListSearchState } from './useNoteListSearchState'
+import { useChangesContextMenu } from './NoteListChangesMenu'
+import { useNoteListContextMenu } from './NoteListContextMenu'
+import { useNoteListFullTextSearch } from './noteListFullTextSearch'
 import {
   useChangeStatusResolver,
   useListPropertyPicker,
@@ -27,19 +33,29 @@ import {
   useTypeEntryMap,
   useVisibleNotesSync,
 } from './noteListHooks'
-import { useChangesContextMenu } from './NoteListChangesMenu'
-import { addNoteListSearchToggleListener, dispatchNoteListSearchAvailability } from '../../utils/noteListSearchEvents'
+import { filterEntriesByNoteListQuery, filterGroupsByNoteListQuery } from './noteListSearch'
+import { type DeletedNoteEntry, isDeletedNoteEntry, resolveHeaderTitle } from './noteListUtils'
+import { useNoteListPreload } from './useNoteListPreload'
+import { useNoteListSearchState } from './useNoteListSearchState'
 
 type EntitySelection = Extract<SidebarSelection, { kind: 'entity' }>
 
-function useViewFlags(selection: SidebarSelection) {
+function resolveViewFlags(selection: SidebarSelection) {
   const isSectionGroup = selection.kind === 'sectionGroup'
   const isFolderView = selection.kind === 'folder'
-  const isInboxView = selection.kind === 'filter' && selection.filter === 'inbox'
-  const isAllNotesView = selection.kind === 'filter' && selection.filter === 'all'
-  const isChangesView = selection.kind === 'filter' && selection.filter === 'changes'
+  const filter = selection.kind === 'filter' ? selection.filter : null
+  const isInboxView = filter === 'inbox'
+  const isAllNotesView = filter === 'all'
+  const isChangesView = filter === 'changes'
   const showFilterPills = isSectionGroup || isFolderView
-  return { isSectionGroup, isFolderView, isInboxView, isAllNotesView, isChangesView, showFilterPills }
+  return {
+    isSectionGroup,
+    isFolderView,
+    isInboxView,
+    isAllNotesView,
+    isChangesView,
+    showFilterPills,
+  }
 }
 
 function useBulkActions(
@@ -76,17 +92,24 @@ function useBulkActions(
   }
 }
 
-function useFilterCounts(entries: VaultEntry[], selection: SidebarSelection) {
+function useFilterCounts(
+  entries: VaultEntry[],
+  selection: SidebarSelection,
+  allNotesFileVisibility?: AllNotesFileVisibility,
+) {
   return useMemo(() => {
     if (selection.kind === 'sectionGroup') return countByFilter(entries, selection.type)
     if (selection.kind === 'folder') return countAllByFilter(entries)
-    if (selection.kind === 'filter' && selection.filter === 'all') return countAllNotesByFilter(entries)
+    if (selection.kind === 'filter' && selection.filter === 'all') {
+      return countAllNotesByFilter(entries, allNotesFileVisibility)
+    }
     return { open: 0, archived: 0 }
-  }, [entries, selection])
+  }, [allNotesFileVisibility, entries, selection])
 }
 
 interface UseNoteListContentParams {
   entries: VaultEntry[]
+  typeEntries?: VaultEntry[]
   selection: SidebarSelection
   noteListFilter: NoteListFilter
   inboxPeriod: InboxPeriod
@@ -94,320 +117,208 @@ interface UseNoteListContentParams {
   modifiedSuffixes: string[]
   modifiedPathSet: Set<string>
   isInboxView: boolean
+  selectedNotePath: string | null
   allNotesNoteListProperties?: string[] | null
   onUpdateAllNotesNoteListProperties?: (value: string[] | null) => void
   inboxNoteListProperties?: string[] | null
   onUpdateInboxNoteListProperties?: (value: string[] | null) => void
-  onUpdateViewDefinition?: (filename: string, patch: Partial<ViewDefinition>) => void
+  onUpdateViewDefinition?: (filename: string, patch: Partial<ViewDefinition>, rootPath?: string) => void
   onUpdateTypeSort?: (path: string, key: string, value: string | number | boolean | string[] | null) => void
   updateEntry?: (path: string, patch: Partial<VaultEntry>) => void
   views?: ViewFile[]
   visibleNotesRef?: React.MutableRefObject<VaultEntry[]>
+  allNotesFileVisibility?: AllNotesFileVisibility
 }
 
-function useNoteListContent({
-  entries,
-  selection,
-  noteListFilter,
-  inboxPeriod,
-  modifiedFiles,
-  modifiedSuffixes,
-  modifiedPathSet,
-  isInboxView,
-  allNotesNoteListProperties,
-  onUpdateAllNotesNoteListProperties,
-  inboxNoteListProperties,
-  onUpdateInboxNoteListProperties,
-  onUpdateViewDefinition,
-  onUpdateTypeSort,
-  updateEntry,
-  views,
-  visibleNotesRef,
-}: UseNoteListContentParams) {
-  const subFilter = (selection.kind === 'sectionGroup' || selection.kind === 'folder')
-    ? noteListFilter
-    : undefined
-  const effectiveInboxPeriod = isInboxView ? inboxPeriod : undefined
-  const { listSort, listDirection, customProperties, handleSortChange, sortPrefs, typeDocument } = useNoteListSort({
-    entries,
-    selection,
-    modifiedPathSet,
-    modifiedSuffixes,
-    subFilter,
-    inboxPeriod: effectiveInboxPeriod,
-    views,
-    onUpdateTypeSort,
-    onUpdateViewDefinition,
-    updateEntry,
-  })
-  const {
-    closeSearch,
-    isSearching,
-    query,
-    search,
-    searchInputRef,
-    searchVisible,
-    setSearch,
-    toggleSearch,
-  } = useNoteListSearchState()
-  const typeEntryMap = useTypeEntryMap(entries)
-  const { displayPropsOverride, propertyPicker } = useListPropertyPicker({
-    entries,
-    selection,
-    inboxPeriod,
-    typeDocument,
-    typeEntryMap,
-    allNotesNoteListProperties,
-    onUpdateAllNotesNoteListProperties,
-    inboxNoteListProperties,
-    onUpdateInboxNoteListProperties,
-    onUpdateViewDefinition,
-    onUpdateTypeSort,
-    views,
-  })
-  const {
-    entityEntry,
-    isEntityView,
-    isArchivedView,
-    searched: sortedEntries,
-    searchedGroups: sortedGroups,
-  } = useNoteListData({
-    entries,
-    selection,
-    query: '',
-    listSort,
-    listDirection,
-    modifiedPathSet,
-    modifiedSuffixes,
-    modifiedFiles,
-    subFilter,
-    inboxPeriod: effectiveInboxPeriod,
-    views,
-  })
-  const searched = useMemo(() => filterEntriesByNoteListQuery(sortedEntries, query, {
-    allEntries: entries,
-    typeEntryMap,
-    displayPropsOverride,
-  }), [displayPropsOverride, entries, query, sortedEntries, typeEntryMap])
-  const searchedGroups = useMemo(() => filterGroupsByNoteListQuery(sortedGroups, query, {
-    allEntries: entries,
-    typeEntryMap,
-    displayPropsOverride,
-  }), [displayPropsOverride, entries, query, sortedGroups, typeEntryMap])
-  useVisibleNotesSync({ visibleNotesRef, isEntityView, entityEntry, searched, searchedGroups })
-
-  return {
-    customProperties,
-    displayPropsOverride,
-    entityEntry,
-    handleSortChange,
-    isArchivedView,
-    isSearching,
-    isEntityView,
-    listDirection,
-    listSort,
-    propertyPicker,
-    query,
-    search,
-    searchInputRef,
-    searchVisible,
-    searched,
-    searchedGroups,
-    closeSearch,
-    setSearch,
-    sortPrefs,
-    toggleSearch,
-    typeDocument,
-    typeEntryMap,
-  }
-}
-
-interface UseNoteListInteractionStateParams {
-  searched: VaultEntry[]
-  searchedGroups: Array<{ entries: VaultEntry[] }>
-  selectedNotePath: string | null
-  selection: SidebarSelection
-  noteListFilter: NoteListFilter
-  isArchivedView: boolean
-  isChangesView: boolean
-  entityEntry: VaultEntry | null
-  searchVisible: boolean
-  toggleSearch: () => void
-  modifiedFiles?: ModifiedFile[]
-  onReplaceActiveTab: (entry: VaultEntry) => void
-  onEnterNeighborhood?: (entry: VaultEntry) => void
-  onOpenDeletedNote?: (entry: DeletedNoteEntry) => void
-  onOpenInNewWindow?: (entry: VaultEntry) => void
-  onAutoTriggerDiff?: () => void
-  onDiscardFile?: (relativePath: string) => Promise<void>
-  onCreateNote: (type?: string) => void
-  onBulkArchive?: (paths: string[]) => void
-  onBulkDeletePermanently?: (paths: string[]) => void
-  locale: AppLocale
-}
-
-function useNoteListInteractionState({
-  searched,
-  searchedGroups,
-  selectedNotePath,
-  selection,
-  noteListFilter,
-  isArchivedView,
-  isChangesView,
-  entityEntry,
-  searchVisible,
-  toggleSearch,
-  modifiedFiles,
-  onReplaceActiveTab,
-  onEnterNeighborhood,
-  onOpenDeletedNote,
-  onOpenInNewWindow,
-  onAutoTriggerDiff,
-  onDiscardFile,
-  onCreateNote,
-  onBulkArchive,
-  onBulkDeletePermanently,
-  locale,
-}: UseNoteListInteractionStateParams) {
-  const changesContextMenu = useChangesContextMenu({ isChangesView, onDiscardFile, modifiedFiles, locale })
-  const {
-    collapsedGroups,
-    handleClickNote,
-    handleCreateNote,
-    handleListKeyDown,
-    multiSelect,
-    noteListKeyboard,
-    toggleGroup,
-  } = useNoteListInteractions({
-    searched,
-    searchedGroups,
-    selectedNotePath,
-    selection,
-    noteListFilter,
-    isChangesView,
-    entityEntry,
-    searchVisible,
-    toggleSearch,
-    onReplaceActiveTab,
-    onEnterNeighborhood,
-    onOpenDeletedNote,
-    onOpenInNewWindow,
-    onAutoTriggerDiff,
-    onDiscardFile,
-    openContextMenuForEntry: changesContextMenu.openContextMenuForEntry,
-    onCreateNote,
-  })
-  const getChangeStatus = useChangeStatusResolver(isChangesView, modifiedFiles)
-  const {
-    handleBulkArchive,
-    handleBulkDeletePermanently,
-    handleBulkUnarchive,
-  } = useBulkActions(multiSelect, onBulkArchive, onBulkDeletePermanently, isArchivedView)
-
-  return {
-    changesContextMenu,
-    collapsedGroups,
-    getChangeStatus,
-    handleBulkArchive,
-    handleBulkDeletePermanently,
-    handleBulkUnarchive,
-    handleClickNote,
-    handleCreateNote,
-    handleListKeyDown,
-    multiSelect,
-    noteListKeyboard,
-    toggleGroup,
-  }
-}
-
-interface UseRenderItemParams {
+function useFilteredNoteListSearch(options: {
   entries: VaultEntry[]
-  selectedNotePath: string | null
+  sortedEntries: VaultEntry[]
+  sortedGroups: RelationshipGroup[]
+  query: string
   typeEntryMap: Record<string, VaultEntry>
   displayPropsOverride?: string[] | null
-  isChangesView: boolean
-  onDiscardFile?: (relativePath: string) => Promise<void>
-  resolvedGetNoteStatus: (path: string) => NoteStatus
-  getChangeStatus: (path: string) => ModifiedFile['status'] | undefined
-  handleClickNote: (entry: VaultEntry, event: React.MouseEvent) => void
-  noteContextMenu?: ((entry: VaultEntry, event: React.MouseEvent) => void) | undefined
-  multiSelect: MultiSelectState
-  noteListKeyboard: { highlightedPath: string | null }
+  dateDisplayFormat: ReturnType<typeof useDateDisplayFormat>
+  appLocale: ReturnType<typeof useAppLocale>
+}) {
+  const { entries, sortedEntries, sortedGroups, query, typeEntryMap, displayPropsOverride, dateDisplayFormat, appLocale } = options
+  const fullTextSearch = useNoteListFullTextSearch(entries, query)
+  const searchContext = useMemo(
+    () => ({
+    allEntries: entries,
+    typeEntryMap,
+    displayPropsOverride,
+    dateDisplayFormat,
+    appLocale,
+    fullTextResultPaths: fullTextSearch.resultPaths,
+    }),
+    [appLocale, dateDisplayFormat, displayPropsOverride, entries, fullTextSearch.resultPaths, typeEntryMap],
+  )
+  const searched = useMemo(
+    () => filterEntriesByNoteListQuery(sortedEntries, query, searchContext),
+    [query, searchContext, sortedEntries],
+  )
+  const searchedGroups = useMemo(
+    () => filterGroupsByNoteListQuery(sortedGroups, query, searchContext),
+    [query, searchContext, sortedGroups],
+  )
+
+  return {
+    isFullTextSearching: fullTextSearch.loading,
+    searched,
+    searchedGroups,
+  }
 }
 
-function useRenderItem({
-  entries,
-  selectedNotePath,
-  typeEntryMap,
-  displayPropsOverride,
-  isChangesView,
-  onDiscardFile,
-  resolvedGetNoteStatus,
-  getChangeStatus,
-  handleClickNote,
-  noteContextMenu,
-  multiSelect,
-  noteListKeyboard,
-}: UseRenderItemParams) {
-  const contextMenuHandler = isChangesView && onDiscardFile ? noteContextMenu : undefined
-
-  return useCallback((entry: VaultEntry, options?: { forceSelected?: boolean }) => (
-    isDeletedNoteEntry(entry) ? (
-      <NoteItem
-        key={entry.path}
-        entry={entry}
-        isSelected={options?.forceSelected || selectedNotePath === entry.path}
-        isMultiSelected={multiSelect.selectedPaths.has(entry.path)}
-        isHighlighted={entry.path === noteListKeyboard.highlightedPath}
-        noteStatus={resolvedGetNoteStatus(entry.path)}
-        changeStatus={getChangeStatus(entry.path)}
-        typeEntryMap={typeEntryMap}
-        allEntries={entries}
-        displayPropsOverride={displayPropsOverride}
-        onClickNote={handleClickNote}
-        onContextMenu={contextMenuHandler}
-      />
-    ) : (
-      <NoteItem
-        key={entry.path}
-        entry={entry}
-        isSelected={options?.forceSelected || selectedNotePath === entry.path}
-        isMultiSelected={multiSelect.selectedPaths.has(entry.path)}
-        isHighlighted={entry.path === noteListKeyboard.highlightedPath}
-        noteStatus={resolvedGetNoteStatus(entry.path)}
-        changeStatus={getChangeStatus(entry.path)}
-        typeEntryMap={typeEntryMap}
-        allEntries={entries}
-        displayPropsOverride={displayPropsOverride}
-        onClickNote={handleClickNote}
-        onPrefetch={prefetchNoteContent}
-        onContextMenu={contextMenuHandler}
-      />
-    )
-  ), [
-    contextMenuHandler,
-    displayPropsOverride,
+function useNoteListContent(options: UseNoteListContentParams) {
+  const { entries, selection, noteListFilter, inboxPeriod, isInboxView, selectedNotePath, visibleNotesRef } = options
+  const dateDisplayFormat = useDateDisplayFormat('note-list')
+  const appLocale = useAppLocale()
+  const subFilter = selection.kind === 'sectionGroup' || selection.kind === 'folder' ? noteListFilter : undefined
+  const scopedOptions = { ...options, subFilter, inboxPeriod: isInboxView ? inboxPeriod : undefined }
+  const sort = useNoteListSort(scopedOptions)
+  const searchState = useNoteListSearchState()
+  const typeEntryMap = useTypeEntryMap(options.typeEntries ?? entries)
+  const properties = useListPropertyPicker({ ...options, typeDocument: sort.typeDocument, typeEntryMap })
+  const data = useNoteListData({ ...scopedOptions, ...sort, query: '' })
+  const { isFullTextSearching, searched, searchedGroups } = useFilteredNoteListSearch({
     entries,
-    getChangeStatus,
-    handleClickNote,
-    multiSelect.selectedPaths,
-    noteListKeyboard.highlightedPath,
-    resolvedGetNoteStatus,
-    selectedNotePath,
+    sortedEntries: data.searched,
+    sortedGroups: data.searchedGroups,
+    query: searchState.query,
     typeEntryMap,
-  ])
+    displayPropsOverride: properties.displayPropsOverride,
+    dateDisplayFormat,
+    appLocale,
+  })
+  const visibleEntries = useVisibleNotesSync({
+    visibleNotesRef,
+    isEntityView: data.isEntityView,
+    entityEntry: data.entityEntry,
+    searched,
+    searchedGroups,
+  })
+  useNoteListPreload(searched, selectedNotePath)
+  return {
+    ...sort,
+    ...properties,
+    ...data,
+    ...searchState,
+    isSearching: searchState.isSearching || isFullTextSearching,
+    searched,
+    searchedGroups,
+    visibleEntries,
+    typeEntryMap,
+  }
+}
+
+    interface UseNoteListInteractionStateParams {
+      searched: VaultEntry[]
+      visibleEntries: VaultEntry[]
+      selectedNotePath: string | null
+      selection: SidebarSelection
+      noteListFilter: NoteListFilter
+      isArchivedView: boolean
+      isChangesView: boolean
+      searchVisible: boolean
+      toggleSearch: () => void
+      modifiedFiles?: ModifiedFile[]
+      onReplaceActiveTab: (entry: VaultEntry) => void
+      onEnterNeighborhood?: (entry: VaultEntry) => void
+      onOpenDeletedNote?: (entry: DeletedNoteEntry) => void
+      onOpenInNewWindow?: (entry: VaultEntry) => void
+      onRenameFilename?: (path: string, newFilenameStem: string) => void
+      onExportPdf?: (entry: VaultEntry) => void
+      onToggleFavorite?: (path: string) => void
+      onToggleOrganized?: (path: string) => void
+      onRevealFile?: (path: string) => void
+      onCopyFilePath?: (path: string) => void
+      canCopyGitUrl?: (entry: VaultEntry) => boolean
+      onCopyGitUrl?: (entry: VaultEntry) => void
+      onAutoTriggerDiff?: () => void
+      onDiscardFile?: (relativePath: string) => Promise<void>
+      onCreateNote: (type?: string, options?: ImmediateCreateOptions) => void
+      onBulkArchive?: (paths: string[]) => void
+      onBulkDeletePermanently?: (paths: string[]) => void
+      locale: AppLocale
+    }
+
+function useNoteListInteractionState(options: UseNoteListInteractionStateParams) {
+  const { isChangesView, modifiedFiles, onBulkArchive, onBulkDeletePermanently, isArchivedView } = options
+  const changesContextMenu = useChangesContextMenu(options)
+  const noteListContextMenu = useNoteListContextMenu({
+    ...options,
+    onArchivePaths: onBulkArchive,
+    onDeletePaths: onBulkDeletePermanently,
+  })
+  const interactions = useNoteListInteractions({
+    ...options,
+    openContextMenuForEntry: changesContextMenu.openContextMenuForEntry,
+  })
+  const getChangeStatus = useChangeStatusResolver(isChangesView, modifiedFiles)
+  const bulkActions = useBulkActions(interactions.multiSelect, onBulkArchive, onBulkDeletePermanently, isArchivedView)
+  return { ...interactions, ...bulkActions, changesContextMenu, noteListContextMenu, getChangeStatus }
+}
+
+    interface UseRenderItemParams {
+      entries: VaultEntry[]
+      selectedNotePath: string | null
+      typeEntryMap: Record<string, VaultEntry>
+      displayPropsOverride?: string[] | null
+      isChangesView: boolean
+      onDiscardFile?: (relativePath: string) => Promise<void>
+      resolvedGetNoteStatus: (path: string) => NoteStatus
+      getChangeStatus: (path: string) => ModifiedFile['status'] | undefined
+      handleClickNote: (entry: VaultEntry, event: React.MouseEvent) => void
+      changesContextMenu?: ((entry: VaultEntry, event: React.MouseEvent) => void) | undefined
+      noteListContextMenu?: ((entry: VaultEntry, event: React.MouseEvent) => void) | undefined
+      multiSelect: MultiSelectState
+      noteListKeyboard: { highlightedPath: string | null }
+    }
+
+    function useRenderItem(functionOptions: UseRenderItemParams) {
+  const { entries, selectedNotePath, typeEntryMap, displayPropsOverride, isChangesView, onDiscardFile, resolvedGetNoteStatus, getChangeStatus, handleClickNote, changesContextMenu, noteListContextMenu, multiSelect, noteListKeyboard } = functionOptions
+  const contextMenuHandler = isChangesView && onDiscardFile ? changesContextMenu : noteListContextMenu
+
+  return useCallback(
+    (entry: VaultEntry, options?: { forceSelected?: boolean }) =>
+    (
+      <NoteItem
+        key={entry.path}
+        entry={entry}
+        isSelected={options?.forceSelected || selectedNotePath === entry.path}
+        isMultiSelected={multiSelect.selectedPaths.has(entry.path)}
+        isHighlighted={entry.path === noteListKeyboard.highlightedPath}
+        noteStatus={resolvedGetNoteStatus(entry.path)}
+        changeStatus={getChangeStatus(entry.path)}
+        typeEntryMap={typeEntryMap}
+        allEntries={entries}
+        displayPropsOverride={displayPropsOverride}
+        onClickNote={handleClickNote}
+        onPrefetch={isDeletedNoteEntry(entry) ? undefined : prefetchNoteContent}
+        onContextMenu={contextMenuHandler}
+      />
+      ),
+    [contextMenuHandler, displayPropsOverride, entries, getChangeStatus, handleClickNote, multiSelect.selectedPaths,
+      noteListKeyboard.highlightedPath, resolvedGetNoteStatus, selectedNotePath, typeEntryMap],
+  )
 }
 
 export interface NoteListProps {
   entries: VaultEntry[]
+  /** Vault-wide entries that define types; a pinned view narrows `entries` to its matches (TOL-517). */
+  typeEntries?: VaultEntry[]
   selection: SidebarSelection
   selectedNote: VaultEntry | null
+  loading?: boolean
   noteListFilter: NoteListFilter
   onNoteListFilterChange: (filter: NoteListFilter) => void
   inboxPeriod?: InboxPeriod
   onInboxPeriodChange?: (period: InboxPeriod) => void
   modifiedFiles?: ModifiedFile[]
   modifiedFilesError?: string | null
+  gitRepositories?: GitRepositoryOption[]
+  selectedGitRepositoryPath?: string
+  onGitRepositoryChange?: (path: string) => void
   getNoteStatus?: (path: string) => NoteStatus
   sidebarCollapsed?: boolean
   onSelectNote: (entry: VaultEntry) => void
@@ -419,6 +330,14 @@ export interface NoteListProps {
   onUpdateTypeSort?: (path: string, key: string, value: string | number | boolean | string[] | null) => void
   updateEntry?: (path: string, patch: Partial<VaultEntry>) => void
   onOpenInNewWindow?: (entry: VaultEntry) => void
+  onRenameFilename?: (path: string, newFilenameStem: string) => void
+  onExportPdf?: (entry: VaultEntry) => void
+  onToggleFavorite?: (path: string) => void
+  onToggleOrganized?: (path: string) => void
+  onRevealFile?: (path: string) => void
+  onCopyFilePath?: (path: string) => void
+  canCopyGitUrl?: (entry: VaultEntry) => boolean
+  onCopyGitUrl?: (entry: VaultEntry) => void
   onDiscardFile?: (relativePath: string) => Promise<void>
   onAutoTriggerDiff?: () => void
   onOpenDeletedNote?: (entry: DeletedNoteEntry) => void
@@ -426,17 +345,28 @@ export interface NoteListProps {
   onUpdateAllNotesNoteListProperties?: (value: string[] | null) => void
   inboxNoteListProperties?: string[] | null
   onUpdateInboxNoteListProperties?: (value: string[] | null) => void
-  onUpdateViewDefinition?: (filename: string, patch: Partial<ViewDefinition>) => void
+  onUpdateViewDefinition?: (filename: string, patch: Partial<ViewDefinition>, rootPath?: string) => void
   views?: ViewFile[]
   visibleNotesRef?: React.MutableRefObject<VaultEntry[]>
+  allNotesFileVisibility?: AllNotesFileVisibility
+  vaultPath?: string
   locale?: AppLocale
 }
 
-function buildNoteListLayoutModel(params: {
+type NoteListLayoutModelParams = {
+  entries: VaultEntry[]
   selection: SidebarSelection
+  selectedNote: VaultEntry | null
+  vaultPath?: NoteListProps['vaultPath']
   views?: ViewFile[]
+  onUpdateViewDefinition?: NoteListProps['onUpdateViewDefinition']
+  onUpdateTypeSort?: NoteListProps['onUpdateTypeSort']
   sidebarCollapsed?: boolean
+  loading: boolean
   modifiedFilesError?: string | null
+  gitRepositories?: GitRepositoryOption[]
+  selectedGitRepositoryPath?: string
+  onGitRepositoryChange?: (path: string) => void
   noteListFilter: NoteListFilter
   filterCounts: ReturnType<typeof useFilterCounts>
   onNoteListFilterChange: (filter: NoteListFilter) => void
@@ -449,9 +379,14 @@ function buildNoteListLayoutModel(params: {
     renderItem: (entry: VaultEntry, options?: { forceSelected?: boolean }) => React.ReactNode
     entitySelection: EntitySelection | null
   }
-}) {
+}
+
+function noteListHeaderModel(params: NoteListLayoutModelParams) {
+  const flags = resolveViewFlags(params.selection)
   return {
+    ...flags,
     title: resolveHeaderTitle(params.selection, params.content.typeDocument, params.views, params.locale),
+    loading: params.loading,
     locale: params.locale,
     typeDocument: params.content.typeDocument,
     isEntityView: params.content.isEntityView,
@@ -470,15 +405,27 @@ function buildNoteListLayoutModel(params: {
     toggleSearch: params.content.toggleSearch,
     setSearch: params.content.setSearch,
     handleSearchKeyDown: params.content.handleSearchKeyDown,
+  }
+}
+
+function noteListKeyboardBindings(keyboard: NoteListLayoutModelParams['interaction']['noteListKeyboard']) {
+  return {
+    noteListPanelRef: keyboard.panelRef,
+    handleNoteListPanelBlurCapture: keyboard.handlePanelBlurCapture,
+    handleNoteListPanelFocusCapture: keyboard.handlePanelFocusCapture,
+    noteListContainerRef: keyboard.containerRef,
+    handleNoteListBlur: keyboard.handleBlur,
+    handleNoteListFocus: keyboard.handleFocus,
+    focusNoteList: keyboard.focusList,
+    noteListVirtuosoRef: keyboard.virtuosoRef,
+  }
+}
+
+function noteListInteractionModel(params: NoteListLayoutModelParams) {
+  const { gitRepositories = [], selectedGitRepositoryPath = '' } = params
+  return {
     handleListKeyDown: params.interaction.handleListKeyDown,
-    noteListPanelRef: params.interaction.noteListKeyboard.panelRef,
-    handleNoteListPanelBlurCapture: params.interaction.noteListKeyboard.handlePanelBlurCapture,
-    handleNoteListPanelFocusCapture: params.interaction.noteListKeyboard.handlePanelFocusCapture,
-    noteListContainerRef: params.interaction.noteListKeyboard.containerRef,
-    handleNoteListBlur: params.interaction.noteListKeyboard.handleBlur,
-    handleNoteListFocus: params.interaction.noteListKeyboard.handleFocus,
-    focusNoteList: params.interaction.noteListKeyboard.focusList,
-    noteListVirtuosoRef: params.interaction.noteListKeyboard.virtuosoRef,
+    ...noteListKeyboardBindings(params.interaction.noteListKeyboard),
     entitySelection: params.interaction.entitySelection,
     searchedGroups: params.content.searchedGroups,
     collapsedGroups: params.interaction.collapsedGroups,
@@ -486,14 +433,24 @@ function buildNoteListLayoutModel(params: {
     toggleGroup: params.interaction.toggleGroup,
     renderItem: params.interaction.renderItem,
     typeEntryMap: params.content.typeEntryMap,
+    displayPropsOverride: params.content.displayPropsOverride,
+    allEntries: params.entries,
+    selectedNotePath: params.selectedNote?.path ?? null,
     handleClickNote: params.interaction.handleClickNote,
     isArchivedView: params.content.isArchivedView,
-    isChangesView: params.selection.kind === 'filter' && params.selection.filter === 'changes',
-    isInboxView: params.selection.kind === 'filter' && params.selection.filter === 'inbox',
+    gitRepositories,
+    selectedGitRepositoryPath,
+    onGitRepositoryChange: params.onGitRepositoryChange,
     modifiedFilesError: params.modifiedFilesError,
+    visibleEntries: params.content.visibleEntries,
+    selection: params.selection,
+    presentation: collectionFromSelection(params.selection, { views: params.views }).presentation,
+    vaultPath: params.vaultPath,
+    onUpdateViewDefinition: params.onUpdateViewDefinition,
+    views: params.views,
+    onUpdateTypeSort: params.onUpdateTypeSort,
     searched: params.content.searched,
     query: params.content.query,
-    showFilterPills: params.selection.kind === 'sectionGroup' || params.selection.kind === 'folder',
     noteListFilter: params.noteListFilter,
     filterCounts: params.filterCounts,
     onNoteListFilterChange: params.onNoteListFilterChange,
@@ -501,146 +458,59 @@ function buildNoteListLayoutModel(params: {
     handleBulkArchive: params.interaction.handleBulkArchive,
     handleBulkDeletePermanently: params.interaction.handleBulkDeletePermanently,
     handleBulkUnarchive: params.interaction.handleBulkUnarchive,
-    contextMenuNode: params.interaction.changesContextMenu.contextMenuNode,
+    contextMenuNode: (
+      <>
+        {params.interaction.changesContextMenu.contextMenuNode}
+        {params.interaction.noteListContextMenu.contextMenuNode}
+      </>
+    ),
     dialogNode: params.interaction.changesContextMenu.dialogNode,
   }
 }
 
-export function useNoteListModel({
-  entries,
-  selection,
-  selectedNote,
-  noteListFilter,
-  onNoteListFilterChange,
-  inboxPeriod = 'all',
-  modifiedFiles,
-  modifiedFilesError,
-  getNoteStatus,
-  sidebarCollapsed,
-  onReplaceActiveTab,
-  onEnterNeighborhood,
-  onCreateNote,
-  onBulkArchive,
-  onBulkDeletePermanently,
-  onUpdateTypeSort,
-  updateEntry,
-  onOpenInNewWindow,
-  onDiscardFile,
-  onAutoTriggerDiff,
-  onOpenDeletedNote,
-  allNotesNoteListProperties,
-  onUpdateAllNotesNoteListProperties,
-  inboxNoteListProperties,
-  onUpdateInboxNoteListProperties,
-  onUpdateViewDefinition,
-  views,
-  visibleNotesRef,
-  locale = 'en',
-}: NoteListProps) {
+function buildNoteListLayoutModel(params: NoteListLayoutModelParams) {
+  return {
+    ...noteListHeaderModel(params),
+    ...noteListInteractionModel(params),
+  }
+}
+
+export function useNoteListModel(options: NoteListProps) {
+  const { entries, selection, selectedNote, loading = false, inboxPeriod = 'all', modifiedFiles, getNoteStatus, onReplaceActiveTab, allNotesFileVisibility, locale = 'en' } = options
   const selectedNotePath = selectedNote?.path ?? null
   const { modifiedPathSet, modifiedSuffixes, resolvedGetNoteStatus } = useModifiedFilesState(modifiedFiles, getNoteStatus)
-  const { isInboxView } = useViewFlags(selection)
-  const filterCounts = useFilterCounts(entries, selection)
-  const content = useNoteListContent({
-    entries,
-    selection,
-    noteListFilter,
-    inboxPeriod,
-    modifiedFiles,
-    modifiedSuffixes,
-    modifiedPathSet,
-    isInboxView,
-    allNotesNoteListProperties,
-    onUpdateAllNotesNoteListProperties,
-    inboxNoteListProperties,
-    onUpdateInboxNoteListProperties,
-    onUpdateViewDefinition,
-    onUpdateTypeSort,
-    updateEntry,
-    views,
-    visibleNotesRef,
-  })
-  const interaction = useNoteListInteractionState({
-    searched: content.searched,
-    searchedGroups: content.searchedGroups,
-    selectedNotePath,
-    selection,
-    noteListFilter,
-    isArchivedView: content.isArchivedView,
-    isChangesView: selection.kind === 'filter' && selection.filter === 'changes',
-    entityEntry: content.entityEntry,
-    searchVisible: content.searchVisible,
-    toggleSearch: content.toggleSearch,
-    modifiedFiles,
-    onReplaceActiveTab,
-    onEnterNeighborhood,
-    onOpenDeletedNote,
-    onOpenInNewWindow,
-    onAutoTriggerDiff,
-    onDiscardFile,
-    onCreateNote,
-    onBulkArchive,
-    onBulkDeletePermanently,
-    locale,
-  })
+  const { isInboxView, isChangesView } = resolveViewFlags(selection)
+  const filterCounts = useFilterCounts(entries, selection, allNotesFileVisibility)
+  const content = useNoteListContent({ ...options, inboxPeriod, modifiedSuffixes, modifiedPathSet, isInboxView, selectedNotePath })
+  const interaction = useNoteListInteractionState({ ...options, ...content, selectedNotePath, isChangesView, locale })
   const renderItem = useRenderItem({
-    entries,
-    selectedNotePath,
-    typeEntryMap: content.typeEntryMap,
-    displayPropsOverride: content.displayPropsOverride,
-    isChangesView: selection.kind === 'filter' && selection.filter === 'changes',
-    onDiscardFile,
-    resolvedGetNoteStatus,
-    getChangeStatus: interaction.getChangeStatus,
-    handleClickNote: interaction.handleClickNote,
-    noteContextMenu: interaction.changesContextMenu.handleNoteContextMenu,
-    multiSelect: interaction.multiSelect,
-    noteListKeyboard: interaction.noteListKeyboard,
+    ...options, ...content, ...interaction, selectedNotePath, isChangesView, resolvedGetNoteStatus,
+    changesContextMenu: interaction.changesContextMenu.handleNoteContextMenu,
+    noteListContextMenu: interaction.noteListContextMenu.handleNoteContextMenu,
   })
   const handleSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (event.key !== 'Escape') return
-
     event.preventDefault()
     content.closeSearch()
-    requestAnimationFrame(() => {
-      interaction.noteListKeyboard.focusList()
-    })
+    requestAnimationFrame(() => interaction.noteListKeyboard.focusList())
   }
-  const {
-    isPanelActive: isNoteListSearchActive,
-    toggleSearchShortcut,
-  } = interaction.noteListKeyboard
-
+  const { isPanelActive: isNoteListSearchActive, toggleSearchShortcut } = interaction.noteListKeyboard
   useEffect(() => {
     dispatchNoteListSearchAvailability(isNoteListSearchActive)
     return () => dispatchNoteListSearchAvailability(false)
   }, [isNoteListSearchActive])
-
   useEffect(() => {
     return addNoteListSearchToggleListener(() => {
-      if (!isNoteListSearchActive) return
-      toggleSearchShortcut()
+      if (isNoteListSearchActive) toggleSearchShortcut()
     })
   }, [isNoteListSearchActive, toggleSearchShortcut])
-
   return buildNoteListLayoutModel({
-    selection,
-    views,
-    sidebarCollapsed,
-    onOpenType: onReplaceActiveTab,
-    modifiedFilesError,
-    noteListFilter,
-    filterCounts,
-    onNoteListFilterChange,
-    locale,
-    content: {
-      ...content,
-      handleSearchKeyDown,
-    },
+    ...options, loading, filterCounts, locale, onOpenType: onReplaceActiveTab,
+    content: { ...content, handleSearchKeyDown },
     interaction: {
       ...interaction,
       renderItem,
-      entitySelection: content.isEntityView && selection.kind === 'entity'
+      entitySelection: selection.kind === 'entity'
         ? { ...selection, entry: content.entityEntry ?? selection.entry }
         : null,
     },

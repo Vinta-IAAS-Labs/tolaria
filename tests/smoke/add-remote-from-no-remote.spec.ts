@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
-
-const COMMAND_INPUT = 'input[placeholder="Type a command..."]'
+import { executeCommand, openCommandPalette } from './helpers'
+import { triggerMenuCommand } from './testBridge'
 
 type Handler = (args?: Record<string, unknown>) => unknown
 type RemoteArgs = {
@@ -18,33 +18,6 @@ type BrowserWindow = Window &
     __addRemoteCalls?: string[]
   }
 
-async function openCommandPalette(page: Page): Promise<void> {
-  await page.keyboard.press('Control+k')
-  await expect(page.locator(COMMAND_INPUT)).toBeVisible()
-}
-
-async function executeCommand(page: Page, name: string): Promise<void> {
-  await page.locator(COMMAND_INPUT).fill(name)
-  await expect(page.locator('[data-selected="true"]').first()).toContainText(name, {
-    timeout: 2_000,
-  })
-  await page.keyboard.press('Enter')
-}
-
-async function focusStatusChip(page: Page, testId: string): Promise<void> {
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    await page.keyboard.press('Tab')
-    const focused = await page.evaluate((expected) => {
-      const active = document.activeElement as HTMLElement | null
-      return active?.dataset?.testid === expected
-    }, testId)
-
-    if (focused) return
-  }
-
-  throw new Error(`Could not focus ${testId} with keyboard navigation`)
-}
-
 function installRemoteMocksScript() {
   const browserWindow = window as BrowserWindow
   browserWindow.__remoteConnected = false
@@ -60,13 +33,14 @@ function installRemoteMocksScript() {
       hasRemote: browserWindow.__remoteConnected ?? false,
     })
 
+    const remoteUrlFrom = (args?: RemoteArgs) => {
+      const request = args?.request ?? args
+      return request?.remoteUrl ?? ''
+    }
+
     handlers.git_add_remote = (args?: RemoteArgs) => {
-      const request = args?.request ?? args ?? {}
-      const remoteUrl = request.remoteUrl ?? ''
-      browserWindow.__addRemoteCalls = [
-        ...(browserWindow.__addRemoteCalls ?? []),
-        remoteUrl,
-      ]
+      const remoteUrl = remoteUrlFrom(args)
+      browserWindow.__addRemoteCalls?.push(remoteUrl)
 
       if (remoteUrl === 'https://example.com/safe.git') {
         browserWindow.__remoteConnected = true
@@ -101,14 +75,17 @@ async function installRemoteMocks(page: Page): Promise<void> {
   await page.addInitScript(installRemoteMocksScript)
 }
 
-async function openAddRemoteFromStatusChip(page: Page): Promise<void> {
-  await expect(page.getByTestId('status-no-remote')).toContainText('No remote')
-  await focusStatusChip(page, 'status-no-remote')
-  await page.keyboard.press('Enter')
+async function expectAddRemoteModalAndClose(page: Page): Promise<void> {
   await expect(page.getByTestId('add-remote-modal')).toBeVisible()
   await expect(page.getByTestId('add-remote-url')).toBeFocused()
   await page.keyboard.press('Escape')
   await expect(page.getByTestId('add-remote-modal')).toHaveCount(0)
+}
+
+async function openAddRemoteFromVaultMenu(page: Page): Promise<void> {
+  await expect(page.getByTestId('sidebar-sync')).toContainText('No Sync')
+  await triggerMenuCommand(page, 'vault-add-remote')
+  await expectAddRemoteModalAndClose(page)
 }
 
 async function connectRemoteFromCommandPalette(page: Page, remoteUrl: string): Promise<void> {
@@ -123,7 +100,10 @@ async function connectRemoteFromCommandPalette(page: Page, remoteUrl: string): P
   await expect(page.getByTestId('add-remote-submit')).toBeFocused()
   await page.keyboard.press('Enter')
 
-  await expect(page.getByTestId('status-no-remote')).toHaveCount(0)
+  await expect(page.getByTestId('add-remote-modal')).toHaveCount(0)
+  await page.getByTestId('sidebar-sync').press('Enter')
+  await expect(page.getByRole('menuitem', { name: /Sync now/i })).toBeEnabled()
+  await page.keyboard.press('Escape')
   await expect
     .poll(async () =>
       page.evaluate(
@@ -153,7 +133,7 @@ test('keyboard-only add remote flow connects a local-only vault @smoke', async (
   await page.goto('/')
   await page.waitForLoadState('networkidle')
 
-  await openAddRemoteFromStatusChip(page)
+  await openAddRemoteFromVaultMenu(page)
   await connectRemoteFromCommandPalette(page, 'https://example.com/safe.git')
   await assertCommitPushDialogStillOpens(page)
 })

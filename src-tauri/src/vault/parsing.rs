@@ -1,6 +1,80 @@
 //! Pure text-processing helpers for markdown content parsing.
 //! Snippet extraction, markdown stripping, date parsing, and string utilities.
 
+use regex::Regex;
+use serde::Deserialize;
+use std::path::Path;
+use std::sync::OnceLock;
+
+#[path = "parsing/markdown_resolution.rs"]
+mod markdown_resolution;
+use markdown_resolution::{markdown_destination_path, MarkdownResolution};
+
+const WORD_COUNT_CONTRACT_JSON: &str = include_str!("../../../src/shared/wordCountContract.json");
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WordCountPatternSources {
+    wikilink: String,
+    markdown_marker: String,
+    unspaced_cjk: String,
+    word: String,
+}
+
+#[derive(Deserialize)]
+struct WordCountContract {
+    patterns: WordCountPatternSources,
+}
+
+struct WordCountPatterns {
+    wikilink: Regex,
+    markdown_marker: Regex,
+    unspaced_cjk: Regex,
+    word: Regex,
+}
+
+fn compile_word_count_pattern(source: &str) -> Regex {
+    Regex::new(source).expect("shared word-count pattern must be a valid Rust regex")
+}
+
+fn inline_markdown_patterns() -> &'static [Regex; 5] {
+    static PATTERNS: OnceLock<[Regex; 5]> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            r"~~(\S[^~]*\S|\S)~~",
+            r"\[([^\]]+)\]\([^)]+\)",
+            r"\[\[[^|\]]+\|([^\]]+)\]\]",
+            r"\[\[([^\]]+)\]\]",
+            r"\[\[([^\]]*)$",
+        ]
+        .map(|source| Regex::new(source).expect("inline-markdown pattern must be valid"))
+    })
+}
+
+fn word_count_patterns() -> &'static WordCountPatterns {
+    static PATTERNS: OnceLock<WordCountPatterns> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        let contract: WordCountContract = serde_json::from_str(WORD_COUNT_CONTRACT_JSON)
+            .expect("shared word-count contract must be valid JSON");
+        let sources = contract.patterns;
+        WordCountPatterns {
+            wikilink: compile_word_count_pattern(&sources.wikilink),
+            markdown_marker: compile_word_count_pattern(&sources.markdown_marker),
+            unspaced_cjk: compile_word_count_pattern(&sources.unspaced_cjk),
+            word: compile_word_count_pattern(&sources.word),
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+struct TextSlice<'a>(&'a str);
+
+impl<'a> TextSlice<'a> {
+    fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
 /// Derive a human-readable title from a filename stem (slug).
 /// Converts hyphens to spaces and title-cases each word.
 /// Example: `career-tracks-depend-on-company-shape` → `Career Tracks Depend on Company Shape`
@@ -24,21 +98,30 @@ pub(super) fn slug_to_title(stem: &str) -> String {
 /// Extract the H1 title from the first non-empty line of the body (after frontmatter).
 /// Returns `None` if no H1 is found on the first non-empty line.
 pub(super) fn extract_h1_title(content: &str) -> Option<String> {
-    let body = strip_frontmatter(content);
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(title) = trimmed.strip_prefix("# ") {
-            let title = strip_markdown_chars(title).trim().to_string();
-            if !title.is_empty() {
-                return Some(title);
-            }
-        }
-        break; // first non-empty line is not H1
-    }
-    None
+    let body = crate::frontmatter::frontmatter_body(content).trim_start();
+    let title =
+        first_non_empty_line(TextSlice(body)).and_then(|line| markdown_h1_text(TextSlice(line)))?;
+    let stripped = strip_markdown_chars(TextSlice(title));
+    non_empty_trimmed(TextSlice(&stripped)).map(str::to_string)
+}
+
+fn non_empty_trimmed(value: TextSlice<'_>) -> Option<&str> {
+    let trimmed = value.as_str().trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn first_non_empty_line(value: TextSlice<'_>) -> Option<&str> {
+    value
+        .as_str()
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+}
+
+fn markdown_h1_text(line: TextSlice<'_>) -> Option<&str> {
+    line.as_str()
+        .strip_prefix("# ")
+        .and_then(|text| non_empty_trimmed(TextSlice(text)))
 }
 
 /// Extract the display title for a note.
@@ -59,32 +142,15 @@ pub(super) fn extract_title(fm_title: Option<&str>, content: &str, filename: &st
     slug_to_title(stem)
 }
 
-/// Remove YAML frontmatter (triple-dash delimited) from content.
-/// The closing `---` must appear at the start of a line to avoid matching
-/// occurrences inside frontmatter values (e.g. `title: foo---bar`).
-fn strip_frontmatter(content: &str) -> &str {
-    let Some(rest) = content.strip_prefix("---") else {
-        return content;
-    };
-    // Find closing `---` at the start of a line (preceded by newline)
-    match rest.find("\n---") {
-        Some(end) => {
-            let after = end + 4; // skip past "\n---"
-            rest[after..].trim_start()
-        }
-        None => content,
-    }
-}
-
 /// Check if a line is useful for snippet extraction (not blank, heading, code fence, or rule).
-fn is_snippet_line(line: &str) -> bool {
-    let t = line.trim();
+fn is_snippet_line(line: TextSlice<'_>) -> bool {
+    let t = line.as_str().trim();
     !t.is_empty() && !t.starts_with('#') && !t.starts_with("```") && !t.starts_with("---")
 }
 
 /// Extract sub-heading text (## , ### , etc.) stripped of the `#` prefix.
-fn extract_subheading_text(line: &str) -> Option<&str> {
-    let t = line.trim();
+fn extract_subheading_text(line: TextSlice<'_>) -> Option<&str> {
+    let t = line.as_str().trim();
     let stripped = t.trim_start_matches('#');
     if stripped.len() < t.len() && stripped.starts_with(' ') {
         let text = stripped.trim();
@@ -96,190 +162,160 @@ fn extract_subheading_text(line: &str) -> Option<&str> {
 }
 
 /// Strip leading list markers (*, -, +, 1.) from a line.
-fn strip_list_marker(line: &str) -> &str {
-    let t = line.trim_start();
-    strip_unordered_marker(t)
-        .or_else(|| strip_ordered_marker(t))
+fn strip_list_marker(line: TextSlice<'_>) -> &str {
+    let t = line.as_str().trim_start();
+    strip_unordered_marker(TextSlice(t))
+        .or_else(|| strip_ordered_marker(TextSlice(t)))
         .unwrap_or(t)
 }
 
 /// Strip unordered list markers: "* ", "- ", "+ "
-fn strip_unordered_marker(s: &str) -> Option<&str> {
+fn strip_unordered_marker(s: TextSlice<'_>) -> Option<&str> {
     ["* ", "- ", "+ "]
         .iter()
-        .find_map(|prefix| s.strip_prefix(prefix))
+        .find_map(|prefix| s.as_str().strip_prefix(prefix))
 }
 
 /// Strip ordered list markers: "1. ", "2. ", etc.
-fn strip_ordered_marker(s: &str) -> Option<&str> {
-    let dot_pos = s.find(". ")?;
-    if dot_pos <= 3 && s[..dot_pos].chars().all(|c| c.is_ascii_digit()) {
-        Some(&s[dot_pos + 2..])
+fn strip_ordered_marker(s: TextSlice<'_>) -> Option<&str> {
+    let value = s.as_str();
+    let dot_pos = value.find(". ")?;
+    if dot_pos <= 3 && value[..dot_pos].chars().all(|c| c.is_ascii_digit()) {
+        Some(&value[dot_pos + 2..])
     } else {
         None
     }
 }
 
 /// Truncate a string to `max_len` bytes at a valid UTF-8 boundary, appending "...".
-fn truncate_with_ellipsis(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        return s.to_string();
+fn truncate_with_ellipsis(s: TextSlice<'_>, max_len: usize) -> String {
+    let value = s.as_str();
+    if value.len() <= max_len {
+        return value.to_string();
     }
     let mut idx = max_len;
-    while idx > 0 && !s.is_char_boundary(idx) {
+    while idx > 0 && !value.is_char_boundary(idx) {
         idx -= 1;
     }
-    format!("{}...", &s[..idx])
+    format!("{}...", &value[..idx])
 }
 
 /// Count the number of words in the note body (excluding frontmatter and H1 title).
 pub(super) fn count_body_words(content: &str) -> u32 {
-    let without_fm = strip_frontmatter(content);
-    let body = without_h1_line(without_fm).unwrap_or(without_fm);
-    body.split_whitespace()
-        .filter(|w| {
-            !w.chars()
-                .all(|c| matches!(c, '#' | '*' | '_' | '`' | '~' | '-' | '>' | '|'))
-        })
-        .count() as u32
+    let without_fm = crate::frontmatter::frontmatter_body(content).trim_start();
+    let body = without_h1_line(TextSlice(without_fm)).unwrap_or(without_fm);
+    let patterns = word_count_patterns();
+    let without_wikilinks = patterns.wikilink.replace_all(body, "");
+    let text = patterns.markdown_marker.replace_all(&without_wikilinks, "");
+    count_multilingual_words(&text)
+}
+
+fn count_multilingual_words(text: &str) -> u32 {
+    let patterns = word_count_patterns();
+    let cjk_count = patterns.unspaced_cjk.find_iter(text).count();
+    let text_with_cjk_boundaries = patterns.unspaced_cjk.replace_all(text, " ");
+    let word_count = patterns.word.find_iter(&text_with_cjk_boundaries).count();
+    u32::try_from(cjk_count.saturating_add(word_count)).unwrap_or(u32::MAX)
 }
 
 /// Extract a snippet: first ~160 chars of content after frontmatter/title, stripped of markdown.
 pub(super) fn extract_snippet(content: &str) -> String {
-    let without_fm = strip_frontmatter(content);
-    let body = without_h1_line(without_fm).unwrap_or(without_fm);
+    let without_fm = crate::frontmatter::frontmatter_body(content).trim_start();
+    let body = without_h1_line(TextSlice(without_fm)).unwrap_or(without_fm);
     let clean: String = body
         .lines()
-        .filter(|line| is_snippet_line(line))
-        .map(strip_list_marker)
+        .filter(|line| is_snippet_line(TextSlice(line)))
+        .map(|line| strip_list_marker(TextSlice(line)))
         .collect::<Vec<&str>>()
         .join(" ");
-    let stripped = strip_markdown_chars(&clean);
+    let stripped = strip_markdown_chars(TextSlice(&clean));
     let trimmed = stripped.trim();
     if !trimmed.is_empty() {
-        return truncate_with_ellipsis(trimmed, 160);
+        return truncate_with_ellipsis(TextSlice(trimmed), 160);
     }
     // Fallback: collect sub-heading text when no paragraph content exists
     let heading_text: String = body
         .lines()
-        .filter_map(extract_subheading_text)
+        .filter_map(|line| extract_subheading_text(TextSlice(line)))
         .collect::<Vec<&str>>()
         .join(" ");
-    let heading_trimmed = strip_markdown_chars(&heading_text);
+    let heading_trimmed = strip_markdown_chars(TextSlice(&heading_text));
     let heading_trimmed = heading_trimmed.trim();
     if heading_trimmed.is_empty() {
         return String::new();
     }
-    truncate_with_ellipsis(heading_trimmed, 160)
+    truncate_with_ellipsis(TextSlice(heading_trimmed), 160)
 }
 
-fn without_h1_line(s: &str) -> Option<&str> {
-    for (i, line) in s.lines().enumerate() {
-        if line.trim().starts_with("# ") {
-            // Return everything after this line
-            let offset: usize = s.lines().take(i + 1).map(|l| l.len() + 1).sum();
-            return Some(&s[offset.min(s.len())..]);
+fn without_h1_line(s: TextSlice<'_>) -> Option<&str> {
+    let value = s.as_str();
+    let mut offset = 0;
+    for line in value.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+        if trimmed.starts_with("# ") {
+            return Some(&value[offset + line.len()..]);
         }
         // If we hit non-empty non-heading content first, there's no H1 to skip
-        if !line.trim().is_empty() {
+        if !trimmed.is_empty() {
             return None;
         }
+        offset += line.len();
     }
     None
 }
 
-/// Collect chars until a delimiter, returning the collected string.
-fn collect_until(chars: &mut impl Iterator<Item = char>, delimiter: char) -> String {
-    let mut buf = String::new();
-    for c in chars.by_ref() {
-        if c == delimiter {
-            break;
-        }
-        buf.push(c);
-    }
-    buf
-}
-
-/// Skip all chars until a delimiter (consuming the delimiter).
-fn skip_until(chars: &mut impl Iterator<Item = char>, delimiter: char) {
-    for c in chars.by_ref() {
-        if c == delimiter {
-            break;
-        }
-    }
-}
-
 /// Check if a char is markdown formatting that should be stripped.
 fn is_markdown_formatting(ch: char) -> bool {
-    matches!(ch, '*' | '_' | '`' | '~')
+    matches!(ch, '*' | '`')
 }
 
-fn strip_markdown_chars(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
+fn is_escaped_markdown_formatting(ch: char) -> bool {
+    ch == '_' || is_markdown_formatting(ch)
+}
+
+fn is_identifier_underscore(result: &str, next: Option<&char>) -> bool {
+    result
+        .chars()
+        .next_back()
+        .is_some_and(char::is_alphanumeric)
+        && next.is_some_and(|character| character.is_alphanumeric())
+}
+
+fn strip_markdown_chars(s: TextSlice<'_>) -> String {
+    let value = strip_shared_inline_patterns(s);
+    let mut result = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
     while let Some(ch) = chars.next() {
-        match ch {
-            '[' if chars.peek() == Some(&'[') => {
-                process_wikilink(&mut chars, &mut result);
-            }
-            '[' => {
-                process_markdown_link(&mut chars, &mut result);
-            }
-            c if is_markdown_formatting(c) => {}
-            _ => result.push(ch),
-        }
+        append_stripped_markdown_char(ch, &mut chars, &mut result);
     }
     result
 }
 
-/// Process a wikilink `[[...]]` or `[[...|display]]`, extracting the display text.
-fn process_wikilink(
-    chars: &mut std::iter::Peekable<impl Iterator<Item = char>>,
+fn append_stripped_markdown_char(
+    ch: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     result: &mut String,
 ) {
-    chars.next(); // consume second '['
-    let inner = collect_wikilink_inner(chars);
-    let display_text = extract_wikilink_display(&inner);
-    result.push_str(display_text);
-}
-
-/// Extract display text from wikilink inner content.
-/// Returns the part after '|' if present, otherwise the whole inner text.
-fn extract_wikilink_display(inner: &str) -> &str {
-    inner.find('|').map_or(inner, |idx| &inner[idx + 1..])
-}
-
-/// Process bracketed text.
-/// Real markdown links `[text](url)` are unwrapped to `text`.
-/// Plain bracketed text `[text]` is preserved verbatim.
-fn process_markdown_link(
-    chars: &mut std::iter::Peekable<impl Iterator<Item = char>>,
-    result: &mut String,
-) {
-    let inner = collect_until(chars, ']');
-    if chars.peek() == Some(&'(') {
-        chars.next();
-        skip_until(chars, ')');
-        result.push_str(&inner);
-        return;
-    }
-
-    result.push('[');
-    result.push_str(&inner);
-    result.push(']');
-}
-
-/// Collect chars inside a wikilink until `]]`, consuming both closing brackets.
-fn collect_wikilink_inner(chars: &mut std::iter::Peekable<impl Iterator<Item = char>>) -> String {
-    let mut buf = String::new();
-    while let Some(c) = chars.next() {
-        if c == ']' && chars.peek() == Some(&']') {
-            chars.next();
-            break;
+    match ch {
+        '\\' if chars
+            .peek()
+            .is_some_and(|character| is_escaped_markdown_formatting(*character)) =>
+        {
+            result.push(chars.next().expect("peeked escaped character must exist"));
         }
-        buf.push(c);
+        '_' if is_identifier_underscore(result, chars.peek()) => result.push(ch),
+        '_' => {}
+        c if is_markdown_formatting(c) => {}
+        _ => result.push(ch),
     }
-    buf
+}
+
+fn strip_shared_inline_patterns(s: TextSlice<'_>) -> String {
+    inline_markdown_patterns()
+        .iter()
+        .fold(s.as_str().to_string(), |text, pattern| {
+            pattern.replace_all(&text, "$1").into_owned()
+        })
 }
 
 /// Check if a string contains a wikilink pattern `[[...]]`.
@@ -290,7 +326,16 @@ pub(super) fn contains_wikilink(s: &str) -> bool {
 /// Extract all outgoing wikilink targets from content.
 /// Finds `[[target]]` and `[[target|display]]` patterns, returning just the target part.
 /// Returns a sorted, deduplicated Vec of targets.
+#[cfg(test)]
 pub(super) fn extract_outgoing_links(content: &str) -> Vec<String> {
+    extract_outgoing_links_in_vault(content, Path::new(""), Path::new(""))
+}
+
+pub(super) fn extract_outgoing_links_in_vault(
+    content: &str,
+    source: &Path,
+    vault_root: &Path,
+) -> Vec<String> {
     let mut links = Vec::new();
     let mut search_from = 0;
     let bytes = content.as_bytes();
@@ -312,546 +357,186 @@ pub(super) fn extract_outgoing_links(content: &str) -> Vec<String> {
         }
         search_from = abs_start + end + 2;
     }
+    if !vault_root.as_os_str().is_empty() {
+        links.extend(extract_markdown_link_targets(content, source, vault_root));
+    }
     links.sort();
     links.dedup();
     links
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // --- slug_to_title tests ---
-
-    #[test]
-    fn test_slug_to_title_basic() {
-        assert_eq!(slug_to_title("career-tracks"), "Career Tracks");
-    }
-
-    #[test]
-    fn test_slug_to_title_single_word() {
-        assert_eq!(slug_to_title("hello"), "Hello");
-    }
-
-    #[test]
-    fn test_slug_to_title_empty() {
-        assert_eq!(slug_to_title(""), "");
-    }
-
-    #[test]
-    fn test_slug_to_title_e2e() {
-        assert_eq!(slug_to_title("e2e-test"), "E2e Test");
-    }
-
-    #[test]
-    fn test_slug_to_title_multiple_hyphens() {
-        assert_eq!(slug_to_title("a--b"), "A B");
-    }
-
-    // --- extract_h1_title tests ---
-
-    #[test]
-    fn test_extract_h1_title_basic() {
-        assert_eq!(
-            extract_h1_title("# Hello World\n\nBody."),
-            Some("Hello World".to_string())
-        );
-    }
-
-    #[test]
-    fn test_extract_h1_title_after_frontmatter() {
-        let content = "---\ntype: Note\n---\n# My Note\n\nBody.";
-        assert_eq!(extract_h1_title(content), Some("My Note".to_string()));
-    }
-
-    #[test]
-    fn test_extract_h1_title_with_empty_lines_before() {
-        let content = "---\ntype: Note\n---\n\n# Spaced Title\n\nBody.";
-        assert_eq!(extract_h1_title(content), Some("Spaced Title".to_string()));
-    }
-
-    #[test]
-    fn test_extract_h1_title_preserves_plain_square_brackets() {
-        let content = "# [26Q2] Tolaria MVP\n\nBody.";
-        assert_eq!(
-            extract_h1_title(content),
-            Some("[26Q2] Tolaria MVP".to_string())
-        );
-    }
-
-    #[test]
-    fn test_extract_h1_title_none_when_no_h1() {
-        assert_eq!(extract_h1_title("Just body text."), None);
-    }
-
-    #[test]
-    fn test_extract_h1_title_none_when_h1_not_first() {
-        assert_eq!(extract_h1_title("Some text\n# Not first\n"), None);
-    }
-
-    // --- extract_title tests ---
-
-    #[test]
-    fn test_extract_title_h1_takes_priority_over_frontmatter() {
-        assert_eq!(
-            extract_title(
-                Some("FM Title"),
-                "---\ntitle: FM Title\n---\n# H1 Title\n\nBody.",
-                "note.md"
-            ),
-            "H1 Title"
-        );
-    }
-
-    #[test]
-    fn test_extract_title_h1_when_no_frontmatter_title() {
-        assert_eq!(
-            extract_title(None, "# Hello World\n\nBody text.", "some-file.md"),
-            "Hello World"
-        );
-    }
-
-    #[test]
-    fn test_extract_title_h1_after_frontmatter() {
-        let content = "---\nIs A: Note\n---\n# My Note\n\nBody.";
-        assert_eq!(extract_title(None, content, "fallback.md"), "My Note");
-    }
-
-    #[test]
-    fn test_extract_title_frontmatter_when_no_h1() {
-        assert_eq!(
-            extract_title(Some("My Great Note"), "Just body text.", "my-great-note.md"),
-            "My Great Note"
-        );
-    }
-
-    #[test]
-    fn test_extract_title_fallback_to_filename() {
-        assert_eq!(
-            extract_title(None, "", "fallback-title.md"),
-            "Fallback Title"
-        );
-    }
-
-    #[test]
-    fn test_extract_title_h1_wins_over_empty_frontmatter() {
-        assert_eq!(
-            extract_title(Some(""), "# From H1\n", "empty-h1.md"),
-            "From H1"
-        );
-    }
-
-    #[test]
-    fn test_extract_title_empty_fm_no_h1_falls_back_to_filename() {
-        assert_eq!(
-            extract_title(Some(""), "No heading here.", "empty-h1.md"),
-            "Empty H1"
-        );
-    }
-
-    // --- extract_snippet tests ---
-
-    #[test]
-    fn test_extract_snippet_basic() {
-        let content = "---\nIs A: Note\n---\n# My Note\n\nThis is the first paragraph of content.\n\n## Section Two\n\nMore content here.";
-        let snippet = extract_snippet(content);
-        assert!(snippet.starts_with("This is the first paragraph"));
-        assert!(snippet.contains("More content here"));
-    }
-
-    #[test]
-    fn test_extract_snippet_strips_markdown() {
-        let content = "# Title\n\nSome **bold** and *italic* and `code` text.";
-        let snippet = extract_snippet(content);
-        assert_eq!(snippet, "Some bold and italic and code text.");
-    }
-
-    #[test]
-    fn test_extract_snippet_strips_links() {
-        let content = "# Title\n\nSee [this link](https://example.com) and [[wiki link]].";
-        let snippet = extract_snippet(content);
-        assert!(snippet.contains("this link"));
-        assert!(!snippet.contains("https://example.com"));
-        assert!(snippet.contains("wiki link"));
-        assert!(!snippet.contains("[["));
-        assert!(!snippet.contains("]]"));
-    }
-
-    #[test]
-    fn test_extract_snippet_wikilink_alias() {
-        let content = "# Title\n\nDiscussed in [[meetings/standup|standup]] today.";
-        let snippet = extract_snippet(content);
-        assert_eq!(snippet, "Discussed in standup today.");
-    }
-
-    #[test]
-    fn test_extract_snippet_truncates() {
-        let long_content = format!("# Title\n\n{}", "word ".repeat(100));
-        let snippet = extract_snippet(&long_content);
-        assert!(snippet.len() <= 165); // 160 + "..."
-        assert!(snippet.ends_with("..."));
-    }
-
-    #[test]
-    fn test_extract_snippet_no_content() {
-        let content = "---\nIs A: Note\n---\n# Just a Title\n";
-        let snippet = extract_snippet(content);
-        assert_eq!(snippet, "");
-    }
-
-    #[test]
-    fn test_extract_snippet_code_fence_delimiters_skipped() {
-        let content = "# Title\n\n```rust\nfn main() {}\n```\n\nReal content here.";
-        let snippet = extract_snippet(content);
-        assert!(!snippet.contains("```"));
-        assert!(snippet.contains("Real content here"));
-    }
-
-    #[test]
-    fn test_extract_snippet_only_headings_uses_fallback() {
-        let content = "# Title\n\n## Section One\n\n### Sub Section\n";
-        let snippet = extract_snippet(content);
-        assert_eq!(snippet, "Section One Sub Section");
-    }
-
-    #[test]
-    fn test_extract_snippet_no_frontmatter_no_h1() {
-        let content = "Just plain text content without any heading.";
-        let snippet = extract_snippet(content);
-        assert_eq!(snippet, "Just plain text content without any heading.");
-    }
-
-    #[test]
-    fn test_extract_snippet_unclosed_frontmatter() {
-        let content = "---\nIs A: Note\nThis has no closing fence\n# Title\n\nBody text.";
-        let snippet = extract_snippet(content);
-        assert!(snippet.contains("Body text"));
-    }
-
-    #[test]
-    fn test_extract_snippet_horizontal_rules_skipped() {
-        let content = "# Title\n\n---\n\nContent after rule.";
-        let snippet = extract_snippet(content);
-        assert_eq!(snippet, "Content after rule.");
-    }
-
-    // --- strip_list_marker tests ---
-
-    #[test]
-    fn test_strip_list_marker_unordered() {
-        assert_eq!(strip_list_marker("* Item one"), "Item one");
-        assert_eq!(strip_list_marker("- Item two"), "Item two");
-        assert_eq!(strip_list_marker("+ Item three"), "Item three");
-    }
-
-    #[test]
-    fn test_strip_list_marker_ordered() {
-        assert_eq!(strip_list_marker("1. First item"), "First item");
-        assert_eq!(strip_list_marker("10. Tenth item"), "Tenth item");
-        assert_eq!(strip_list_marker("99. Large number"), "Large number");
-    }
-
-    #[test]
-    fn test_strip_list_marker_preserves_non_list() {
-        assert_eq!(strip_list_marker("Regular text"), "Regular text");
-        assert_eq!(strip_list_marker("  Indented text"), "Indented text");
-    }
-
-    #[test]
-    fn test_extract_snippet_strips_list_markers() {
-        let content =
-            "---\ntype: Project\n---\n# My Project\n\n* First bullet\n* Second bullet\n- Dash item";
-        let snippet = extract_snippet(content);
-        assert_eq!(snippet, "First bullet Second bullet Dash item");
-    }
-
-    #[test]
-    fn test_extract_snippet_mixed_headings_and_bullets() {
-        let content = "---\ntype: Project\nstatus: Active\n---\n# Migrate newsletter to Beehiiv\n\n### 1) Newsletter is 100% on Beehiiv\n\n* Migration is successful\n\n### 2) Open rate is >27%\n\n* No regressions on open rate";
-        let snippet = extract_snippet(content);
-        assert!(
-            snippet.starts_with("Migration is successful"),
-            "snippet should start with first bullet content, got: {}",
-            snippet
-        );
-        assert!(snippet.contains("No regressions on open rate"));
-    }
-
-    #[test]
-    fn test_extract_snippet_ordered_list() {
-        let content = "# Title\n\n1. First step\n2. Second step\n3. Third step";
-        let snippet = extract_snippet(content);
-        assert_eq!(snippet, "First step Second step Third step");
-    }
-
-    #[test]
-    fn test_extract_snippet_only_subheadings_fallback() {
-        let content = "---\ntype: Project\n---\n# My Project\n\n## Description\n\n---\n\n## Key Results\n\n---\n";
-        let snippet = extract_snippet(content);
-        assert_eq!(snippet, "Description Key Results");
-    }
-
-    #[test]
-    fn test_extract_snippet_subheadings_with_emoji() {
-        let content = "# Daily\n\n## Intentions\n\n## Reflections\n";
-        let snippet = extract_snippet(content);
-        assert_eq!(snippet, "Intentions Reflections");
-    }
-
-    #[test]
-    fn test_extract_snippet_paragraph_takes_priority_over_headings() {
-        let content = "# Title\n\n## Section One\n\nActual paragraph content.\n\n## Section Two\n";
-        let snippet = extract_snippet(content);
-        assert!(
-            snippet.starts_with("Actual paragraph content"),
-            "paragraph content should be preferred over headings, got: {}",
-            snippet
-        );
-    }
-
-    // --- count_body_words tests ---
-
-    #[test]
-    fn test_count_body_words_basic() {
-        let content = "---\nIs A: Note\n---\n# My Note\n\nHello world, this is a test.";
-        assert_eq!(count_body_words(content), 6);
-    }
-
-    #[test]
-    fn test_count_body_words_no_frontmatter() {
-        let content = "# Title\n\nOne two three four five.";
-        assert_eq!(count_body_words(content), 5);
-    }
-
-    #[test]
-    fn test_count_body_words_empty_body() {
-        let content = "---\nIs A: Note\n---\n# Just a Title\n";
-        assert_eq!(count_body_words(content), 0);
-    }
-
-    #[test]
-    fn test_count_body_words_no_content() {
-        assert_eq!(count_body_words(""), 0);
-    }
-
-    #[test]
-    fn test_count_body_words_excludes_markdown_markers() {
-        let content = "# Title\n\n## Section\n\nReal words here. ---\n\n> quote text";
-        // "Real", "words", "here.", "quote", "text" = 5 real words
-        // "##", "Section", "---", ">" are markdown markers (## is a heading, --- is a rule, > is blockquote)
-        // "Section" passes the filter (not all markdown chars), so count includes it
-        assert_eq!(count_body_words(content), 6);
-    }
-
-    #[test]
-    fn test_count_body_words_plain_text_only() {
-        let content = "Just plain text without any heading.";
-        assert_eq!(count_body_words(content), 6);
-    }
-
-    // --- strip_frontmatter tests ---
-
-    #[test]
-    fn test_strip_frontmatter_basic() {
-        let content = "---\ntitle: Test\n---\nBody content.";
-        assert_eq!(strip_frontmatter(content), "Body content.");
-    }
-
-    #[test]
-    fn test_strip_frontmatter_no_frontmatter() {
-        let content = "Just plain content.";
-        assert_eq!(strip_frontmatter(content), "Just plain content.");
-    }
-
-    #[test]
-    fn test_strip_frontmatter_dashes_in_value() {
-        // The closing --- must be at line start, not inside a value
-        let content = "---\ntitle: foo---bar\nstatus: active\n---\nBody here.";
-        assert_eq!(strip_frontmatter(content), "Body here.");
-    }
-
-    #[test]
-    fn test_strip_frontmatter_unclosed() {
-        let content = "---\ntitle: Test\nNo closing fence";
-        assert_eq!(strip_frontmatter(content), content);
-    }
-
-    #[test]
-    fn test_strip_frontmatter_empty_body() {
-        let content = "---\ntitle: Test\n---\n";
-        assert_eq!(strip_frontmatter(content), "");
-    }
-
-    #[test]
-    fn test_count_body_words_with_dashes_in_frontmatter_value() {
-        // Regression: strip_frontmatter previously matched --- inside values
-        let content = "---\ntitle: my---note\nstatus: active\n---\n# Title\n\nThree body words.";
-        assert_eq!(count_body_words(content), 3);
-    }
-
-    // --- strip_markdown_chars tests ---
-
-    #[test]
-    fn test_strip_markdown_chars_plain_text() {
-        assert_eq!(strip_markdown_chars("hello world"), "hello world");
-    }
-
-    #[test]
-    fn test_strip_markdown_chars_emphasis() {
-        assert_eq!(
-            strip_markdown_chars("**bold** and *italic*"),
-            "bold and italic"
-        );
-    }
-
-    #[test]
-    fn test_strip_markdown_chars_backticks() {
-        assert_eq!(strip_markdown_chars("use `code` here"), "use code here");
-    }
-
-    #[test]
-    fn test_strip_markdown_chars_strikethrough() {
-        assert_eq!(strip_markdown_chars("~~deleted~~"), "deleted");
-    }
-
-    #[test]
-    fn test_strip_markdown_chars_link_with_url() {
-        assert_eq!(
-            strip_markdown_chars("[click here](https://example.com)"),
-            "click here"
-        );
-    }
-
-    #[test]
-    fn test_strip_markdown_chars_wikilink() {
-        assert_eq!(strip_markdown_chars("see [[my note]]"), "see my note");
-    }
-
-    #[test]
-    fn test_strip_markdown_chars_wikilink_alias() {
-        assert_eq!(
-            strip_markdown_chars("visit [[project/alpha|Alpha Project]]"),
-            "visit Alpha Project"
-        );
-    }
-
-    #[test]
-    fn test_strip_markdown_chars_wikilink_unclosed() {
-        assert_eq!(strip_markdown_chars("see [[broken link"), "see broken link");
-    }
-
-    #[test]
-    fn test_strip_markdown_chars_bracket_without_url() {
-        assert_eq!(strip_markdown_chars("[just brackets]"), "[just brackets]");
-    }
-
-    #[test]
-    fn test_strip_markdown_chars_empty() {
-        assert_eq!(strip_markdown_chars(""), "");
-    }
-
-    // --- without_h1_line tests ---
-
-    #[test]
-    fn test_without_h1_line_starts_with_h1() {
-        let result = without_h1_line("# Title\nBody text");
-        assert!(result.is_some());
-        assert_eq!(result.unwrap(), "Body text");
-    }
-
-    #[test]
-    fn test_without_h1_line_blank_lines_then_h1() {
-        let result = without_h1_line("\n\n# Title\nBody");
-        assert!(result.is_some());
-        assert_eq!(result.unwrap(), "Body");
-    }
-
-    #[test]
-    fn test_without_h1_line_non_heading_first() {
-        let result = without_h1_line("Some text\n# Title\n");
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_without_h1_line_empty() {
-        let result = without_h1_line("");
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_without_h1_line_only_blank_lines() {
-        let result = without_h1_line("\n\n\n");
-        assert!(result.is_none());
-    }
-
-    // --- contains_wikilink tests ---
-
-    #[test]
-    fn test_contains_wikilink_true() {
-        assert!(contains_wikilink("[[some note]]"));
-        assert!(contains_wikilink("text before [[link]] text after"));
-    }
-
-    #[test]
-    fn test_contains_wikilink_false_plain_text() {
-        assert!(!contains_wikilink("no links here"));
-        assert!(!contains_wikilink("[single bracket]"));
-    }
-
-    #[test]
-    fn test_contains_wikilink_false_partial_markers() {
-        assert!(!contains_wikilink("only [[ opening"));
-        assert!(!contains_wikilink("only ]] closing"));
-    }
-
-    // --- extract_outgoing_links tests ---
-
-    #[test]
-    fn test_extract_outgoing_links_basic() {
-        let content = "# Note\n\nSee [[Alice]] and [[Bob]] for details.";
-        let links = extract_outgoing_links(content);
-        assert_eq!(links, vec!["Alice", "Bob"]);
-    }
-
-    #[test]
-    fn test_extract_outgoing_links_pipe_syntax() {
-        let content = "Link to [[project/alpha|Alpha Project]] here.";
-        let links = extract_outgoing_links(content);
-        assert_eq!(links, vec!["project/alpha"]);
-    }
-
-    #[test]
-    fn test_extract_outgoing_links_deduplicates() {
-        let content = "See [[Alice]] and then [[Alice]] again.";
-        let links = extract_outgoing_links(content);
-        assert_eq!(links, vec!["Alice"]);
-    }
-
-    #[test]
-    fn test_extract_outgoing_links_sorted() {
-        let content = "[[Zebra]] then [[Alpha]] then [[Middle]]";
-        let links = extract_outgoing_links(content);
-        assert_eq!(links, vec!["Alpha", "Middle", "Zebra"]);
-    }
-
-    #[test]
-    fn test_extract_outgoing_links_with_frontmatter() {
-        let content = "---\nHas:\n  - \"[[task/design]]\"\n---\n# Note\n\nSee [[person/alice]].";
-        let links = extract_outgoing_links(content);
-        assert_eq!(links, vec!["person/alice", "task/design"]);
-    }
-
-    #[test]
-    fn test_extract_outgoing_links_empty_content() {
-        assert!(extract_outgoing_links("").is_empty());
-        assert!(extract_outgoing_links("No links here").is_empty());
-    }
-
-    #[test]
-    fn test_extract_outgoing_links_unclosed_bracket() {
-        // First [[ matches with the only ]], yielding "unclosed and [[valid"
-        let content = "[[unclosed and [[valid]]";
-        let links = extract_outgoing_links(content);
-        assert_eq!(links, vec!["unclosed and [[valid"]);
+fn extract_markdown_link_targets(content: &str, source: &Path, vault_root: &Path) -> Vec<String> {
+    static INDENTED_CODE: OnceLock<Regex> = OnceLock::new();
+    static INLINE_CODE: OnceLock<Regex> = OnceLock::new();
+    let without_blocks = super::markdown_code::strip_fenced_code(content);
+    let without_indented_code = INDENTED_CODE
+        .get_or_init(|| Regex::new(r"(?m)^(?: {4}|\t)[^\n]*(?:\n|$)").unwrap())
+        .replace_all(&without_blocks, "");
+    let text = INLINE_CODE
+        .get_or_init(|| Regex::new(r"`+(?s:.*?)`+").unwrap())
+        .replace_all(&without_indented_code, "");
+    let mut targets = Vec::new();
+    let mut cursor = 0;
+    while let Some(open) = text[cursor..].find("](") {
+        let label_start = cursor + open;
+        let next_candidate = label_start + 2;
+        let Some(label_open) = matching_markdown_label_open(TextSlice(&text), label_start) else {
+            cursor = next_candidate;
+            continue;
+        };
+        if is_markdown_image(TextSlice(&text), label_open) {
+            cursor = markdown_destination(TextSlice(&text), next_candidate)
+                .map_or(next_candidate, |(_, end, _)| end + 1);
+            continue;
+        }
+        let Some((destination, end, angle_bracketed)) =
+            markdown_destination(TextSlice(&text), next_candidate)
+        else {
+            cursor = next_candidate;
+            continue;
+        };
+        if let Some(target) =
+            resolve_markdown_target(TextSlice(destination), angle_bracketed, source, vault_root)
+        {
+            targets.push(target);
+            cursor = end + 1;
+        } else {
+            cursor = next_candidate;
+        }
+    }
+    targets
+}
+
+fn matching_markdown_label_open(text: TextSlice<'_>, close: usize) -> Option<usize> {
+    let text = text.as_str();
+    let line_start = text[..close].rfind('\n').map_or(0, |index| index + 1);
+    let brackets = text[line_start..close]
+        .char_indices()
+        .rev()
+        .filter(|(offset, character)| {
+            is_label_bracket(*character) && !is_escaped(text, line_start + *offset)
+        })
+        .map(|(offset, character)| (line_start + offset, character));
+    matching_label_open(brackets)
+}
+
+fn is_label_bracket(character: char) -> bool {
+    character == '[' || character == ']'
+}
+
+fn matching_label_open<'a>(brackets: impl Iterator<Item = (usize, char)> + 'a) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, bracket) in brackets {
+        match bracket {
+            ']' => depth += 1,
+            '[' if depth == 0 => return Some(offset),
+            '[' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_escaped(text: &str, offset: usize) -> bool {
+    text[..offset]
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+fn is_markdown_image(text: TextSlice<'_>, label_open: usize) -> bool {
+    let text = text.as_str();
+    label_open > 0 && text.as_bytes()[label_open - 1] == b'!'
+}
+
+fn markdown_destination(text: TextSlice<'_>, start: usize) -> Option<(&str, usize, bool)> {
+    let text = text.as_str();
+    if text[start..].starts_with('<') {
+        let close = text[start + 1..].find('>')?;
+        Some((&text[start + 1..start + 1 + close], start + 2 + close, true))
+    } else {
+        let close = unbracketed_destination_close(&text[start..])?;
+        Some((
+            text[start..start + close].split_whitespace().next()?,
+            start + close,
+            false,
+        ))
     }
 }
+
+fn unbracketed_destination_close(text: &str) -> Option<usize> {
+    let mut depth = 0;
+    let mut characters = text.char_indices().peekable();
+    while let Some((offset, character)) = characters.next() {
+        if character == '\\' {
+            characters.next();
+            continue;
+        }
+        if advance_destination_depth(character, &mut depth) {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+fn advance_destination_depth(character: char, depth: &mut usize) -> bool {
+    match character {
+        '(' => *depth += 1,
+        ')' if *depth == 0 => return true,
+        ')' => *depth -= 1,
+        _ => {}
+    }
+    false
+}
+
+fn resolve_markdown_target(
+    destination: TextSlice<'_>,
+    angle_bracketed: bool,
+    source: &Path,
+    vault_root: &Path,
+) -> Option<String> {
+    let (path, is_root_relative) = markdown_destination_path(destination, angle_bracketed)?;
+    let root = vault_root.canonicalize().ok()?;
+    let resolution = MarkdownResolution::new(source, vault_root, &root);
+    let target = resolution
+        .note_candidate(&path, is_root_relative)
+        .or_else(|| {
+            angle_bracketed
+                .then(|| resolution.angle_fragment_target(destination))
+                .flatten()
+        })?;
+    markdown_note_stem(&target, &root)
+}
+
+fn markdown_note_stem(target: &Path, root: &Path) -> Option<String> {
+    let relative = target
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    let extension_start = relative.rfind('.')?;
+    relative[extension_start..]
+        .eq_ignore_ascii_case(".md")
+        .then(|| relative[..extension_start].to_string())
+}
+
+#[cfg(test)]
+#[path = "parsing_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "parsing/markdown_resolution_tests.rs"]
+mod markdown_resolution_tests;
+
+#[cfg(test)]
+#[path = "parsing/markdown_links_tests.rs"]
+mod markdown_links_tests;
+
+#[cfg(test)]
+#[path = "word_count_tests.rs"]
+mod word_count_tests;

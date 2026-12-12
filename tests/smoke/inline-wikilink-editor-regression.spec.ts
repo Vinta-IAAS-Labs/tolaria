@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect, type Page } from '@playwright/test'
 import {
   expectEditorSelectionRange,
   expectNoPageErrors,
@@ -9,9 +9,11 @@ import {
 } from './inlineWikilinkEditorHelpers'
 
 test.describe('Inline wikilink editor regression', () => {
+  test.describe.configure({ timeout: 70_000 })
+
   test.beforeEach(async ({ page }) => {
     await page.route('**/api/vault/ping', route => route.fulfill({ status: 503 }))
-    await page.goto('/', { waitUntil: 'domcontentloaded' })
+    await gotoApp(page)
     await expect(page.getByTestId('note-list-container')).toBeVisible({ timeout: 5_000 })
 
     await page.locator('.app__note-list .cursor-pointer').first().click()
@@ -32,6 +34,24 @@ test.describe('Inline wikilink editor regression', () => {
       expectedRange: { start: 4, end: 4 },
       target: { dataTestId: 'agent-input' },
     })
+    await expectNoPageErrors(pageErrors)
+  })
+
+  test('keeps follow-up typing stable after editing the active note body', async ({ page }) => {
+    const pageErrors = trackPageErrors(page)
+    const noteBlock = page.locator('.bn-block-content').nth(1)
+    const editor = page.getByTestId('agent-input')
+    const noteMarker = ` follow-up guard ${Date.now()}`
+
+    await expect(noteBlock).toBeVisible({ timeout: 5_000 })
+    await noteBlock.click()
+    await page.keyboard.type(noteMarker)
+    await expect(page.locator('.bn-editor')).toContainText(noteMarker.trim())
+
+    await editor.click()
+    await page.keyboard.type('follow up after note edit')
+
+    await expectNormalizedEditorText(editor, 'follow up after note edit')
     await expectNoPageErrors(pageErrors)
   })
 
@@ -123,3 +143,15 @@ test.describe('Inline wikilink editor regression', () => {
     await expectNoPageErrors(pageErrors)
   })
 })
+
+async function gotoApp(page: Page): Promise<void> {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      await page.goto('/', { waitUntil: 'domcontentloaded', timeout: 15_000 })
+      return
+    } catch (error) {
+      if (attempt === 3) throw error
+      await page.waitForTimeout(250)
+    }
+  }
+}

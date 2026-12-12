@@ -1,4 +1,6 @@
 import type { VaultEntry } from '../../types'
+import type { AppLocale } from '../../lib/i18n'
+import type { DateDisplayFormat } from '../../utils/dateDisplay'
 import type { RelationshipGroup } from '../../utils/noteListHelpers'
 import { resolvePropertyChipLabels } from '../note-item/propertyChipValues'
 
@@ -6,10 +8,17 @@ interface NoteListSearchContext {
   allEntries: VaultEntry[]
   typeEntryMap: Record<string, VaultEntry>
   displayPropsOverride?: string[] | null
+  dateDisplayFormat?: DateDisplayFormat
+  appLocale?: AppLocale
+  fullTextResultPaths?: Set<string>
 }
 
 function normalizeQuery(query: string): string {
   return query.trim().toLowerCase()
+}
+
+function searchableString(value: unknown): string {
+  return typeof value === 'string' ? value : ''
 }
 
 function resolveDisplayProps(
@@ -23,13 +32,17 @@ function resolveDisplayProps(
 
 function resolveSearchableText(entry: VaultEntry, context: NoteListSearchContext): string[] {
   return [
-    entry.title,
-    entry.snippet ?? '',
+    searchableString(entry.title),
+    searchableString(entry.snippet),
     ...resolvePropertyChipLabels(
       entry,
       resolveDisplayProps(entry, context.typeEntryMap, context.displayPropsOverride),
-      context.allEntries,
-      context.typeEntryMap,
+      {
+        allEntries: context.allEntries,
+        typeEntryMap: context.typeEntryMap,
+        dateDisplayFormat: context.dateDisplayFormat,
+        appLocale: context.appLocale,
+      },
     ),
   ]
 }
@@ -41,6 +54,7 @@ export function matchesNoteListQuery(
 ): boolean {
   const normalizedQuery = normalizeQuery(query)
   if (!normalizedQuery) return true
+  if (context.fullTextResultPaths?.has(entry.path)) return true
   return resolveSearchableText(entry, context).some((value) => value.toLowerCase().includes(normalizedQuery))
 }
 

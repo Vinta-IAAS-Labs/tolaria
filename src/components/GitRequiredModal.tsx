@@ -1,5 +1,5 @@
+import { GitBranch } from '@phosphor-icons/react'
 import { useState } from 'react'
-import { GitBranch } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -14,9 +14,10 @@ interface GitSetupDialogProps {
   open: boolean
   onInitGit: () => Promise<void>
   onDismiss: () => void
+  onNeverForVault?: () => void
 }
 
-export function GitSetupDialog({ open, onInitGit, onDismiss }: GitSetupDialogProps) {
+export function GitSetupDialog({ open, onInitGit, onDismiss, onNeverForVault }: GitSetupDialogProps) {
   const [creating, setCreating] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -46,11 +47,14 @@ export function GitSetupDialog({ open, onInitGit, onDismiss }: GitSetupDialogPro
           </DialogDescription>
         </DialogHeader>
         {error && (
-          <p className="m-0 rounded-md bg-destructive/10 px-3 py-2 text-[12px] text-destructive">
+          <p className="m-0 rounded-md bg-[var(--feedback-error-bg)] px-3 py-2 text-[12px] text-[var(--accent-red)]">
             {error}
           </p>
         )}
         <DialogFooter>
+          <Button variant="ghost" onClick={onNeverForVault} disabled={creating}>
+            Never for this vault
+          </Button>
           <Button variant="outline" onClick={onDismiss} disabled={creating}>
             Not now
           </Button>

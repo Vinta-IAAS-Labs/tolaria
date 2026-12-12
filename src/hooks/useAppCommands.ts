@@ -1,17 +1,21 @@
-import { useCallback, useRef } from 'react'
+import { useCallback, useLayoutEffect, useRef } from 'react'
 import type { AiAgentId, AiAgentsStatus } from '../lib/aiAgents'
 import type { AppLocale, UiLanguagePreference } from '../lib/i18n'
+import type { ThemeMode } from '../lib/themeMode'
 import type { VaultAiGuidanceStatus } from '../lib/vaultAiGuidance'
 import { useAppKeyboard } from './useAppKeyboard'
 import { useCommandRegistry } from './useCommandRegistry'
 import type { CommandAction } from './useCommandRegistry'
 import { useKeyboardNavigation } from './useKeyboardNavigation'
 import { useMenuEvents } from './useMenuEvents'
-import type { NoteLayout, SidebarSelection, SidebarFilter, VaultEntry } from '../types'
+import type { NoteWidthMode, SidebarSelection, SidebarFilter, VaultEntry } from '../types'
 import { requestAddRemote } from '../utils/addRemoteEvents'
 import type { NoteListFilter } from '../utils/noteListHelpers'
 import type { ViewMode } from './useViewMode'
+import type { ImmediateCreateOptions } from './useNoteCreation'
 import type { NoteListMultiSelectionCommands } from '../components/note-list/multiSelectionCommands'
+import type { GitRepositoryOption } from '../utils/gitRepositories'
+import type { RichEditorBlockTypeDefinition } from '../utils/richEditorBlockTypes'
 
 interface AppCommandsConfig {
   activeTabPath: string | null
@@ -25,24 +29,43 @@ interface AppCommandsConfig {
   onCommandPalette: () => void
   onSearch: () => void
   onFindInNote?: () => void
+  onUndo?: () => void
+  onRedo?: () => void
+  canUndo?: boolean
+  canRedo?: boolean
+  undoLabel?: string | null
+  redoLabel?: string | null
   onReplaceInNote?: () => void
-  onCreateNote: () => void
+  onPastePlainText: () => void
+  onCreateNote: (type?: string, options?: ImmediateCreateOptions) => void
   onCreateNoteOfType: (type: string) => void
   onSave: () => void
   onOpenSettings: () => void
   onOpenFeedback?: () => void
+  onOpenDiscord?: () => void
+  onOpenWorkspacePicker?: () => void
+  onSyncNow?: () => void
   onDeleteNote: (path: string) => void
   onArchiveNote: (path: string) => void
   onUnarchiveNote: (path: string) => void
   onCommitPush: () => void
+  onGenerateCommitMessage?: () => void
   onPull?: () => void
+  onPullRepository?: (path: string) => void
   onResolveConflicts?: () => void
   onSetViewMode: (mode: ViewMode) => void
   onToggleInspector: () => void
   onToggleDiff?: () => void
   onToggleRawEditor?: () => void
-  noteLayout?: NoteLayout
-  onToggleNoteLayout?: () => void
+  selectedViewName?: string
+  onMoveSelectedViewUp?: () => void
+  onMoveSelectedViewDown?: () => void
+  canMoveSelectedViewUp?: boolean
+  canMoveSelectedViewDown?: boolean
+  noteWidth?: NoteWidthMode
+  defaultNoteWidth?: NoteWidthMode
+  onSetNoteWidth?: (mode: NoteWidthMode) => void
+  onSetDefaultNoteWidth?: (mode: NoteWidthMode) => void
   activeNoteModified: boolean
   onZoomIn: () => void
   onZoomOut: () => void
@@ -62,10 +85,14 @@ interface AppCommandsConfig {
   onCreateEmptyVault?: () => void
   onAddRemote?: () => void
   canAddRemote?: boolean
+  gitFeaturesEnabled?: boolean
   isGitVault?: boolean
+  gitRepositories?: GitRepositoryOption[]
   onInitializeGit?: () => void
   onCreateType?: () => void
+  aiFeaturesEnabled?: boolean
   onToggleAIChat?: () => void
+  onToggleTableOfContents?: () => void
   onCheckForUpdates?: () => void
   onRemoveActiveVault?: () => void
   onRestoreGettingStarted?: () => void
@@ -75,6 +102,7 @@ interface AppCommandsConfig {
   systemLocale?: AppLocale
   selectedUiLanguage?: UiLanguagePreference
   onSetUiLanguage?: (language: UiLanguagePreference) => void
+  onSetThemeMode?: (mode: ThemeMode) => void
   mcpStatus?: string
   onInstallMcp?: () => void
   aiAgentsStatus?: AiAgentsStatus
@@ -94,13 +122,16 @@ interface AppCommandsConfig {
   onChangeNoteType?: () => void
   onMoveNoteToFolder?: () => void
   canMoveNoteToFolder?: boolean
+  onTurnCurrentBlockInto?: (target: RichEditorBlockTypeDefinition) => void
   activeNoteHasIcon?: boolean
   noteListFilter?: NoteListFilter
   onSetNoteListFilter?: (filter: NoteListFilter) => void
   onOpenInNewWindow?: () => void
   onRevealActiveFile?: (path: string) => void
   onCopyActiveFilePath?: (path: string) => void
+  onCopyActiveDeepLink?: (path: string) => void
   onOpenActiveFileExternal?: (path: string) => void
+  onExportNoteAsPdf?: () => void
   onRevealSelectedFolder?: () => void
   onCopySelectedFolderPath?: () => void
   onToggleFavorite?: (path: string) => void
@@ -141,23 +172,41 @@ type CommandRegistryCoreActions = Pick<
   | 'onCreateNote'
   | 'onCreateNoteOfType'
   | 'onSave'
+  | 'onUndo'
+  | 'onRedo'
+  | 'canUndo'
+  | 'canRedo'
+  | 'undoLabel'
+  | 'redoLabel'
   | 'onFindInNote'
   | 'onReplaceInNote'
+  | 'onPastePlainText'
+  | 'onTurnCurrentBlockInto'
   | 'onOpenSettings'
   | 'onOpenFeedback'
   | 'onDeleteNote'
   | 'onArchiveNote'
   | 'onUnarchiveNote'
   | 'onCommitPush'
+  | 'onGenerateCommitMessage'
   | 'onPull'
+  | 'onPullRepository'
   | 'onResolveConflicts'
   | 'onSetViewMode'
   | 'onToggleInspector'
   | 'onToggleDiff'
   | 'onToggleRawEditor'
-  | 'noteLayout'
-  | 'onToggleNoteLayout'
+  | 'selectedViewName'
+  | 'onMoveSelectedViewUp'
+  | 'onMoveSelectedViewDown'
+  | 'canMoveSelectedViewUp'
+  | 'canMoveSelectedViewDown'
+  | 'noteWidth'
+  | 'defaultNoteWidth'
+  | 'onSetNoteWidth'
+  | 'onSetDefaultNoteWidth'
   | 'onToggleAIChat'
+  | 'onToggleTableOfContents'
 >
 type CommandRegistryVaultActions = Pick<
   CommandRegistryConfig,
@@ -165,7 +214,9 @@ type CommandRegistryVaultActions = Pick<
   | 'onCreateEmptyVault'
   | 'onAddRemote'
   | 'canAddRemote'
+  | 'gitFeaturesEnabled'
   | 'isGitVault'
+  | 'gitRepositories'
   | 'onInitializeGit'
   | 'onCheckForUpdates'
   | 'onCreateType'
@@ -173,6 +224,7 @@ type CommandRegistryVaultActions = Pick<
   | 'systemLocale'
   | 'selectedUiLanguage'
   | 'onSetUiLanguage'
+  | 'onSetThemeMode'
   | 'onRemoveActiveVault'
   | 'onRestoreGettingStarted'
   | 'isGettingStartedHidden'
@@ -182,12 +234,14 @@ type CommandRegistryVaultActions = Pick<
   | 'onOpenInNewWindow'
   | 'onRevealActiveFile'
   | 'onCopyActiveFilePath'
+  | 'onCopyActiveDeepLink'
   | 'onOpenActiveFileExternal'
   | 'onRestoreDeletedNote'
   | 'canRestoreDeletedNote'
 >
 type CommandRegistryAiActions = Pick<
   CommandRegistryConfig,
+  | 'aiFeaturesEnabled'
   | 'mcpStatus'
   | 'onInstallMcp'
   | 'aiAgentsStatus'
@@ -206,6 +260,7 @@ type CommandRegistryNoteActions = Pick<
   | 'onChangeNoteType'
   | 'onMoveNoteToFolder'
   | 'canMoveNoteToFolder'
+  | 'onTurnCurrentBlockInto'
   | 'activeNoteHasIcon'
   | 'noteListFilter'
   | 'onSetNoteListFilter'
@@ -214,7 +269,16 @@ type CommandRegistryNoteActions = Pick<
   | 'onCustomizeNoteListColumns'
   | 'canCustomizeNoteListColumns'
   | 'noteListColumnsLabel'
+  | 'onExportNoteAsPdf'
 >
+
+function aiFeaturesAreEnabled(config: Pick<AppCommandsConfig, 'aiFeaturesEnabled'>): boolean {
+  return config.aiFeaturesEnabled !== false
+}
+
+function enabledAiChatToggle(config: Pick<AppCommandsConfig, 'aiFeaturesEnabled' | 'onToggleAIChat'>): (() => void) | undefined {
+  return aiFeaturesAreEnabled(config) ? config.onToggleAIChat : undefined
+}
 
 function createKeyboardActions(
   config: AppCommandsConfig,
@@ -225,8 +289,13 @@ function createKeyboardActions(
     onSearch: config.onSearch,
     onFindInNote: config.onFindInNote,
     onReplaceInNote: config.onReplaceInNote,
+    onPastePlainText: config.onPastePlainText,
     onCreateNote: config.onCreateNote,
     onSave: config.onSave,
+    onUndo: config.onUndo,
+    onRedo: config.onRedo,
+    canUndo: config.canUndo,
+    canRedo: config.canRedo,
     onOpenSettings: config.onOpenSettings,
     onDeleteNote: config.onDeleteNote,
     onSetViewMode: config.onSetViewMode,
@@ -235,7 +304,8 @@ function createKeyboardActions(
     onZoomReset: config.onZoomReset,
     onGoBack: config.onGoBack,
     onGoForward: config.onGoForward,
-    onToggleAIChat: config.onToggleAIChat,
+    onToggleAIChat: enabledAiChatToggle(config),
+    onToggleTableOfContents: config.onToggleTableOfContents,
     onToggleRawEditor: config.onToggleRawEditor,
     onToggleInspector: config.onToggleInspector,
     onToggleFavorite: config.onToggleFavorite,
@@ -255,13 +325,14 @@ function createMenuEventHandlers(
     ...createMenuEventActionHandlers(config, selectFilter),
     ...createMenuEventVaultHandlers(config, viewChanges),
     ...createMenuEventState(config),
+    onOpenFeedback: config.onOpenFeedback,
+    onOpenDiscord: config.onOpenDiscord,
+    onOpenWorkspacePicker: config.onOpenWorkspacePicker,
+    onSyncNow: config.onSyncNow,
   }
 }
 
-function createMenuEventActionHandlers(
-  config: AppCommandsConfig,
-  selectFilter: (filter: SidebarFilter) => void,
-): Pick<
+type MenuEventActionHandlers = Pick<
   Omit<Parameters<typeof useMenuEvents>[0], 'onArchiveNote'>,
   | 'onSetViewMode'
   | 'onCreateNote'
@@ -276,17 +347,27 @@ function createMenuEventActionHandlers(
   | 'onZoomReset'
   | 'onDeleteNote'
   | 'onFindInNote'
+  | 'onUndo'
+  | 'onRedo'
   | 'onReplaceInNote'
+  | 'onPastePlainText'
   | 'onSearch'
   | 'onToggleRawEditor'
   | 'onToggleDiff'
   | 'onToggleAIChat'
+  | 'onToggleTableOfContents'
+  | 'onExportNoteAsPdf'
   | 'onToggleOrganized'
   | 'onGoBack'
   | 'onGoForward'
   | 'onCheckForUpdates'
   | 'onSelectFilter'
-> {
+>
+
+function createMenuEventActionHandlers(
+  config: AppCommandsConfig,
+  selectFilter: (filter: SidebarFilter) => void,
+): MenuEventActionHandlers {
   return {
     onSetViewMode: config.onSetViewMode,
     onCreateNote: config.onCreateNote,
@@ -301,11 +382,16 @@ function createMenuEventActionHandlers(
     onZoomReset: config.onZoomReset,
     onDeleteNote: config.onDeleteNote,
     onFindInNote: config.onFindInNote,
+    onUndo: config.onUndo,
+    onRedo: config.onRedo,
     onReplaceInNote: config.onReplaceInNote,
+    onPastePlainText: config.onPastePlainText,
     onSearch: config.onSearch,
     onToggleRawEditor: config.onToggleRawEditor,
     onToggleDiff: config.onToggleDiff,
-    onToggleAIChat: config.onToggleAIChat,
+    onToggleAIChat: enabledAiChatToggle(config),
+    onToggleTableOfContents: config.onToggleTableOfContents,
+    onExportNoteAsPdf: config.onExportNoteAsPdf,
     onToggleOrganized: config.onToggleOrganized,
     onGoBack: config.onGoBack,
     onGoForward: config.onGoForward,
@@ -405,23 +491,41 @@ function createCommandRegistryCoreConfig(
     onCreateNote: config.onCreateNote,
     onCreateNoteOfType: config.onCreateNoteOfType,
     onSave: config.onSave,
+    onUndo: config.onUndo,
+    onRedo: config.onRedo,
+    canUndo: config.canUndo,
+    canRedo: config.canRedo,
+    undoLabel: config.undoLabel,
+    redoLabel: config.redoLabel,
     onOpenSettings: config.onOpenSettings,
     onOpenFeedback: config.onOpenFeedback,
     onDeleteNote: config.onDeleteNote,
     onArchiveNote: config.onArchiveNote,
     onUnarchiveNote: config.onUnarchiveNote,
     onCommitPush: config.onCommitPush,
+    onGenerateCommitMessage: config.onGenerateCommitMessage,
     onPull: config.onPull,
+    onPullRepository: config.onPullRepository,
     onResolveConflicts: config.onResolveConflicts,
     onSetViewMode: config.onSetViewMode,
     onToggleInspector: config.onToggleInspector,
     onToggleDiff: config.onToggleDiff,
     onToggleRawEditor: config.onToggleRawEditor,
+    selectedViewName: config.selectedViewName,
+    onMoveSelectedViewUp: config.onMoveSelectedViewUp,
+    onMoveSelectedViewDown: config.onMoveSelectedViewDown,
+    canMoveSelectedViewUp: config.canMoveSelectedViewUp,
+    canMoveSelectedViewDown: config.canMoveSelectedViewDown,
     onFindInNote: config.onFindInNote,
     onReplaceInNote: config.onReplaceInNote,
-    noteLayout: config.noteLayout,
-    onToggleNoteLayout: config.onToggleNoteLayout,
-    onToggleAIChat: config.onToggleAIChat,
+    onPastePlainText: config.onPastePlainText,
+    onTurnCurrentBlockInto: config.onTurnCurrentBlockInto,
+    noteWidth: config.noteWidth,
+    defaultNoteWidth: config.defaultNoteWidth,
+    onSetNoteWidth: config.onSetNoteWidth,
+    onSetDefaultNoteWidth: config.onSetDefaultNoteWidth,
+    onToggleAIChat: enabledAiChatToggle(config),
+    onToggleTableOfContents: config.onToggleTableOfContents,
   }
 }
 
@@ -433,7 +537,9 @@ function createCommandRegistryVaultConfig(
     onCreateEmptyVault: config.onCreateEmptyVault,
     onAddRemote: config.onAddRemote ?? requestAddRemote,
     canAddRemote: config.canAddRemote ?? true,
+    gitFeaturesEnabled: config.gitFeaturesEnabled,
     isGitVault: config.isGitVault,
+    gitRepositories: config.gitRepositories,
     onInitializeGit: config.onInitializeGit,
     onCheckForUpdates: config.onCheckForUpdates,
     onCreateType: config.onCreateType,
@@ -441,6 +547,7 @@ function createCommandRegistryVaultConfig(
     systemLocale: config.systemLocale,
     selectedUiLanguage: config.selectedUiLanguage,
     onSetUiLanguage: config.onSetUiLanguage,
+    onSetThemeMode: config.onSetThemeMode,
     onRemoveActiveVault: config.onRemoveActiveVault,
     onRestoreGettingStarted: config.onRestoreGettingStarted,
     isGettingStartedHidden: config.isGettingStartedHidden,
@@ -450,6 +557,7 @@ function createCommandRegistryVaultConfig(
     onOpenInNewWindow: config.onOpenInNewWindow,
     onRevealActiveFile: config.onRevealActiveFile,
     onCopyActiveFilePath: config.onCopyActiveFilePath,
+    onCopyActiveDeepLink: config.onCopyActiveDeepLink,
     onOpenActiveFileExternal: config.onOpenActiveFileExternal,
     onRestoreDeletedNote: config.onRestoreDeletedNote,
     canRestoreDeletedNote: config.canRestoreDeletedNote,
@@ -459,9 +567,17 @@ function createCommandRegistryVaultConfig(
 function createCommandRegistryAiConfig(
   config: AppCommandsConfig,
 ): CommandRegistryAiActions {
-  return {
+  const aiFeaturesEnabled = aiFeaturesAreEnabled(config)
+  const sharedConfig = {
+    aiFeaturesEnabled,
     mcpStatus: config.mcpStatus,
     onInstallMcp: config.onInstallMcp,
+  }
+
+  if (!aiFeaturesEnabled) return sharedConfig
+
+  return {
+    ...sharedConfig,
     aiAgentsStatus: config.aiAgentsStatus,
     vaultAiGuidanceStatus: config.vaultAiGuidanceStatus,
     onOpenAiAgents: config.onOpenAiAgents,
@@ -490,6 +606,7 @@ function createCommandRegistryNoteConfig(
     onCustomizeNoteListColumns: config.onCustomizeNoteListColumns,
     canCustomizeNoteListColumns: config.canCustomizeNoteListColumns,
     noteListColumnsLabel: config.noteListColumnsLabel,
+    onExportNoteAsPdf: config.onExportNoteAsPdf,
   }
 }
 
@@ -506,14 +623,14 @@ function createCommandRegistryConfig(config: AppCommandsConfig): CommandRegistry
 /** Sets up keyboard shortcuts, command registry, menu events, and keyboard navigation. */
 export function useAppCommands(config: AppCommandsConfig): CommandAction[] {
   const entriesRef = useRef(config.entries)
-  // eslint-disable-next-line react-hooks/refs
-  entriesRef.current = config.entries
+  useLayoutEffect(() => {
+    entriesRef.current = config.entries
+  }, [config.entries])
 
   const toggleArchive = useCallback((path: string) => {
     const entry = entriesRef.current.find(e => e.path === path)
     ;(entry?.archived ? config.onUnarchiveNote : config.onArchiveNote)(path)
   }, [config.onArchiveNote, config.onUnarchiveNote])
-
 
   const { onSelect } = config
 

@@ -1,11 +1,19 @@
+import { Check, CircleNotch as Loader2, FileText, Warning as AlertTriangle } from '@phosphor-icons/react'
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
-import { AlertTriangle, FileText, Check, Loader2 } from 'lucide-react'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import type { ConflictFileState } from '../hooks/useConflictResolver'
 import { cn } from '@/lib/utils'
 
 type ConflictResolutionStrategy = 'ours' | 'theirs'
+type ConflictResolution = NonNullable<ConflictFileState['resolution']>
 
 const BINARY_FILE_EXTENSIONS = [
   '.png',
@@ -29,11 +37,14 @@ const BINARY_FILE_EXTENSIONS = [
   '.eot',
 ]
 
-const RESOLUTION_LABELS: Record<NonNullable<ConflictFileState['resolution']>, string> = {
+const RESOLUTION_LABELS: Record<ConflictResolution, string> = {
   manual: 'Edited manually',
   ours: 'Keeping mine',
   theirs: 'Keeping theirs',
 }
+const RESOLUTION_LABELS_BY_VALUE = new Map<ConflictResolution, string>(
+  Object.entries(RESOLUTION_LABELS) as Array<[ConflictResolution, string]>,
+)
 
 const RESOLUTION_SHORTCUTS: Record<string, ConflictResolutionStrategy | undefined> = {
   k: 'ours',
@@ -54,7 +65,7 @@ interface ConflictResolverModalProps {
 
 function isBinaryFile(file: string): boolean {
   const normalizedFile = file.toLowerCase()
-  return BINARY_FILE_EXTENSIONS.some(ext => normalizedFile.endsWith(ext))
+  return BINARY_FILE_EXTENSIONS.some((ext) => normalizedFile.endsWith(ext))
 }
 
 function fileName(path: string): string {
@@ -65,7 +76,8 @@ function ResolutionLabel({ resolution }: { resolution: ConflictFileState['resolu
   if (!resolution) return null
   return (
     <span className="flex items-center gap-1 text-xs text-[var(--feedback-success-text)]">
-      <Check size={12} />{RESOLUTION_LABELS[resolution]}
+      <Check size={12} />
+      {RESOLUTION_LABELS_BY_VALUE.get(resolution)}
     </span>
   )
 }
@@ -83,7 +95,7 @@ function ConflictFileRow({
   onOpenInEditor: () => void
   onFocus: () => void
 }) {
-  const rowRef = useRef<HTMLDivElement>(null)
+  const rowRef = useRef<HTMLTableRowElement>(null)
   const binary = isBinaryFile(state.file)
   const resolved = state.resolution !== null
 
@@ -92,24 +104,25 @@ function ConflictFileRow({
   }, [focused])
 
   return (
-    <div
+    <tr
       ref={rowRef}
-      role="row"
       tabIndex={0}
       onFocus={onFocus}
       className={cn(
         'flex items-center justify-between gap-2 rounded-md border px-3 py-2 transition-colors',
-        focused ? 'border-ring bg-accent/50' : 'border-border bg-background',
+        focused ? 'border-ring bg-muted' : 'border-border bg-background',
         resolved && 'opacity-70',
       )}
       data-testid={`conflict-file-${state.file}`}
     >
-      <div className="flex items-center gap-2 min-w-0 flex-1">
+      <td className="flex min-w-0 flex-1 items-center gap-2">
         <FileText size={14} className="shrink-0 text-muted-foreground" />
-        <span className="text-sm truncate" title={state.file}>{fileName(state.file)}</span>
+        <span className="text-sm truncate" title={state.file}>
+          {fileName(state.file)}
+        </span>
         <ResolutionLabel resolution={state.resolution} />
-      </div>
-      <div className="flex items-center gap-1 shrink-0">
+      </td>
+      <td className="flex shrink-0 items-center gap-1">
         {state.resolving ? (
           <Loader2 size={14} className="animate-spin text-muted-foreground" />
         ) : (
@@ -150,8 +163,8 @@ function ConflictFileRow({
             )}
           </>
         )}
-      </div>
-    </div>
+      </td>
+    </tr>
   )
 }
 
@@ -165,16 +178,22 @@ function useConflictFocus(fileCount: number) {
   const focusIdxRef = useRef(0)
   const visibleFocusIdx = clampFocusIndex(focusIdx, fileCount)
 
-  const syncFocusIdx = useCallback((nextIndex: number) => {
+  const syncFocusIdx = useCallback(
+    (nextIndex: number) => {
     const clampedIndex = clampFocusIndex(nextIndex, fileCount)
     setFocusIdx(clampedIndex)
     focusIdxRef.current = clampedIndex
-  }, [fileCount])
+    },
+    [fileCount],
+  )
 
-  const moveFocus = useCallback((offset: number) => {
+  const moveFocus = useCallback(
+    (offset: number) => {
     const currentIndex = clampFocusIndex(focusIdxRef.current, fileCount)
     syncFocusIdx(currentIndex + offset)
-  }, [fileCount, syncFocusIdx])
+    },
+    [fileCount, syncFocusIdx],
+  )
 
   return {
     focusIdx: visibleFocusIdx,
@@ -286,22 +305,20 @@ function ConflictFileList({
   onResolveFile: (file: string, strategy: ConflictResolutionStrategy) => void
 }) {
   return (
-    <div
-      className="flex flex-col gap-2 max-h-[300px] overflow-y-auto"
-      role="grid"
-      data-testid="conflict-file-list"
-    >
-      {fileStates.map((state, index) => (
-        <ConflictFileRow
-          key={state.file}
-          state={state}
-          focused={index === focusIdx}
-          onResolve={(strategy) => onResolveFile(state.file, strategy)}
-          onOpenInEditor={() => onOpenInEditor(state.file)}
-          onFocus={() => onFocusRow(index)}
-        />
-      ))}
-    </div>
+    <table className="block max-h-[300px] overflow-y-auto" data-testid="conflict-file-list">
+      <tbody className="flex flex-col gap-2">
+        {fileStates.map((state, index) => (
+          <ConflictFileRow
+            key={state.file}
+            state={state}
+            focused={index === focusIdx}
+            onResolve={(strategy) => onResolveFile(state.file, strategy)}
+            onOpenInEditor={() => onOpenInEditor(state.file)}
+            onFocus={() => onFocusRow(index)}
+          />
+        ))}
+      </tbody>
+    </table>
   )
 }
 
@@ -309,7 +326,8 @@ function CommitButtonContent({ committing }: { committing: boolean }) {
   if (!committing) return 'Commit & continue'
   return (
     <>
-      <Loader2 size={14} className="animate-spin mr-1" />Committing…
+      <Loader2 size={14} className="animate-spin mr-1" />
+      Committing…
     </>
   )
 }
@@ -331,12 +349,10 @@ function ConflictDialogFooter({
         K = keep mine · T = keep theirs · O = open · Enter = commit
       </span>
       <div className="flex gap-2">
-        <Button variant="outline" onClick={onClose}>Cancel</Button>
-        <Button
-          onClick={onCommit}
-          disabled={!allResolved || committing}
-          data-testid="conflict-commit-btn"
-        >
+        <Button variant="outline" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button onClick={onCommit} disabled={!allResolved || committing} data-testid="conflict-commit-btn">
           <CommitButtonContent committing={committing} />
         </Button>
       </div>
@@ -344,42 +360,25 @@ function ConflictDialogFooter({
   )
 }
 
-export function ConflictResolverModal({
-  open,
-  onClose,
-  ...contentProps
-}: ConflictResolverModalProps) {
+export function ConflictResolverModal({ open, onClose, ...contentProps }: ConflictResolverModalProps) {
   return (
-    <Dialog open={open} onOpenChange={(isOpen) => { if (!isOpen) onClose() }}>
-      {open ? (
-        <ConflictResolverDialogContent
+    <Dialog
           open={open}
-          onClose={onClose}
-          {...contentProps}
-        />
-      ) : null}
+      onOpenChange={(isOpen) => {
+        if (!isOpen) onClose()
+      }}
+    >
+      {open ? <ConflictResolverDialogContent open={open} onClose={onClose} {...contentProps} /> : null}
     </Dialog>
   )
 }
 
-function ConflictResolverDialogContent({
-  fileStates,
-  allResolved,
-  committing,
-  error,
-  onResolveFile,
-  onOpenInEditor,
-  onCommit,
-  onClose,
-}: ConflictResolverModalProps) {
-  const {
-    focusIdx,
-    focusIdxRef,
-    moveFocus,
-    syncFocusIdx,
-  } = useConflictFocus(fileStates.length)
+function ConflictResolverDialogContent(options: ConflictResolverModalProps) {
+  const { fileStates, allResolved, committing, error, onResolveFile, onOpenInEditor, onCommit, onClose } = options
+  const { focusIdx, focusIdxRef, moveFocus, syncFocusIdx } = useConflictFocus(fileStates.length)
 
-  const handleKeyDown = useCallback((e: KeyboardEvent) => {
+  const handleKeyDown = useCallback(
+    (e: KeyboardEvent) => {
     if (e.key === 'Escape') {
       onClose()
       return
@@ -388,18 +387,16 @@ function ConflictResolverDialogContent({
     if (handleNavigationKey(e, moveFocus)) return
 
     const focusedIndex = clampFocusIndex(focusIdxRef.current, fileStates.length)
-    const file = fileStates[focusedIndex]
+    const file = fileStates.at(focusedIndex)
     if (handleResolutionShortcut(e, file, onResolveFile)) return
     if (handleOpenShortcut(e, file, onOpenInEditor)) return
     handleCommitShortcut({ allResolved, committing, event: e, onCommit })
-  }, [allResolved, committing, fileStates, focusIdxRef, moveFocus, onClose, onCommit, onOpenInEditor, onResolveFile])
+    },
+    [allResolved, committing, fileStates, focusIdxRef, moveFocus, onClose, onCommit, onOpenInEditor, onResolveFile],
+  )
 
   return (
-    <DialogContent
-      showCloseButton={false}
-      className="sm:max-w-[520px]"
-      onKeyDown={handleKeyDown}
-    >
+    <DialogContent showCloseButton={false} className="sm:max-w-[520px]" onKeyDown={handleKeyDown}>
       <ConflictDialogHeader fileCount={fileStates.length} />
 
       <ConflictFileList
@@ -411,15 +408,12 @@ function ConflictResolverDialogContent({
       />
 
       {error && (
-        <p className="text-xs text-destructive" data-testid="conflict-error">{error}</p>
+        <p className="text-xs text-[var(--accent-red)]" data-testid="conflict-error">
+          {error}
+        </p>
       )}
 
-      <ConflictDialogFooter
-        allResolved={allResolved}
-        committing={committing}
-        onClose={onClose}
-        onCommit={onCommit}
-      />
+      <ConflictDialogFooter allResolved={allResolved} committing={committing} onClose={onClose} onCommit={onCommit} />
     </DialogContent>
   )
 }

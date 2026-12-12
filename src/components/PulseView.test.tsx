@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { PulseView } from './PulseView'
+import { AppPreferencesProvider } from '../hooks/useAppPreferences'
 import type { PulseCommit } from '../types'
 
+const openExternalUrl = vi.fn()
 const mockCommits: PulseCommit[] = [
   {
     hash: 'abc123def456',
@@ -35,6 +37,19 @@ const mockCommits: PulseCommit[] = [
 
 const mockInvokeFn = vi.fn()
 const dragRegionMouseDown = vi.fn()
+const MAC_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Safari/605.1.15'
+const WINDOWS_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36'
+
+async function withUserAgent<T>(userAgent: string, callback: () => T | Promise<T>): Promise<T> {
+  const originalUserAgent = navigator.userAgent
+  Object.defineProperty(window.navigator, 'userAgent', { value: userAgent, configurable: true })
+  try {
+    return await callback()
+  } finally {
+    Object.defineProperty(window.navigator, 'userAgent', { value: originalUserAgent, configurable: true })
+  }
+}
+
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (...args: unknown[]) => mockInvokeFn(...args),
 }))
@@ -44,6 +59,9 @@ vi.mock('../mock-tauri', () => ({
 }))
 vi.mock('../hooks/useDragRegion', () => ({
   useDragRegion: () => ({ onMouseDown: dragRegionMouseDown }),
+}))
+vi.mock('../utils/url', () => ({
+  openExternalUrl: (...args: unknown[]) => openExternalUrl(...args),
 }))
 
 describe('PulseView', () => {
@@ -68,6 +86,46 @@ describe('PulseView', () => {
     })
 
     expect(screen.getByText('Remove old notes')).toBeInTheDocument()
+  })
+
+  it('shows only pulse files that belong to the pinned view', async () => {
+    mockInvokeFn.mockResolvedValue(mockCommits)
+    render(<PulseView vaultPath="/test/vault" scopedNotePaths={["/test/vault/project/my-project.md"]} />)
+
+    expect(await screen.findByText('Update project notes')).toBeInTheDocument()
+    expect(screen.queryByText('Remove old notes')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Expand files' }))
+    expect(screen.getByText('my project')).toBeInTheDocument()
+    expect(screen.queryByText('new note')).not.toBeInTheDocument()
+  })
+
+  it('shows older commit dates in the selected date format', async () => {
+    const olderCommit = { ...mockCommits[1], hash: 'older', message: 'Archive notes', date: Date.UTC(2026, 3, 11, 12) / 1000 }
+    mockInvokeFn.mockResolvedValue([olderCommit])
+    render(
+      <AppPreferencesProvider dateDisplayFormat="iso">
+        <PulseView vaultPath="/test/vault" />
+      </AppPreferencesProvider>,
+    )
+
+    const commitRow = await screen.findByRole('button', { name: /Archive notes/i })
+    expect(commitRow).toHaveTextContent('2026-04-11')
+  })
+
+  it('reloads commits when the refresh key changes after sync', async () => {
+    mockInvokeFn
+      .mockResolvedValueOnce([mockCommits[1]])
+      .mockResolvedValueOnce([{ ...mockCommits[0], hash: 'fresh', message: 'Fresh remote commit' }])
+
+    const { rerender } = render(<PulseView vaultPath="/test/vault" refreshKey={0} />)
+
+    expect(await screen.findByText('Remove old notes')).toBeInTheDocument()
+
+    rerender(<PulseView vaultPath="/test/vault" refreshKey={1} />)
+
+    expect(await screen.findByText('Fresh remote commit')).toBeInTheDocument()
+    expect(mockInvokeFn).toHaveBeenCalledTimes(2)
+    expect(mockInvokeFn).toHaveBeenLastCalledWith('get_vault_pulse', { vaultPath: '/test/vault', limit: 20, skip: 0 })
   })
 
   it('shows summary badges for added/modified/deleted', async () => {
@@ -109,6 +167,17 @@ describe('PulseView', () => {
     expect(nonLink.tagName).toBe('SPAN')
   })
 
+  it('opens commit links through the shared external URL opener', async () => {
+    mockInvokeFn.mockResolvedValue(mockCommits)
+
+    render(<PulseView vaultPath="/test/vault" />)
+
+    const link = await screen.findByText('abc123d')
+    fireEvent.click(link)
+
+    expect(openExternalUrl).toHaveBeenCalledWith('https://github.com/owner/repo/commit/abc123def456')
+  })
+
   it('renders file list with correct titles when expanded', async () => {
     mockInvokeFn.mockResolvedValue(mockCommits)
 
@@ -118,7 +187,9 @@ describe('PulseView', () => {
     await waitFor(() => {
       expect(screen.getAllByLabelText('Expand files').length).toBeGreaterThan(0)
     })
-    screen.getAllByLabelText('Expand files').forEach((btn) => fireEvent.click(btn))
+    screen.getAllByLabelText('Expand files').forEach((btn) => {
+      fireEvent.click(btn)
+    })
 
     await waitFor(() => {
       expect(screen.getByText('my project')).toBeInTheDocument()
@@ -149,7 +220,9 @@ describe('PulseView', () => {
     await waitFor(() => {
       expect(screen.getAllByLabelText('Expand files').length).toBeGreaterThan(0)
     })
-    rowLabels.forEach((rowLabel) => fireEvent.click(screen.getByText(rowLabel)))
+    rowLabels.forEach((rowLabel) => {
+      fireEvent.click(screen.getByText(rowLabel))
+    })
 
     await waitFor(() => {
       expect(screen.getByText(fileText)).toBeInTheDocument()
@@ -228,13 +301,13 @@ describe('PulseView', () => {
     render(<PulseView vaultPath="/test/vault" />)
 
     const commitRow = await screen.findByRole('button', { name: /Update project notes/i })
-    const hasExpandedBackground = (className: string) => /(^|\s)bg-accent\/40(\s|$)/.test(className)
+    const hasExpandedBackground = (className: string) => /(^|\s)bg-muted(\s|$)/.test(className)
 
     expect(commitRow.className).toContain('-mx-4')
     expect(commitRow.className).toContain('px-4')
     expect(commitRow.className).toContain('rounded-none')
-    expect(commitRow.className).toContain('hover:bg-accent/40')
-    expect(commitRow.className).toContain('focus-visible:bg-accent/40')
+    expect(commitRow.className).toContain('hover:bg-muted')
+    expect(commitRow.className).toContain('focus-visible:bg-muted')
     expect(hasExpandedBackground(commitRow.className)).toBe(false)
 
     fireEvent.click(commitRow)
@@ -269,6 +342,25 @@ describe('PulseView', () => {
     })
   })
 
+  it('shows a repository selector in the History header when multiple repositories are available', async () => {
+    mockInvokeFn.mockResolvedValue([])
+
+    render(
+      <PulseView
+        vaultPath="/work"
+        repositories={[
+          { path: '/default', label: 'Default', defaultForNewNotes: true },
+          { path: '/work', label: 'Work', defaultForNewNotes: false },
+        ]}
+        selectedRepositoryPath="/work"
+        onRepositoryChange={vi.fn()}
+      />,
+    )
+
+    expect(await screen.findByTestId('pulse-repository-select')).toBeInTheDocument()
+    expect(screen.getByText('Work')).toBeInTheDocument()
+  })
+
   it('wires the Pulse header into the shared drag-region handler', async () => {
     mockInvokeFn.mockResolvedValue([])
 
@@ -296,5 +388,39 @@ describe('PulseView', () => {
     fireEvent.click(button)
 
     expect(onExpandSidebar).toHaveBeenCalledTimes(1)
+  })
+
+  it('offsets the collapsed-sidebar expand button past macOS traffic lights', async () => {
+    mockInvokeFn.mockResolvedValue([])
+
+    await withUserAgent(MAC_USER_AGENT, async () => {
+      render(
+        <PulseView
+          vaultPath="/test/vault"
+          sidebarCollapsed
+          onExpandSidebar={vi.fn()}
+        />,
+      )
+
+      const header = await screen.findByTestId('pulse-header')
+      expect(header.style.getPropertyValue('--pulse-header-left-padding')).toBe('var(--tolaria-macos-traffic-light-padding, 90px)')
+    })
+  })
+
+  it('keeps the default collapsed-sidebar header padding off macOS', async () => {
+    mockInvokeFn.mockResolvedValue([])
+
+    await withUserAgent(WINDOWS_USER_AGENT, async () => {
+      render(
+        <PulseView
+          vaultPath="/test/vault"
+          sidebarCollapsed
+          onExpandSidebar={vi.fn()}
+        />,
+      )
+
+      const header = await screen.findByTestId('pulse-header')
+      expect(header.style.getPropertyValue('--pulse-header-left-padding')).toBe('16px')
+    })
   })
 })

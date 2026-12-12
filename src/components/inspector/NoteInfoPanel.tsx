@@ -1,16 +1,15 @@
 import type { VaultEntry } from '../../types'
 import { Info } from '@phosphor-icons/react'
-import { countWords } from '../../utils/wikilinks'
 import { translate, type AppLocale } from '../../lib/i18n'
+import {
+  formatTimestampForDateDisplay,
+  type DateDisplayFormat,
+} from '../../utils/dateDisplay'
+import { useDateDisplayFormat } from '../../hooks/useAppPreferences'
 
-function dateLocale(locale: AppLocale): string {
-  return locale === 'zh-Hans' ? 'zh-CN' : 'en-US'
-}
-
-function formatDate(timestamp: number | null, locale: AppLocale): string {
+function formatDate(timestamp: number | null, dateDisplayFormat: DateDisplayFormat, locale: AppLocale): string {
   if (!timestamp) return '\u2014'
-  const d = new Date(timestamp * 1000)
-  return d.toLocaleDateString(dateLocale(locale), { year: 'numeric', month: 'short', day: 'numeric' })
+  return formatTimestampForDateDisplay(timestamp, dateDisplayFormat, locale)
 }
 
 function formatFileSize(bytes: number): string {
@@ -30,8 +29,16 @@ function InfoRow({ label, value }: { label: string; value: string }) {
   )
 }
 
-export function NoteInfoPanel({ entry, content, locale = 'en' }: { entry: VaultEntry; content: string | null; locale?: AppLocale }) {
-  const wordCount = countWords(content ?? '')
+export function NoteInfoPanel({
+  entry,
+  locale = 'en',
+}: {
+  entry: VaultEntry
+  content: string | null
+  locale?: AppLocale
+}) {
+  const dateDisplayFormat = useDateDisplayFormat()
+  const appLocale = locale ?? 'en'
   return (
     <div>
       <h4 className="font-mono-overline mb-2 flex items-center gap-1 text-muted-foreground">
@@ -39,9 +46,9 @@ export function NoteInfoPanel({ entry, content, locale = 'en' }: { entry: VaultE
         {translate(locale, 'inspector.info.title')}
       </h4>
       <div className="flex flex-col gap-1.5">
-        <InfoRow label={translate(locale, 'inspector.info.modified')} value={formatDate(entry.modifiedAt, locale)} />
-        <InfoRow label={translate(locale, 'inspector.info.created')} value={formatDate(entry.createdAt, locale)} />
-        <InfoRow label={translate(locale, 'inspector.info.words')} value={String(wordCount)} />
+        <InfoRow label={translate(locale, 'inspector.info.modified')} value={formatDate(entry.modifiedAt, dateDisplayFormat, appLocale)} />
+        <InfoRow label={translate(locale, 'inspector.info.created')} value={formatDate(entry.createdAt, dateDisplayFormat, appLocale)} />
+        <InfoRow label={translate(locale, 'inspector.info.words')} value={String(entry.wordCount ?? 0)} />
         <InfoRow label={translate(locale, 'inspector.info.size')} value={formatFileSize(entry.fileSize)} />
       </div>
     </div>

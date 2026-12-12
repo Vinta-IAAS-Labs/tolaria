@@ -28,6 +28,20 @@ describe('ResizeHandle', () => {
     expect(handle.style.cursor || handle.className).toBeTruthy()
   })
 
+  it('stacks above z-indexed panel surfaces', () => {
+    const { container } = render(<ResizeHandle onResize={vi.fn()} />)
+    const handle = container.firstChild as HTMLElement
+    expect(handle.className).toContain('z-30')
+  })
+
+  it('marks panel-edge handles so Always show scrollbars can keep them off the scrollbar beside them', () => {
+    const { container, rerender } = render(<ResizeHandle onResize={vi.fn()} />)
+    expect(container.firstChild).toHaveAttribute('data-panel-resize-handle', 'edge')
+
+    rerender(<ResizeHandle onResize={vi.fn()} overlay />)
+    expect(container.firstChild).toHaveAttribute('data-panel-resize-handle', 'overlay')
+  })
+
   it('calls onResize with delta during drag', () => {
     const onResize = vi.fn()
     const { container } = render(<ResizeHandle onResize={onResize} />)

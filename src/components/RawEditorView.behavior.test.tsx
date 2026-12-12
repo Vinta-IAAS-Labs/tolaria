@@ -60,7 +60,7 @@ vi.mock('./NoteSearchList', () => ({
     return (
       <div data-testid="note-search-list">
         {props.items.map((item, index) => (
-          <button
+          <button type="button"
             key={item.title}
             data-testid={`note-search-item-${index}`}
             onMouseEnter={() => props.onItemHover(index)}
@@ -76,6 +76,7 @@ vi.mock('./NoteSearchList', () => ({
 }))
 
 import { RawEditorView } from './RawEditorView'
+import { insertPlainTextFromClipboardText } from '../utils/plainTextPaste'
 
 function entry(title: string, path = `/vault/note/${title}.md`) {
   return {
@@ -112,10 +113,20 @@ function createMockView(docText = '[[Target') {
     state: {
       doc: { toString: () => docText },
       selection: { main: { head: docText.length } },
+      replaceSelection: vi.fn((text: string) => ({
+        changes: { from: 2, to: 5, insert: text },
+        selection: { anchor: 2 + text.length },
+      })),
     },
     dispatch: vi.fn(),
     focus: vi.fn(),
   }
+}
+
+function latestCodeMirrorCallbacks<T>(): T {
+  const callbacks = useCodeMirrorMock.mock.calls.at(-1)?.[2]
+  if (!callbacks) throw new Error('CodeMirror callbacks were not registered')
+  return callbacks as T
 }
 
 describe('RawEditorView behavior coverage', () => {
@@ -124,10 +135,7 @@ describe('RawEditorView behavior coverage', () => {
     vi.useFakeTimers()
     noteSearchListState.lastProps = null
     viewRefState.current = createMockView()
-    useCodeMirrorMock.mockImplementation((_containerRef: unknown, _content: string, callbacks: unknown) => {
-      useCodeMirrorMock.mock.calls[useCodeMirrorMock.mock.calls.length - 1]![2] = callbacks
-      return viewRefState
-    })
+    useCodeMirrorMock.mockImplementation(() => viewRefState)
     buildRawEditorBaseItemsMock.mockReturnValue([{ title: 'Base item' }])
     buildTypeEntryMapMock.mockReturnValue({ Note: { title: 'Note' } })
     detectYamlErrorMock.mockImplementation((doc: string) => (
@@ -161,10 +169,10 @@ describe('RawEditorView behavior coverage', () => {
       />,
     )
 
-    const callbacks = useCodeMirrorMock.mock.calls[0]![2] as {
+    const callbacks = latestCodeMirrorCallbacks<{
       onDocChange: (doc: string) => void
       onSave: () => void
-    }
+    }>()
 
     act(() => {
       callbacks.onDocChange('broken content')
@@ -230,14 +238,16 @@ describe('RawEditorView behavior coverage', () => {
       />,
     )
 
-    const callbacks = useCodeMirrorMock.mock.calls[0]![2] as {
+    let callbacks = latestCodeMirrorCallbacks<{
       onCursorActivity: (view: unknown) => void
       onEscape: () => boolean
-    }
+      onSuggestionKey?: (key: string) => boolean
+    }>()
 
     act(() => {
       callbacks.onCursorActivity(mockView)
     })
+    callbacks = latestCodeMirrorCallbacks<typeof callbacks>()
 
     expect(buildRawEditorAutocompleteStateMock).toHaveBeenCalledWith(expect.objectContaining({
       query: 'alp',
@@ -246,16 +256,28 @@ describe('RawEditorView behavior coverage', () => {
     expect(screen.getByTestId('raw-editor-wikilink-dropdown')).toBeInTheDocument()
     expect(screen.getByTestId('note-search-selected-index')).toHaveTextContent('0')
 
-    fireEvent.keyDown(screen.getByRole('presentation'), { key: 'ArrowDown' })
+    let handled = false
+    act(() => {
+      handled = callbacks.onSuggestionKey?.('ArrowDown') ?? false
+    })
+    expect(handled).toBe(true)
     expect(screen.getByTestId('note-search-selected-index')).toHaveTextContent('1')
+    callbacks = latestCodeMirrorCallbacks<typeof callbacks>()
 
-    fireEvent.keyDown(screen.getByRole('presentation'), { key: 'ArrowUp' })
+    act(() => {
+      handled = callbacks.onSuggestionKey?.('ArrowUp') ?? false
+    })
+    expect(handled).toBe(true)
     expect(screen.getByTestId('note-search-selected-index')).toHaveTextContent('0')
 
     fireEvent.mouseEnter(screen.getByTestId('note-search-item-1'))
     expect(screen.getByTestId('note-search-selected-index')).toHaveTextContent('1')
+    callbacks = latestCodeMirrorCallbacks<typeof callbacks>()
 
-    fireEvent.keyDown(screen.getByRole('presentation'), { key: 'Enter' })
+    act(() => {
+      handled = callbacks.onSuggestionKey?.('Enter') ?? false
+    })
+    expect(handled).toBe(true)
 
     expect(replaceActiveWikilinkQueryMock).toHaveBeenCalledWith('[[alp', '[[alp'.length, 'Beta')
     expect(mockView.dispatch).toHaveBeenCalledWith({
@@ -265,6 +287,7 @@ describe('RawEditorView behavior coverage', () => {
     expect(onContentChange).toHaveBeenCalledWith('/vault/a.md', '[[Inserted]]')
     expect(trackEventMock).toHaveBeenCalledWith('wikilink_inserted')
     expect(mockView.focus).toHaveBeenCalledTimes(1)
+    callbacks = latestCodeMirrorCallbacks<typeof callbacks>()
     expect(callbacks.onEscape()).toBe(false)
   })
 
@@ -291,10 +314,10 @@ describe('RawEditorView behavior coverage', () => {
       />,
     )
 
-    let callbacks = useCodeMirrorMock.mock.calls[0]![2] as {
+    let callbacks = latestCodeMirrorCallbacks<{
       onCursorActivity: (view: unknown) => void
       onEscape: () => boolean
-    }
+    }>()
 
     act(() => {
       callbacks.onCursorActivity(mockView)
@@ -302,15 +325,41 @@ describe('RawEditorView behavior coverage', () => {
 
     expect(screen.queryByTestId('raw-editor-wikilink-dropdown')).not.toBeInTheDocument()
 
-    callbacks = useCodeMirrorMock.mock.calls.at(-1)![2] as typeof callbacks
+    callbacks = latestCodeMirrorCallbacks<typeof callbacks>()
 
     act(() => {
       callbacks.onCursorActivity(mockView)
     })
 
     expect(screen.getByTestId('raw-editor-wikilink-dropdown')).toBeInTheDocument()
-    callbacks = useCodeMirrorMock.mock.calls.at(-1)![2] as typeof callbacks
+    callbacks = latestCodeMirrorCallbacks<typeof callbacks>()
     expect(callbacks.onEscape()).toBe(true)
+  })
+
+  it('handles registered plain-text paste requests with CodeMirror selection replacement', () => {
+    const mockView = createMockView('Alpha Beta')
+    viewRefState.current = mockView
+
+    render(
+      <RawEditorView
+        content="Alpha Beta"
+        path="/vault/a.md"
+        entries={[entry('Alpha')]}
+        onContentChange={vi.fn()}
+        onSave={vi.fn()}
+      />,
+    )
+
+    fireEvent.focus(screen.getByTestId('raw-editor-codemirror'))
+
+    expect(insertPlainTextFromClipboardText('Plain\nText')).toBe(true)
+    expect(mockView.state.replaceSelection).toHaveBeenCalledWith('Plain\nText')
+    expect(mockView.dispatch).toHaveBeenCalledWith({
+      changes: { from: 2, to: 5, insert: 'Plain\nText' },
+      selection: { anchor: 12 },
+      userEvent: 'input.paste',
+    })
+    expect(mockView.focus).toHaveBeenCalledOnce()
   })
 
 })

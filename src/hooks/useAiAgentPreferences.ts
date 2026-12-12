@@ -3,15 +3,20 @@ import { isTauri } from '../mock-tauri'
 import {
   getAiAgentDefinition,
   getNextAiAgentId,
-  isAiAgentInstalled,
-  resolveDefaultAiAgent,
   type AiAgentId,
   type AiAgentsStatus,
 } from '../lib/aiAgents'
+import {
+  agentTargetId,
+  resolveAiTargetReadiness,
+  resolveAiTarget,
+  targetAgent,
+} from '../lib/aiTargets'
 import type { Settings } from '../types'
 
 interface UseAiAgentPreferencesArgs {
   settings: Settings
+  settingsLoaded: boolean
   saveSettings: (settings: Settings) => void
   aiAgentsStatus: AiAgentsStatus
   onToast?: (message: string) => void
@@ -19,35 +24,48 @@ interface UseAiAgentPreferencesArgs {
 
 export function useAiAgentPreferences({
   settings,
+  settingsLoaded,
   saveSettings,
   aiAgentsStatus,
   onToast,
 }: UseAiAgentPreferencesArgs) {
-  const defaultAiAgent = useMemo(
-    () => resolveDefaultAiAgent(settings.default_ai_agent),
-    [settings.default_ai_agent],
-  )
+  const defaultAiTarget = useMemo(() => resolveAiTarget(settings), [settings])
+  const targetAgentId = targetAgent(defaultAiTarget)
 
-  const defaultAiAgentLabel = getAiAgentDefinition(defaultAiAgent).label
-  const defaultAiAgentReady = !isTauri() || isAiAgentInstalled(aiAgentsStatus, defaultAiAgent)
+  const defaultAiAgentLabel = defaultAiTarget.label
+  const defaultAiTargetReadiness = resolveAiTargetReadiness(defaultAiTarget, aiAgentsStatus, {
+    settingsLoaded,
+    tauri: isTauri(),
+  })
 
   const setDefaultAiAgent = useCallback((agent: AiAgentId) => {
     saveSettings({
       ...settings,
       default_ai_agent: agent,
+      default_ai_target: agentTargetId(agent),
     })
     onToast?.(`Default AI agent: ${getAiAgentDefinition(agent).label}`)
   }, [onToast, saveSettings, settings])
 
+  const setDefaultAiTarget = useCallback((targetId: string) => {
+    const nextSettings = { ...settings, default_ai_target: targetId }
+    saveSettings(nextSettings)
+    onToast?.(`Default AI target: ${resolveAiTarget(nextSettings).label}`)
+  }, [onToast, saveSettings, settings])
+
   const cycleDefaultAiAgent = useCallback(() => {
-    setDefaultAiAgent(getNextAiAgentId(defaultAiAgent))
-  }, [defaultAiAgent, setDefaultAiAgent])
+    setDefaultAiAgent(getNextAiAgentId(targetAgentId))
+  }, [setDefaultAiAgent, targetAgentId])
 
   return {
-    defaultAiAgent,
+    defaultAiAgent: targetAgentId,
+    defaultAiTarget,
     defaultAiAgentLabel,
-    defaultAiAgentReady,
+    defaultAiAgentReadiness: defaultAiTargetReadiness.readiness,
+    defaultAiAgentReady: defaultAiTargetReadiness.ready,
+    defaultAiTargetReady: defaultAiTargetReadiness.ready,
     setDefaultAiAgent,
+    setDefaultAiTarget,
     cycleDefaultAiAgent,
   }
 }

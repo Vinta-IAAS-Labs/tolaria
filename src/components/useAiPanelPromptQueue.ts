@@ -1,4 +1,4 @@
-import { startTransition, useCallback, useEffect, useState } from 'react'
+import { startTransition, useCallback, useEffect, useRef, useState } from 'react'
 import type { NoteReference } from '../utils/ai-context'
 import type { QueuedAiPrompt } from '../utils/aiPromptBridge'
 import { useQueuedAiPrompt } from './useQueuedAiPrompt'
@@ -10,35 +10,82 @@ interface AiAgentBridge {
 
 interface UseAiPanelPromptQueueArgs {
   agent: AiAgentBridge
+  currentTargetId?: string
   input: string
   isActive: boolean
+  onTargetChange?: (targetId: string) => void
   setInput: (value: string) => void
+  enabled?: boolean
+}
+
+function shouldWaitForTargetChange(
+  prompt: QueuedAiPrompt,
+  currentTargetId: string | undefined,
+  onTargetChange: ((targetId: string) => void) | undefined,
+): boolean {
+  return !!onTargetChange && queuedPromptTargetChange(prompt, currentTargetId) !== null
+}
+
+function readyQueuedPrompt({
+  currentTargetId,
+  enabled,
+  input,
+  isActive,
+  onTargetChange,
+  queuedPrompt,
+}: {
+  currentTargetId?: string
+  enabled: boolean
+  input: string
+  isActive: boolean
+  onTargetChange?: (targetId: string) => void
+  queuedPrompt: QueuedAiPrompt | null
+}): QueuedAiPrompt | null {
+  if (!enabled) return null
+  if (!queuedPrompt) return null
+  if (isActive) return null
+  if (input !== queuedPrompt.text) return null
+  if (shouldWaitForTargetChange(queuedPrompt, currentTargetId, onTargetChange)) return null
+  return queuedPrompt
+}
+
+function queuedPromptTargetChange(prompt: QueuedAiPrompt, currentTargetId: string | undefined): string | null {
+  if (!prompt.targetId || !currentTargetId) return null
+  return prompt.targetId === currentTargetId ? null : prompt.targetId
 }
 
 export function useAiPanelPromptQueue({
   agent,
+  currentTargetId,
   input,
   isActive,
+  onTargetChange,
   setInput,
+  enabled = true,
 }: UseAiPanelPromptQueueArgs) {
   const [queuedPrompt, setQueuedPrompt] = useState<QueuedAiPrompt | null>(null)
+  const consumedQueuedPromptIdRef = useRef<number | null>(null)
 
   const handleQueuedPrompt = useCallback((prompt: QueuedAiPrompt) => {
     setInput(prompt.text)
     setQueuedPrompt(prompt)
-    agent.clearConversation()
-  }, [agent, setInput])
+    const nextTargetId = queuedPromptTargetChange(prompt, currentTargetId)
+    if (nextTargetId) onTargetChange?.(nextTargetId)
+  }, [currentTargetId, onTargetChange, setInput])
 
-  useQueuedAiPrompt(handleQueuedPrompt)
+  useQueuedAiPrompt(handleQueuedPrompt, enabled)
 
   useEffect(() => {
-    if (!queuedPrompt || isActive) return
-    if (input !== queuedPrompt.text) return
+    const prompt = readyQueuedPrompt({ currentTargetId, enabled, input, isActive, onTargetChange, queuedPrompt })
+    if (!prompt) return
+    if (consumedQueuedPromptIdRef.current === prompt.id) return
 
-    agent.sendMessage(queuedPrompt.text, queuedPrompt.references)
+    consumedQueuedPromptIdRef.current = prompt.id
+    agent.clearConversation()
+    agent.sendMessage(prompt.text, prompt.references)
     startTransition(() => {
       setInput('')
       setQueuedPrompt(null)
     })
-  }, [agent, input, isActive, queuedPrompt, setInput])
+  }, [agent, currentTargetId, enabled, input, isActive, onTargetChange, queuedPrompt, setInput])
 }

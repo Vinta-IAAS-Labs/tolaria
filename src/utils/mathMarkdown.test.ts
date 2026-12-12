@@ -9,6 +9,43 @@ import {
 } from './mathMarkdown'
 
 describe('math markdown round-trip', () => {
+  it('does not treat financial prose between dollar amounts as inline math', () => {
+    const markdown = 'FY2025 revenue grew 178.5% YoY to $24.59M, and gross margins improved dramatically from 63.0% to 82.6%. The company has a solid cash position ($884M) and a strategic focus.'
+
+    expect(preProcessMathMarkdown({ markdown })).toBe(markdown)
+  })
+
+  it('does not treat monthly currency ranges as inline math', () => {
+    const markdown = [
+      '### 6. Stop new Pro/Business customers from quitting in months 1-2 (~$1.5k/mo now, ~$3k/mo by autumn)',
+      '',
+      'Monthly subscribers are worth ~$115 lifetime vs ~$223 for old Creator.',
+    ].join('\n')
+
+    expect(preProcessMathMarkdown({ markdown })).toBe(markdown)
+  })
+
+  it('keeps math placeholder payloads inert for Markdown parsing', () => {
+    const preprocessed = preProcessMathMarkdown({ markdown: 'Spacing math $x + y ~ z$ stays math.' })
+
+    expect(preprocessed).toContain('@@TOLARIA_MATH_INLINE:')
+    expect(preprocessed).not.toContain('~@@')
+  })
+
+  it('still treats compact mathematical expressions as inline math', () => {
+    const preprocessed = preProcessMathMarkdown({
+      markdown: 'Compute $2+2$, inspect $x_i$, simplify $2x$, and render $\\frac{a}{b}$.',
+    })
+
+    expect(preprocessed.match(/@@TOLARIA_MATH_INLINE:/g)).toHaveLength(4)
+  })
+
+  it('keeps finance suffix amounts literal even when they are compact', () => {
+    const markdown = 'Keep $2k$, $2M$, and $2%$ as finance prose.'
+
+    expect(preProcessMathMarkdown({ markdown })).toBe(markdown)
+  })
+
   it('injects inline math placeholders into BlockNote inline content', () => {
     const preprocessed = preProcessMathMarkdown({ markdown: 'Energy is $E=mc^2$ in prose.' })
     const blocks = [{
@@ -92,6 +129,58 @@ describe('math markdown round-trip', () => {
 
     expect(serializeMathAwareBlocks(editor, blocks)).toBe(
       'Inline $a^2+b^2=c^2$\n\n$$\n\\frac{1}{2}\n$$\n\nDone',
+    )
+  })
+
+  it('round-trips inline math inside table cells', () => {
+    const tableCellMath = preProcessMathMarkdown({ markdown: '$a+b$' })
+    const blocks = [{
+      type: 'table',
+      content: {
+        type: 'tableContent',
+        rows: [{
+          cells: [{
+            type: 'tableCell',
+            content: [{ type: 'text', text: tableCellMath, styles: {} }],
+          }],
+        }],
+      },
+      children: [],
+    }]
+
+    const [tableBlock] = injectMathInBlocks(blocks) as Array<{
+      content: { rows: Array<{ cells: Array<{ content: unknown[] }> }> }
+    }>
+
+    expect(tableBlock.content.rows[0].cells[0].content).toEqual([{
+      type: MATH_INLINE_TYPE,
+      props: { latex: 'a+b' },
+      content: undefined,
+    }])
+
+    const editor = {
+      blocksToMarkdownLossy: vi.fn(() => '| Formula |\n| --- |\n| $a+b$ |'),
+    }
+
+    expect(serializeMathAwareBlocks(editor, [tableBlock])).toBe('| Formula |\n| --- |\n| $a+b$ |')
+    expect(editor.blocksToMarkdownLossy).toHaveBeenCalledWith([{
+      type: 'table',
+      content: {
+        type: 'tableContent',
+        rows: [{
+          cells: [{
+            type: 'tableCell',
+            content: [{ type: 'text', text: '$a+b$' }],
+          }],
+        }],
+      },
+      children: [],
+    }])
+  })
+
+  it('leaves display-style math inside table cells as Markdown source', () => {
+    expect(preProcessMathMarkdown({ markdown: '| Formula |\n| --- |\n| $$c$$ |' })).toBe(
+      '| Formula |\n| --- |\n| $$c$$ |',
     )
   })
 

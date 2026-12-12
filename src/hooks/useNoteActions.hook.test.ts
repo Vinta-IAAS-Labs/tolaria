@@ -1,11 +1,14 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { renderHook, act } from '@testing-library/react'
 import { invoke } from '@tauri-apps/api/core'
+import { act, renderHook } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import * as frontmatterText from '../lib/frontmatterText'
+import { GITIGNORED_VISIBILITY_APPLIED_EVENT } from '../lib/gitignoredVisibilityEvents'
 import { isTauri, mockInvoke } from '../mock-tauri'
 import type { VaultEntry } from '../types'
-import { RAPID_CREATE_NOTE_SETTLE_MS } from './useNoteCreation'
-import { useNoteActions } from './useNoteActions'
+import { clearNoteContentCache, getCachedNoteContentEntry } from './noteContentCache'
 import type { NoteActionsConfig } from './useNoteActions'
+import { useNoteActions } from './useNoteActions'
+import { RAPID_CREATE_NOTE_SETTLE_MS } from './useNoteCreation'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('../mock-tauri', () => ({
@@ -14,10 +17,6 @@ vi.mock('../mock-tauri', () => ({
   updateMockContent: vi.fn(),
   trackMockChange: vi.fn(),
   mockInvoke: vi.fn().mockResolvedValue(''),
-}))
-vi.mock('./mockFrontmatterHelpers', () => ({
-  updateMockFrontmatter: vi.fn().mockReturnValue('---\nupdated: true\n---\n'),
-  deleteMockFrontmatterProperty: vi.fn().mockReturnValue('---\n---\n'),
 }))
 
 const makeEntry = (overrides: Partial<VaultEntry> = {}): VaultEntry => ({
@@ -66,7 +65,9 @@ describe('useNoteActions hook', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(invoke).mockReset()
     vi.mocked(isTauri).mockReturnValue(false)
+    clearNoteContentCache()
     vi.useRealTimers()
   })
 
@@ -74,11 +75,17 @@ describe('useNoteActions hook', () => {
     return renderHook(() => useNoteActions(makeConfig(entries)))
   }
 
-  function createImmediateEntry(type?: string) {
+  async function flushAsyncWork() {
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+
+  async function createImmediateEntry(type?: string) {
     vi.spyOn(Date, 'now').mockReturnValue(1700000000000)
     const { result } = renderActions()
-    act(() => {
+    await act(async () => {
       result.current.handleCreateNoteImmediate(type)
+      await flushAsyncWork()
     })
     const [createdEntry] = addEntry.mock.calls[0]
     vi.restoreAllMocks()
@@ -100,11 +107,11 @@ describe('useNoteActions hook', () => {
       expectedType: 'Type',
       expectedPathFragment: 'recipe.md',
     },
-  ])('$name creates the expected entry', ({ run, expectedTitle, expectedType, expectedPathFragment }) => {
+  ])('$name creates the expected entry', async ({ run, expectedTitle, expectedType, expectedPathFragment }) => {
     const { result } = renderActions()
 
-    act(() => {
-      run(result)
+    await act(async () => {
+      await run(result)
     })
 
     expect(addEntry).toHaveBeenCalledTimes(1)
@@ -144,6 +151,28 @@ describe('useNoteActions hook', () => {
     expect(result.current.activeTabPath).toBe('/vault/target.md')
   })
 
+  it.each(['html', 'HTM'])('loads .%s vault files into the editor for in-app preview', async (extension) => {
+    const entry = makeEntry({
+      path: `/test/vault/generated/report.${extension}`,
+      filename: `report.${extension}`,
+      fileKind: 'text',
+    })
+    const onOpenExternalFile = vi.fn()
+    const config = { ...makeConfig([entry]), onOpenExternalFile }
+    const { result } = renderHook(() => useNoteActions(config))
+
+    await act(async () => {
+      await result.current.handleSelectNote(entry)
+    })
+
+    expect(onOpenExternalFile).not.toHaveBeenCalled()
+    expect(result.current.tabs).toEqual([{ entry, content: '' }])
+    expect(result.current.activeTabPath).toBe(entry.path)
+    expect(mockInvoke).toHaveBeenCalledWith('get_note_content', expect.objectContaining({
+      path: entry.path,
+    }))
+  })
+
   it('handleNavigateWikilink warns when target not found', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
 
@@ -157,6 +186,31 @@ describe('useNoteActions hook', () => {
     warnSpy.mockRestore()
   })
 
+  it('keeps the active tab open when gitignored visibility reports a /tmp alias', async () => {
+    const activeEntry = makeEntry({
+      path: '/private/tmp/tolaria-vault/active.md',
+      filename: 'active.md',
+      title: 'Active',
+    })
+    const { result } = renderActions([activeEntry])
+
+    await act(async () => {
+      await result.current.handleSelectNote(activeEntry)
+    })
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(GITIGNORED_VISIBILITY_APPLIED_EVENT, {
+        detail: {
+          hide: true,
+          visiblePaths: ['/tmp/tolaria-vault/active.md'],
+        },
+      }))
+    })
+
+    expect(result.current.activeTabPath).toBe('/private/tmp/tolaria-vault/active.md')
+    expect(result.current.tabs).toHaveLength(1)
+  })
+
   it('handleUpdateFrontmatter calls updateEntry with mapped patch', async () => {
     const { result } = renderHook(() => useNoteActions(makeConfig()))
 
@@ -166,6 +220,47 @@ describe('useNoteActions hook', () => {
 
     expect(updateEntry).toHaveBeenCalledWith('/vault/note.md', { status: 'Done' })
     expect(setToastMessage).toHaveBeenCalledWith('Property updated')
+  })
+
+  it('does not rerender for unopened-note frontmatter content refreshes', async () => {
+    let renders = 0
+    const { result } = renderHook(() => {
+      renders += 1
+      return useNoteActions(makeConfig())
+    })
+    const initialRenders = renders
+
+    await act(async () => {
+      await result.current.handleUpdateFrontmatter('/vault/unopened.md', 'status', 'Done', { silent: true })
+    })
+
+    expect(result.current.tabs).toEqual([])
+    expect(renders).toBe(initialRenders)
+    expect(updateEntry).toHaveBeenCalledWith('/vault/unopened.md', { status: 'Done' })
+  })
+
+  it('marks Tauri frontmatter writes as internal before invoking the command', async () => {
+    vi.mocked(isTauri).mockReturnValue(true)
+    const order: string[] = []
+    const onInternalVaultWrite = vi.fn((path: string) => {
+      order.push(`mark:${path}`)
+    })
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      order.push(`invoke:${String(command)}`)
+      return '---\nstatus: Done\n---\nBody'
+    })
+
+    const { result } = renderHook(() => useNoteActions({
+      ...makeConfig(),
+      onInternalVaultWrite,
+    }))
+
+    await act(async () => {
+      await result.current.handleUpdateFrontmatter('/vault/note.md', 'status', 'Done')
+    })
+
+    expect(onInternalVaultWrite).toHaveBeenCalledWith('/vault/note.md')
+    expect(order).toEqual(['mark:/vault/note.md', 'invoke:update_frontmatter'])
   })
 
   it('handleUpdateFrontmatter syncs is_a and color changes to entries', async () => {
@@ -183,6 +278,50 @@ describe('useNoteActions hook', () => {
     expect(updateEntry).toHaveBeenCalledWith('/vault/note.md', { color: 'blue' })
   })
 
+  it('records successful frontmatter updates for undo and redo', async () => {
+    const entry = makeEntry({ path: '/vault/note.md', status: 'Active' })
+    const { result } = renderHook(() => useNoteActions(makeConfig([entry])))
+
+    await act(async () => {
+      await result.current.handleUpdateFrontmatter('/vault/note.md', 'status', 'Done')
+    })
+
+    expect(result.current.canUndo).toBe(true)
+    expect(result.current.undoLabel).toBe('Update status')
+
+    await act(async () => {
+      await result.current.handleUndo()
+    })
+    await act(async () => {
+      await result.current.handleRedo()
+    })
+
+    expect(updateEntry).toHaveBeenCalledWith('/vault/note.md', { status: 'Done' })
+    expect(updateEntry).toHaveBeenCalledWith('/vault/note.md', { status: 'Active' })
+    expect(updateEntry).toHaveBeenLastCalledWith('/vault/note.md', { status: 'Done' })
+  })
+
+  it('does not record silent or failed frontmatter updates', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const entry = makeEntry({ path: '/vault/note.md', status: 'Active' })
+    const { result } = renderHook(() => useNoteActions(makeConfig([entry])))
+
+    await act(async () => {
+      await result.current.handleUpdateFrontmatter('/vault/note.md', 'status', 'Done', { silent: true })
+    })
+    expect(result.current.canUndo).toBe(false)
+
+    vi.spyOn(frontmatterText, 'updateFrontmatterContent').mockImplementationOnce(() => {
+      throw new Error('disk full')
+    })
+    await act(async () => {
+      await result.current.handleUpdateFrontmatter('/vault/note.md', 'status', 'Blocked')
+    })
+
+    expect(result.current.canUndo).toBe(false)
+    errorSpy.mockRestore()
+  })
+
   it('handleDeleteProperty calls updateEntry with null/default values', async () => {
     const { result } = renderHook(() => useNoteActions(makeConfig()))
 
@@ -194,25 +333,87 @@ describe('useNoteActions hook', () => {
     expect(setToastMessage).toHaveBeenCalledWith('Property deleted')
   })
 
-  it('handleCreateNoteImmediate creates note with timestamp-based title', () => {
-    const createdEntry = createImmediateEntry()
+  it('ignores guarded inspector property deletes after the active note changes', async () => {
+    const noteA = makeEntry({ path: '/vault/note-a.md', filename: 'note-a.md', title: 'Note A' })
+    const noteB = makeEntry({ path: '/vault/note-b.md', filename: 'note-b.md', title: 'Note B' })
+    const { result } = renderHook(() => useNoteActions(makeConfig([noteA, noteB])))
+
+    act(() => {
+      result.current.handleSwitchTab(noteB.path)
+    })
+    await act(async () => {
+      await result.current.handleDeleteProperty(noteA.path, 'status', { requireActivePath: noteA.path })
+    })
+
+    expect(updateEntry).not.toHaveBeenCalled()
+    expect(setToastMessage).not.toHaveBeenCalled()
+  })
+
+  it('keeps property-only frontmatter writes in the note cache after a note switch wins the apply guard', async () => {
+    vi.mocked(isTauri).mockReturnValue(true)
+    const noteA = makeEntry({ path: '/vault/note-a.md', filename: 'note-a.md', title: 'Note A' })
+    const noteB = makeEntry({ path: '/vault/note-b.md', filename: 'note-b.md', title: 'Note B' })
+    const updatedContent = '---\nStatus: Done\n---\nBody'
+    let resolveFrontmatterWrite: ((content: string) => void) | null = null
+    vi.mocked(invoke).mockImplementation(() => new Promise((resolve) => {
+      resolveFrontmatterWrite = (content) => { resolve(content) }
+    }))
+
+    const { result } = renderHook(() => useNoteActions(makeConfig([noteA, noteB])))
+    act(() => {
+      result.current.handleSwitchTab(noteA.path)
+    })
+
+    let updatePromise: Promise<void> = Promise.resolve()
+    await act(async () => {
+      updatePromise = result.current.handleUpdateFrontmatter(
+        noteA.path,
+        'Status',
+        'Done',
+        { requireActivePath: noteA.path },
+      )
+      await Promise.resolve()
+    })
+    act(() => {
+      result.current.handleSwitchTab(noteB.path)
+    })
+    await act(async () => {
+      resolveFrontmatterWrite?.(updatedContent)
+      await updatePromise
+    })
+
+    expect(updateEntry).not.toHaveBeenCalled()
+    expect(setToastMessage).not.toHaveBeenCalled()
+    expect(getCachedNoteContentEntry(noteA.path)?.value).toBe(updatedContent)
+  })
+
+  it('handleCreateNoteImmediate creates note with timestamp-based title', async () => {
+    const createdEntry = await createImmediateEntry()
     expect(createdEntry.title).toBe('Untitled Note 1700000000')
     expect(createdEntry.filename).toBe('untitled-note-1700000000.md')
     expect(createdEntry.isA).toBe('Note')
   })
 
-  it('handleCreateNoteImmediate generates unique names on rapid calls via timestamp', () => {
+  it('handleCreateNoteImmediate generates unique names on rapid calls via timestamp', async () => {
     vi.useFakeTimers()
     let ts = 1700000000000
     vi.spyOn(Date, 'now').mockImplementation(() => { ts += 1000; return ts })
     const { result } = renderHook(() => useNoteActions(makeConfig()))
 
-    act(() => {
+    await act(async () => {
       result.current.handleCreateNoteImmediate()
       result.current.handleCreateNoteImmediate()
       result.current.handleCreateNoteImmediate()
+      await flushAsyncWork()
     })
-    act(() => { vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS * 2) })
+    await act(async () => {
+      vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS)
+      await flushAsyncWork()
+    })
+    await act(async () => {
+      vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS)
+      await flushAsyncWork()
+    })
 
     expect(addEntry).toHaveBeenCalledTimes(3)
     const filenames = addEntry.mock.calls.map(([e]: [VaultEntry]) => e.filename)
@@ -224,13 +425,13 @@ describe('useNoteActions hook', () => {
     vi.restoreAllMocks()
   })
 
-  it('handleCreateNoteImmediate accepts custom type', () => {
-    const createdEntry = createImmediateEntry('Project')
+  it('handleCreateNoteImmediate accepts custom type', async () => {
+    const createdEntry = await createImmediateEntry('Project')
     expect(createdEntry.filename).toMatch(/^untitled-project-\d+\.md$/)
     expect(createdEntry.isA).toBe('Project')
   })
 
-  it('handleCreateNote uses default template for Project type', () => {
+  it('handleCreateNote leaves Project body empty without an explicit type template', () => {
     const { result } = renderHook(() => useNoteActions(makeConfig()))
 
     act(() => {
@@ -238,8 +439,7 @@ describe('useNoteActions hook', () => {
     })
 
     const tabContent = result.current.tabs[0].content
-    expect(tabContent).toContain('## Objective')
-    expect(tabContent).toContain('## Key Results')
+    expect(tabContent).toBe('---\ntitle: My Project\ntype: Project\n---\n')
   })
 
   it('handleCreateNote uses custom template from type entry', () => {
@@ -255,40 +455,29 @@ describe('useNoteActions hook', () => {
     expect(tabContent).toContain('## Steps')
   })
 
-  it('handleCreateNoteImmediate does not throw for custom types with special characters', () => {
+  it.each([
+    ['Q&A', (entry: VaultEntry) => { expect(entry.isA).toBe('Q&A') }],
+    ['+++', (entry: VaultEntry) => { expect(entry.filename).not.toBe('.md') }],
+  ])('handleCreateNoteImmediate handles custom type "%s"', async (typeName, assertEntry) => {
     const { result } = renderHook(() => useNoteActions(makeConfig()))
 
-    expect(() => {
-      act(() => {
-        result.current.handleCreateNoteImmediate('Q&A')
-      })
-    }).not.toThrow()
-
-    const [entry] = addEntry.mock.calls[0]
-    expect(entry.isA).toBe('Q&A')
-    expect(entry.path).not.toContain('//')
-  })
-
-  it('handleCreateNoteImmediate does not throw for types that slugify to empty string', () => {
-    const { result } = renderHook(() => useNoteActions(makeConfig()))
-
-    expect(() => {
-      act(() => {
-        result.current.handleCreateNoteImmediate('+++')
-      })
-    }).not.toThrow()
+    await act(async () => {
+      expect(() => { result.current.handleCreateNoteImmediate(typeName) }).not.toThrow()
+      await flushAsyncWork()
+    })
 
     const [entry] = addEntry.mock.calls[0]
     expect(entry.path).not.toContain('//')
-    expect(entry.filename).not.toBe('.md')
+    assertEntry(entry)
   })
 
-  it('handleCreateNoteImmediate uses template for typed notes', () => {
+  it('handleCreateNoteImmediate uses template for typed notes', async () => {
     const typeEntry = makeEntry({ isA: 'Type', title: 'Project', template: '## Custom Template\n\n' })
     const { result } = renderHook(() => useNoteActions(makeConfig([typeEntry])))
 
-    act(() => {
+    await act(async () => {
       result.current.handleCreateNoteImmediate('Project')
+      await flushAsyncWork()
     })
 
     const tabContent = result.current.tabs[0].content
@@ -304,322 +493,5 @@ describe('useNoteActions hook', () => {
 
     expect(updateEntry).not.toHaveBeenCalled()
     expect(setToastMessage).toHaveBeenCalledWith('Property updated')
-  })
-
-  describe('pending save lifecycle', () => {
-    it('createAndPersist calls addPendingSave on start (non-Tauri)', async () => {
-      const addPendingSave = vi.fn()
-      const removePendingSave = vi.fn()
-      const config = makeConfig()
-      config.addPendingSave = addPendingSave
-      config.removePendingSave = removePendingSave
-
-      const { result } = renderHook(() => useNoteActions(config))
-
-      await act(async () => {
-        result.current.handleCreateNote('Pending Test', 'Note')
-        await new Promise((r) => setTimeout(r, 0))
-      })
-
-      expect(addPendingSave).toHaveBeenCalledWith(expect.stringContaining('pending-test.md'))
-    })
-
-    it('createAndPersist calls removePendingSave when persist completes (non-Tauri)', async () => {
-      const addPendingSave = vi.fn()
-      const removePendingSave = vi.fn()
-      const config = makeConfig()
-      config.addPendingSave = addPendingSave
-      config.removePendingSave = removePendingSave
-
-      const { result } = renderHook(() => useNoteActions(config))
-
-      await act(async () => {
-        result.current.handleCreateNote('Persist OK', 'Note')
-        await new Promise((r) => setTimeout(r, 0))
-      })
-
-      expect(removePendingSave).toHaveBeenCalledWith(expect.stringContaining('persist-ok.md'))
-    })
-
-    it('createAndPersist calls removePendingSave AND reverts when persist fails (Tauri)', async () => {
-      vi.mocked(isTauri).mockReturnValue(true)
-      vi.mocked(invoke).mockRejectedValueOnce(new Error('disk full'))
-      const addPendingSave = vi.fn()
-      const removePendingSave = vi.fn()
-      const config = makeConfig()
-      config.addPendingSave = addPendingSave
-      config.removePendingSave = removePendingSave
-
-      const { result } = renderHook(() => useNoteActions(config))
-
-      await act(async () => {
-        result.current.handleCreateNote('Fail Save', 'Note')
-        await new Promise((r) => setTimeout(r, 0))
-      })
-
-      expect(addPendingSave).toHaveBeenCalledWith(expect.stringContaining('fail-save.md'))
-      expect(removePendingSave).toHaveBeenCalledWith(expect.stringContaining('fail-save.md'))
-      expect(removeEntry).toHaveBeenCalledWith(expect.stringContaining('fail-save.md'))
-      expect(setToastMessage).toHaveBeenCalledWith('Failed to create note — disk write error')
-    })
-
-    it('handleCreateNoteImmediate calls trackUnsaved and markContentPending (no disk write)', async () => {
-      const trackUnsaved = vi.fn()
-      const markContentPending = vi.fn()
-      const config = makeConfig()
-      config.trackUnsaved = trackUnsaved
-      config.markContentPending = markContentPending
-
-      const { result } = renderHook(() => useNoteActions(config))
-
-      await act(async () => {
-        result.current.handleCreateNoteImmediate()
-        await new Promise((r) => setTimeout(r, 0))
-      })
-
-      expect(trackUnsaved).toHaveBeenCalledWith(expect.stringMatching(/untitled-note-\d+\.md$/))
-      expect(markContentPending).toHaveBeenCalledWith(expect.stringMatching(/untitled-note-\d+\.md$/), expect.stringContaining('type: Note'))
-    })
-
-    it('calls onNewNotePersisted after successful disk write (non-Tauri)', async () => {
-      const onNewNotePersisted = vi.fn()
-      const config = makeConfig()
-      config.onNewNotePersisted = onNewNotePersisted
-
-      const { result } = renderHook(() => useNoteActions(config))
-
-      await act(async () => {
-        result.current.handleCreateNote('Persist Callback', 'Note')
-        await new Promise((r) => setTimeout(r, 0))
-      })
-
-      expect(onNewNotePersisted).toHaveBeenCalledTimes(1)
-    })
-
-    it('does not call onNewNotePersisted when disk write fails (Tauri)', async () => {
-      vi.mocked(isTauri).mockReturnValue(true)
-      vi.mocked(invoke).mockRejectedValueOnce(new Error('disk full'))
-      const onNewNotePersisted = vi.fn()
-      const config = makeConfig()
-      config.onNewNotePersisted = onNewNotePersisted
-
-      const { result } = renderHook(() => useNoteActions(config))
-
-      await act(async () => {
-        result.current.handleCreateNote('Fail Persist', 'Note')
-        await new Promise((r) => setTimeout(r, 0))
-      })
-
-      expect(onNewNotePersisted).not.toHaveBeenCalled()
-    })
-  })
-
-  describe('optimistic error recovery (Tauri mode)', () => {
-    beforeEach(() => {
-      vi.mocked(isTauri).mockReturnValue(true)
-    })
-
-    it.each([
-      ['handleCreateNote', 'Failing Note', 'Note', 'failing-note.md'],
-      ['handleCreateType', 'Recipe', 'Type', 'recipe.md'],
-    ])('reverts optimistic creation via %s when disk write fails', async (method, title, type, pathFragment) => {
-      vi.mocked(invoke).mockRejectedValueOnce(new Error('disk full'))
-      const { result } = renderHook(() => useNoteActions(makeConfig()))
-
-      await act(async () => {
-        if (method === 'handleCreateNote') result.current.handleCreateNote(title, type)
-        else result.current.handleCreateType(title)
-        await new Promise((r) => setTimeout(r, 0))
-      })
-
-      expect(addEntry).toHaveBeenCalledTimes(1)
-      expect(removeEntry).toHaveBeenCalledWith(expect.stringContaining(pathFragment))
-      expect(setToastMessage).toHaveBeenCalledWith(
-        type === 'Type'
-          ? 'Failed to create type — disk write error'
-          : 'Failed to create note — disk write error',
-      )
-    })
-
-    it('does not revert when disk write succeeds', async () => {
-      vi.mocked(invoke).mockResolvedValueOnce(undefined)
-      const { result } = renderHook(() => useNoteActions(makeConfig()))
-
-      await act(async () => {
-        result.current.handleCreateNote('Good Note', 'Note')
-        await new Promise((r) => setTimeout(r, 0))
-      })
-
-      expect(removeEntry).not.toHaveBeenCalled()
-      expect(setToastMessage).not.toHaveBeenCalled()
-    })
-
-    it('handleCreateNoteImmediate does not call invoke (no disk write)', async () => {
-      vi.useFakeTimers()
-      const { result } = renderHook(() => useNoteActions(makeConfig()))
-
-      act(() => {
-        result.current.handleCreateNoteImmediate()
-        result.current.handleCreateNoteImmediate()
-        result.current.handleCreateNoteImmediate()
-      })
-      act(() => { vi.advanceTimersByTime(RAPID_CREATE_NOTE_SETTLE_MS * 2) })
-
-      expect(addEntry).toHaveBeenCalledTimes(3)
-      // No disk writes for immediate creation — notes are unsaved/in-memory
-      expect(invoke).not.toHaveBeenCalled()
-      expect(removeEntry).not.toHaveBeenCalled()
-    })
-
-  })
-
-  describe('type change does not move file', () => {
-    it('changing type only updates frontmatter, does not move file', async () => {
-      const entry = makeEntry({ path: '/test/vault/my-note.md', filename: 'my-note.md', title: 'My Note', isA: 'Note' })
-      const config = makeConfig([entry])
-      vi.mocked(mockInvoke).mockResolvedValue('')
-
-      const { result } = renderHook(() => useNoteActions(config))
-
-      await act(async () => {
-        await result.current.handleUpdateFrontmatter('/test/vault/my-note.md', 'type', 'Quarter')
-      })
-
-      expect(setToastMessage).toHaveBeenCalledWith('Property updated')
-    })
-  })
-
-  describe('note open is read-only', () => {
-    it('does not sync title or reload entry when opening or reopening a note', async () => {
-      vi.mocked(isTauri).mockReturnValue(true)
-      const entry = makeEntry({ path: '/test/vault/qa-test.md', filename: 'qa-test.md', title: 'Qa Test' })
-      vi.mocked(invoke).mockResolvedValueOnce('# Qa Test\n')
-
-      const { result } = renderHook(() => useNoteActions(makeConfig([entry])))
-
-      await act(async () => { await result.current.handleSelectNote(entry) })
-      const callCountAfterFirstOpen = vi.mocked(invoke).mock.calls.length
-
-      const desyncedEntry = { ...entry, title: 'Wrong Title Desynced' }
-      await act(async () => { await result.current.handleSelectNote(desyncedEntry) })
-
-      expect(vi.mocked(invoke)).toHaveBeenCalledTimes(callCountAfterFirstOpen)
-      expect(vi.mocked(invoke).mock.calls).toEqual([
-        ['get_note_content', { path: '/test/vault/qa-test.md' }],
-      ])
-      expect(result.current.tabs[0].entry.title).toBe('Qa Test')
-    })
-  })
-
-  describe('rename note updates wikilinks', () => {
-    it('handleRenameNote passes entry title as old_title to rename_note', async () => {
-      const entry = makeEntry({
-        path: '/test/vault/weekly-review.md',
-        filename: 'weekly-review.md',
-        title: 'Weekly Review',
-      })
-      const replaceEntry = vi.fn()
-      const config = makeConfig([entry])
-      config.replaceEntry = replaceEntry
-
-      vi.mocked(mockInvoke).mockImplementation(async (cmd: string) => {
-        if (cmd === 'rename_note') return { new_path: '/test/vault/sprint-retro.md', updated_files: 2 }
-        if (cmd === 'get_note_content') return '---\nIs A: Note\n---\n# Sprint Retro\n'
-        return ''
-      })
-
-      const { result } = renderHook(() => useNoteActions(config))
-
-      await act(async () => {
-        await result.current.handleRenameNote(
-          '/test/vault/weekly-review.md',
-          'Sprint Retro',
-          '/test/vault',
-          replaceEntry,
-        )
-      })
-
-      expect(mockInvoke).toHaveBeenCalledWith('rename_note', expect.objectContaining({
-        vault_path: '/test/vault',
-        old_path: '/test/vault/weekly-review.md',
-        new_title: 'Sprint Retro',
-        old_title: 'Weekly Review',
-      }))
-      expect(setToastMessage).toHaveBeenCalledWith('Updated 2 notes')
-    })
-
-    it('handleRenameNote passes null old_title when entry not found', async () => {
-      const config = makeConfig([])
-
-      vi.mocked(mockInvoke).mockImplementation(async (cmd: string) => {
-        if (cmd === 'rename_note') return { new_path: '/test/vault/new.md', updated_files: 0 }
-        if (cmd === 'get_note_content') return '# New\n'
-        return ''
-      })
-
-      const { result } = renderHook(() => useNoteActions(config))
-
-      await act(async () => {
-        await result.current.handleRenameNote(
-          '/test/vault/old.md', 'New', '/test/vault', vi.fn(),
-        )
-      })
-
-      expect(mockInvoke).toHaveBeenCalledWith('rename_note', expect.objectContaining({
-        old_title: null,
-      }))
-    })
-
-    it('handleUpdateFrontmatter triggers rename when title key is changed', async () => {
-      const entry = makeEntry({
-        path: '/test/vault/old-name.md',
-        filename: 'old-name.md',
-        title: 'Old Name',
-      })
-      const onPathRenamed = vi.fn()
-      const replaceEntry = vi.fn()
-      const config = makeConfig([entry])
-      config.onPathRenamed = onPathRenamed
-      config.replaceEntry = replaceEntry
-
-      vi.mocked(mockInvoke).mockImplementation(async (cmd: string) => {
-        if (cmd === 'rename_note') return { new_path: '/test/vault/new-name.md', updated_files: 1 }
-        if (cmd === 'get_note_content') return '---\ntitle: New Name\n---\n# New Name\n'
-        return ''
-      })
-
-      const { result } = renderHook(() => useNoteActions(config))
-
-      // Open a tab for the entry so the rename can find it via tabsRef
-      await act(async () => { result.current.handleSelectNote(entry) })
-
-      await act(async () => {
-        await result.current.handleUpdateFrontmatter('/test/vault/old-name.md', 'title', 'New Name')
-      })
-
-      expect(mockInvoke).toHaveBeenCalledWith('rename_note', expect.objectContaining({
-        old_path: '/test/vault/old-name.md',
-        new_title: 'New Name',
-        old_title: 'Old Name',
-      }))
-      expect(replaceEntry).toHaveBeenCalledWith(
-        '/test/vault/old-name.md',
-        expect.objectContaining({ path: '/test/vault/new-name.md', title: 'New Name' }),
-      )
-      expect(onPathRenamed).toHaveBeenCalledWith('/test/vault/old-name.md', '/test/vault/new-name.md')
-    })
-
-    it('handleUpdateFrontmatter does not trigger rename for non-title keys', async () => {
-      const config = makeConfig()
-      vi.mocked(mockInvoke).mockResolvedValue('')
-
-      const { result } = renderHook(() => useNoteActions(config))
-
-      await act(async () => {
-        await result.current.handleUpdateFrontmatter('/vault/note.md', 'status', 'Done')
-      })
-
-      expect(mockInvoke).not.toHaveBeenCalledWith('rename_note', expect.anything())
-    })
   })
 })

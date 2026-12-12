@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, act } from '@testing-library/react'
+import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
 import { TypeCustomizePopover } from './TypeCustomizePopover'
 import { resolveIcon, ICON_OPTIONS } from '../utils/iconRegistry'
+import { ACCENT_COLOR_PICKER_COLORS } from '../utils/typeColors'
 
 describe('resolveIcon', () => {
   it('returns the correct icon component for known name', () => {
@@ -70,6 +71,14 @@ describe('TypeCustomizePopover', () => {
     expect(screen.getByText('Icon')).toBeInTheDocument()
     expect(screen.getByText('Template')).toBeInTheDocument()
     expect(screen.getByText('Done')).toBeInTheDocument()
+  }, 10_000)
+
+  it('can hide the template and Done controls for inline appearance editing', () => {
+    renderPopover({ showTemplate: false, showDone: false, surface: 'inline' })
+    expect(screen.getByText('Color')).toBeInTheDocument()
+    expect(screen.getByText('Icon')).toBeInTheDocument()
+    expect(screen.queryByText('Template')).not.toBeInTheDocument()
+    expect(screen.queryByText('Done')).not.toBeInTheDocument()
   })
 
   it('renders search input', () => {
@@ -102,7 +111,7 @@ describe('TypeCustomizePopover', () => {
   it('calls onChangeColor when a color is clicked', () => {
     renderPopover()
 
-    const colorButtons = screen.getAllByTitle(/red|blue|green|purple|yellow|orange|teal|pink/i)
+    const colorButtons = screen.getAllByTitle(/red|blue|green|purple|yellow|orange|pink/i)
     fireEvent.click(colorButtons[0])
 
     expect(onChangeColor).toHaveBeenCalled()
@@ -111,8 +120,52 @@ describe('TypeCustomizePopover', () => {
   it('calls onChangeIcon when an icon is clicked', () => {
     renderPopover()
 
+    fireEvent.change(screen.getByPlaceholderText('Search icons…'), { target: { value: 'wrench' } })
     fireEvent.click(screen.getByTitle('wrench'))
     expect(onChangeIcon).toHaveBeenCalledWith('wrench')
+  })
+
+  it('renders picker icons slightly larger than the sidebar icon size', async () => {
+    renderPopover()
+
+    fireEvent.change(screen.getByPlaceholderText('Search icons…'), { target: { value: 'wrench' } })
+    const icon = await waitFor(() => {
+      const renderedIcon = screen.getByTitle('wrench').querySelector('svg')
+      expect(renderedIcon).not.toBeNull()
+      return renderedIcon
+    })
+    expect(icon).toHaveAttribute('width', '18')
+    expect(icon).toHaveAttribute('height', '18')
+    expect(icon).toHaveClass('size-[18px]')
+  })
+
+  it('renders the full catalog progressively while scrolling', () => {
+    renderPopover()
+    const grid = screen.getByTestId('icon-picker-grid')
+
+    expect(grid.querySelectorAll('button')).toHaveLength(120)
+
+    Object.defineProperties(grid, {
+      clientHeight: { configurable: true, value: 160 },
+      scrollHeight: { configurable: true, value: 320 },
+      scrollTop: { configurable: true, value: 160 },
+    })
+    fireEvent.scroll(grid)
+
+    expect(grid.querySelectorAll('button')).toHaveLength(240)
+  })
+
+  it('orders color swatches by hue before neutral gray', () => {
+    expect(ACCENT_COLOR_PICKER_COLORS.map((color) => color.label)).toEqual([
+      'Red',
+      'Orange',
+      'Yellow',
+      'Green',
+      'Blue',
+      'Purple',
+      'Pink',
+      'Gray',
+    ])
   })
 
   it('calls onClose when Done is clicked', () => {
@@ -122,10 +175,25 @@ describe('TypeCustomizePopover', () => {
     expect(onClose).toHaveBeenCalled()
   })
 
-  it('renders all color options including teal and pink', () => {
+  it('flushes the latest template edit before closing', () => {
+    vi.useFakeTimers()
+    try {
+      renderPopover()
+      fireEvent.change(screen.getByTestId('template-textarea'), { target: { value: '## Immediate' } })
+
+      fireEvent.click(screen.getByText('Done'))
+
+      expect(onChangeTemplate).toHaveBeenCalledWith('## Immediate')
+      expect(onClose).toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('renders curated color options without the teal near-duplicate', () => {
     renderPopover()
 
-    expect(screen.getByTitle('Teal')).toBeInTheDocument()
+    expect(screen.queryByTitle('Teal')).not.toBeInTheDocument()
     expect(screen.getByTitle('Pink')).toBeInTheDocument()
   })
 
@@ -170,6 +238,20 @@ describe('TypeCustomizePopover', () => {
       })
 
       expect(onChangeTemplate).toHaveBeenCalledWith('## Debounced')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('flushes a pending template edit on unmount', () => {
+    vi.useFakeTimers()
+    try {
+      const { unmount } = renderPopover()
+      fireEvent.change(screen.getByTestId('template-textarea'), { target: { value: '## Unmounted' } })
+
+      unmount()
+
+      expect(onChangeTemplate).toHaveBeenCalledWith('## Unmounted')
     } finally {
       vi.useRealTimers()
     }

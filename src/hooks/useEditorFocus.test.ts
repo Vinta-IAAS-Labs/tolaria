@@ -1,7 +1,13 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { renderHook } from '@testing-library/react'
-import { useEditorFocus } from './useEditorFocus'
+import { requestEditorFocus, useEditorFocus } from './useEditorFocus'
 import type { FocusableEditor } from './editorFocusUtils'
+import { resumeEditorFocus, suspendEditorFocus } from './editorFocusOwnership'
+import { trackEvent } from '../lib/telemetry'
+
+vi.mock('../lib/telemetry', () => ({
+  trackEvent: vi.fn(),
+}))
 
 function makeTiptapMock(hasHeading: boolean | Array<number | null> = true, headingNodeSize = 15) {
   const headingSizes = Array.isArray(hasHeading)
@@ -33,6 +39,7 @@ function expectSelectionRange(
 
 describe('useEditorFocus', () => {
   afterEach(() => {
+    resumeEditorFocus()
     vi.restoreAllMocks()
     document.body.innerHTML = ''
   })
@@ -52,8 +59,8 @@ describe('useEditorFocus', () => {
       ...editorOverrides,
     } as FocusableEditor & Record<string, unknown>
     const mountedRef = { current: isMounted }
-    renderHook(() => useEditorFocus(editor, mountedRef))
-    return { editor, tiptap, editable }
+    const hook = renderHook(() => useEditorFocus(editor, mountedRef))
+    return { editor, tiptap, editable, unmount: hook.unmount }
   }
 
   it('focuses editor via rAF when already mounted', async () => {
@@ -94,6 +101,120 @@ describe('useEditorFocus', () => {
     window.dispatchEvent(new CustomEvent('laputa:editor-tab-swapped', { detail: { path: '/vault/new-note.md' } }))
     expect(rAF).toHaveBeenCalled()
     expect(editor.focus).toHaveBeenCalled()
+  })
+
+  it('recovers new-note focus when late rendering returns focus to the document chrome', () => {
+    vi.useFakeTimers()
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => { cb(0); return 0 })
+    const { editor } = setup(true)
+
+    window.dispatchEvent(new CustomEvent('laputa:focus-editor', { detail: { path: '/vault/new-note.md' } }))
+    window.dispatchEvent(new CustomEvent('laputa:editor-tab-swapped', { detail: { path: '/vault/new-note.md' } }))
+    expect(editor.focus).toHaveBeenCalledTimes(1)
+
+    document.body.tabIndex = -1
+    document.body.focus()
+    vi.advanceTimersByTime(200)
+
+    expect(editor.focus).toHaveBeenCalledTimes(2)
+
+    document.body.focus()
+    vi.advanceTimersByTime(400)
+
+    expect(editor.focus).toHaveBeenCalledTimes(3)
+
+    document.body.focus()
+    vi.advanceTimersByTime(600)
+
+    expect(editor.focus).toHaveBeenCalledTimes(4)
+
+    document.body.focus()
+    vi.advanceTimersByTime(1_000)
+
+    expect(editor.focus).toHaveBeenCalledTimes(5)
+
+    document.body.focus()
+    vi.advanceTimersByTime(2_000)
+
+    expect(editor.focus).toHaveBeenCalledTimes(6)
+    vi.useRealTimers()
+  })
+
+  it('recovers document focus while the editor mount ref is still settling', () => {
+    vi.useFakeTimers()
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => { cb(0); return 0 })
+    const { editor } = setup(false)
+
+    window.dispatchEvent(new CustomEvent('laputa:focus-editor', { detail: { path: '/vault/new-note.md' } }))
+    window.dispatchEvent(new CustomEvent('laputa:editor-tab-swapped', { detail: { path: '/vault/new-note.md' } }))
+    vi.advanceTimersByTime(80)
+    expect(editor.focus).toHaveBeenCalledTimes(1)
+
+    document.body.tabIndex = -1
+    document.body.focus()
+    vi.advanceTimersByTime(80)
+
+    expect(editor.focus).toHaveBeenCalledTimes(2)
+    vi.useRealTimers()
+  })
+
+  it('resumes editor focus ownership for an explicit new-note target', () => {
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => { cb(0); return 0 })
+    const { editor } = setup(true)
+    suspendEditorFocus(document.body)
+
+    window.dispatchEvent(new CustomEvent('laputa:focus-editor', { detail: { path: '/vault/new-note.md' } }))
+    window.dispatchEvent(new CustomEvent('laputa:editor-tab-swapped', { detail: { path: '/vault/new-note.md' } }))
+
+    expect(editor.focus).toHaveBeenCalledTimes(1)
+  })
+
+  it('moves focus from the control that explicitly created the note', () => {
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => { cb(0); return 0 })
+    const { editor } = setup(true)
+    const createButton = document.createElement('button')
+    document.body.appendChild(createButton)
+    createButton.focus()
+
+    window.dispatchEvent(new CustomEvent('laputa:focus-editor', { detail: { path: '/vault/new-note.md' } }))
+    window.dispatchEvent(new CustomEvent('laputa:editor-tab-swapped', { detail: { path: '/vault/new-note.md' } }))
+
+    expect(editor.focus).toHaveBeenCalledTimes(1)
+  })
+
+  it('reclaims focus ownership when the launching surface suspends it during the tab swap', () => {
+    vi.useFakeTimers()
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => { cb(0); return 0 })
+    const { editor } = setup(true)
+
+    window.dispatchEvent(new CustomEvent('laputa:focus-editor', { detail: { path: '/vault/new-note.md' } }))
+    suspendEditorFocus(document.body)
+    window.dispatchEvent(new CustomEvent('laputa:editor-tab-swapped', { detail: { path: '/vault/new-note.md' } }))
+
+    expect(editor.focus).toHaveBeenCalledTimes(1)
+
+    suspendEditorFocus(document.body)
+    document.body.tabIndex = -1
+    document.body.focus()
+    vi.advanceTimersByTime(200)
+
+    expect(editor.focus).toHaveBeenCalledTimes(2)
+    vi.useRealTimers()
+  })
+
+  it('carries a pending focus request across an editor remount', () => {
+    vi.useFakeTimers()
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => { cb(0); return 0 })
+    requestEditorFocus({ path: '/vault/new-note.md', selectTitle: true })
+
+    const first = setup(true)
+    first.unmount()
+    const second = setup(true)
+    window.dispatchEvent(new CustomEvent('laputa:editor-tab-swapped', { detail: { path: '/vault/new-note.md' } }))
+
+    expect(first.editor.focus).not.toHaveBeenCalled()
+    expect(second.editor.focus).toHaveBeenCalledTimes(1)
+    vi.useRealTimers()
   })
 
   it('falls back to focusing when the swap event never arrives', () => {
@@ -287,6 +408,28 @@ describe('useEditorFocus', () => {
       callbacks[2](0)
 
       expectSelectionRange(tiptap, { from: 3, to: 16 })
+    })
+
+    it('recovers and retries a mismatched title-selection transaction', () => {
+      vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => { cb(0); return 0 })
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const tiptap = makeTiptapMock(true)
+      tiptap._chainResult.run.mockImplementationOnce(() => {
+        throw new RangeError('Applying a mismatched transaction')
+      })
+      const { editor } = setup(true, tiptap)
+
+      window.dispatchEvent(new CustomEvent('laputa:focus-editor', { detail: { selectTitle: true } }))
+
+      expect(editor.focus).toHaveBeenCalled()
+      expect(tiptap._chainResult.run).toHaveBeenCalledTimes(2)
+      expect(consoleWarn).toHaveBeenCalledWith(
+        '[editor] Recovered rich-editor transform error:',
+        expect.any(RangeError),
+      )
+      expect(trackEvent).toHaveBeenCalledWith('rich_editor_transform_error_recovered', {
+        reason: 'mismatched_transaction',
+      })
     })
 
     it('collapses selection to the caret for an empty H1', () => {

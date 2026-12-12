@@ -1,48 +1,76 @@
 import { CaretUpDown } from '@phosphor-icons/react'
-import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FocusEvent, type KeyboardEvent, type RefObject } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type KeyboardEvent,
+  type RefObject,
+} from 'react'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import { FilterFieldOptionsList } from './filter-builder/FilterFieldOptionsList'
 
 const CONTENT_FIELDS = new Set(['body'])
 
+type FilterFieldName = string
+type FilterFieldQuery = string
+type ListboxId = string
+
 interface FilterFieldComboboxProps {
-  value: string
-  fields: string[]
-  onChange: (value: string) => void
+  value: FilterFieldName
+  fields: FilterFieldName[]
+  onChange: (value: FilterFieldName) => void
 }
 
 interface FieldGroup {
   key: 'property' | 'content'
-  label: string
-  options: string[]
+  label: 'Properties' | 'Content'
+  options: FilterFieldName[]
 }
 
-function normalizeFieldQuery(query: string): string {
+interface BuildFieldGroupsInput {
+  currentValue: FilterFieldName
+  fields: FilterFieldName[]
+  query: FilterFieldQuery
+}
+
+interface HighlightIndexInput {
+  currentValue: FilterFieldName
+  options: FilterFieldName[]
+}
+
+function normalizeFieldQuery(query: FilterFieldQuery): FilterFieldQuery {
   return query.trim().toLowerCase()
 }
 
-function buildFieldGroups(fields: string[], currentValue: string, query: string): FieldGroup[] {
-  const allFields = currentValue !== '' && !fields.includes(currentValue)
-    ? [currentValue, ...fields]
-    : fields
+function buildFieldGroups({ fields, currentValue, query }: BuildFieldGroupsInput): FieldGroup[] {
+  const allFields = currentValue !== '' && !fields.includes(currentValue) ? [currentValue, ...fields] : fields
   const normalized = normalizeFieldQuery(query)
-  const matches = (field: string) => normalized === '' || field.toLowerCase().includes(normalized)
+  const matches = (field: FilterFieldName) => normalized === '' || field.toLowerCase().includes(normalized)
   const propertyOptions = allFields.filter((field) => !CONTENT_FIELDS.has(field) && matches(field))
   const contentOptions = allFields.filter((field) => CONTENT_FIELDS.has(field) && matches(field))
   const groups: FieldGroup[] = []
 
-  if (propertyOptions.length > 0) groups.push({ key: 'property', label: 'Properties', options: propertyOptions })
+  if (propertyOptions.length > 0)
+    groups.push({
+      key: 'property',
+      label: 'Properties',
+      options: propertyOptions,
+    })
   if (contentOptions.length > 0) groups.push({ key: 'content', label: 'Content', options: contentOptions })
 
   return groups
 }
 
-function flattenGroups(groups: FieldGroup[]): string[] {
+function flattenGroups(groups: FieldGroup[]): FilterFieldName[] {
   return groups.flatMap((group) => group.options)
 }
 
-function initialHighlightIndex(options: string[], currentValue: string): number {
+function initialHighlightIndex({ options, currentValue }: HighlightIndexInput): number {
   if (options.length === 0) return -1
   const currentIndex = options.indexOf(currentValue)
   return currentIndex >= 0 ? currentIndex : 0
@@ -64,7 +92,7 @@ function moveHighlightedOption({
 }: {
   event: KeyboardEvent<HTMLInputElement>
   open: boolean
-  options: string[]
+  options: FilterFieldName[]
   direction: 'next' | 'previous'
   openCombobox: () => void
   setHighlightedIndex: (updater: number | ((current: number) => number)) => void
@@ -87,13 +115,14 @@ function selectHighlightedOption({
 }: {
   event: KeyboardEvent<HTMLInputElement>
   open: boolean
-  options: string[]
+  options: FilterFieldName[]
   highlightedIndex: number
-  selectOption: (value: string) => void
+  selectOption: (value: FilterFieldName) => void
 }) {
-  if (!open || highlightedIndex < 0 || options[highlightedIndex] === undefined) return
+  const highlightedOption = options.at(highlightedIndex)
+  if (!open || highlightedIndex < 0 || highlightedOption === undefined) return
   event.preventDefault()
-  selectOption(options[highlightedIndex])
+  selectOption(highlightedOption)
 }
 
 function closeOpenCombobox({
@@ -110,34 +139,47 @@ function closeOpenCombobox({
   closeCombobox()
 }
 
-function handleFilterFieldKeyDown({
-  event,
-  open,
-  options,
-  highlightedIndex,
-  openCombobox,
-  setHighlightedIndex,
-  selectOption,
-  closeCombobox,
-}: {
+function handleFilterFieldKeyDown(functionOptions: {
   event: KeyboardEvent<HTMLInputElement>
   open: boolean
-  options: string[]
+  options: FilterFieldName[]
   highlightedIndex: number
   openCombobox: () => void
   setHighlightedIndex: (updater: number | ((current: number) => number)) => void
-  selectOption: (value: string) => void
+  selectOption: (value: FilterFieldName) => void
   closeCombobox: () => void
 }) {
+  const { event, open, options, highlightedIndex, openCombobox, setHighlightedIndex, selectOption, closeCombobox } =
+    functionOptions
   switch (event.key) {
     case 'ArrowDown':
-      moveHighlightedOption({ event, open, options, direction: 'next', openCombobox, setHighlightedIndex })
+      moveHighlightedOption({
+        event,
+        open,
+        options,
+        direction: 'next',
+        openCombobox,
+        setHighlightedIndex,
+      })
       return
     case 'ArrowUp':
-      moveHighlightedOption({ event, open, options, direction: 'previous', openCombobox, setHighlightedIndex })
+      moveHighlightedOption({
+        event,
+        open,
+        options,
+        direction: 'previous',
+        openCombobox,
+        setHighlightedIndex,
+      })
       return
     case 'Enter':
-      selectHighlightedOption({ event, open, options, highlightedIndex, selectOption })
+      selectHighlightedOption({
+        event,
+        open,
+        options,
+        highlightedIndex,
+        selectOption,
+      })
       return
     case 'Escape':
       closeOpenCombobox({ event, open, closeCombobox })
@@ -147,27 +189,18 @@ function handleFilterFieldKeyDown({
   }
 }
 
-function FilterFieldInput({
-  inputRef,
-  open,
-  query,
-  value,
-  listboxId,
-  highlightedIndex,
-  onFocus,
-  onChange,
-  onKeyDown,
-}: {
+function FilterFieldInput(options: {
   inputRef: RefObject<HTMLInputElement | null>
   open: boolean
-  query: string
-  value: string
-  listboxId: string
+  query: FilterFieldQuery
+  value: FilterFieldName
+  listboxId: ListboxId
   highlightedIndex: number
   onFocus: () => void
   onChange: (event: ChangeEvent<HTMLInputElement>) => void
   onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void
 }) {
+  const { inputRef, open, query, value, listboxId, highlightedIndex, onFocus, onChange, onKeyDown } = options
   return (
     <>
       <Input
@@ -193,25 +226,18 @@ function FilterFieldInput({
   )
 }
 
-function FilterFieldPopoverPanel({
-  open,
-  contentWidth,
-  listboxId,
-  fieldGroups,
-  options,
-  highlightedIndex,
-  onHighlight,
-  onSelect,
-}: {
+function FilterFieldPopoverPanel(functionOptions: {
   open: boolean
   contentWidth: number
-  listboxId: string
+  listboxId: ListboxId
   fieldGroups: FieldGroup[]
-  options: string[]
+  options: FilterFieldName[]
   highlightedIndex: number
   onHighlight: (index: number) => void
-  onSelect: (value: string) => void
+  onSelect: (value: FilterFieldName) => void
 }) {
+  const { open, contentWidth, listboxId, fieldGroups, options, highlightedIndex, onHighlight, onSelect } =
+    functionOptions
   if (!open) return null
 
   return (
@@ -244,6 +270,19 @@ function FilterFieldPopoverPanel({
   )
 }
 
+function currentValueHighlightIndex(fields: FilterFieldName[], value: FilterFieldName) {
+  return initialHighlightIndex({
+    options: flattenGroups(buildFieldGroups({ fields, currentValue: value, query: '' })),
+    currentValue: value,
+  })
+}
+
+function filterFieldOptions(fields: FilterFieldName[], value: FilterFieldName, query: string, hasTyped: boolean) {
+  const effectiveQuery = hasTyped ? query : ''
+  const fieldGroups = buildFieldGroups({ fields, currentValue: value, query: effectiveQuery })
+  return { fieldGroups, options: flattenGroups(fieldGroups) }
+}
+
 export function FilterFieldCombobox({ value, fields, onChange }: FilterFieldComboboxProps) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState(value)
@@ -253,34 +292,35 @@ export function FilterFieldCombobox({ value, fields, onChange }: FilterFieldComb
   const rootRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const listboxId = useId()
-  const effectiveQuery = hasTyped ? query : ''
-  const fieldGroups = useMemo(() => buildFieldGroups(fields, value, effectiveQuery), [fields, value, effectiveQuery])
-  const options = useMemo(() => flattenGroups(fieldGroups), [fieldGroups])
+  const { fieldGroups, options } = useMemo(() => filterFieldOptions(fields, value, query, hasTyped), [fields, value, query, hasTyped])
 
-  const resetToCurrentValue = () => {
+  const resetToCurrentValue = useCallback(() => {
     setQuery(value)
     setHasTyped(false)
-    setHighlightedIndex(initialHighlightIndex(flattenGroups(buildFieldGroups(fields, value, '')), value))
-  }
+    setHighlightedIndex(currentValueHighlightIndex(fields, value))
+  }, [fields, value])
 
-  const openCombobox = () => {
+  const openCombobox = useCallback(() => {
     resetToCurrentValue()
     setOpen(true)
     requestAnimationFrame(() => inputRef.current?.select())
-  }
+  }, [resetToCurrentValue])
 
-  const closeCombobox = () => {
+  const closeCombobox = useCallback(() => {
     setOpen(false)
     resetToCurrentValue()
-  }
+  }, [resetToCurrentValue])
 
-  const selectOption = (nextValue: string) => {
-    onChange(nextValue)
-    setQuery(nextValue)
-    setHasTyped(false)
-    setHighlightedIndex(-1)
-    setOpen(false)
-  }
+  const selectOption = useCallback(
+    (nextValue: FilterFieldName) => {
+      onChange(nextValue)
+      setQuery(nextValue)
+      setHasTyped(false)
+      setHighlightedIndex(-1)
+      setOpen(false)
+    },
+    [onChange],
+  )
 
   useEffect(() => {
     if (!open) return
@@ -295,14 +335,26 @@ export function FilterFieldCombobox({ value, fields, onChange }: FilterFieldComb
     return () => window.removeEventListener('resize', updateWidth)
   }, [open])
 
-  const handleBlur = (event: FocusEvent<HTMLDivElement>) => {
-    if (rootRef.current?.contains(event.relatedTarget as Node | null)) return
-    closeCombobox()
-  }
+  useEffect(() => {
+    const root = rootRef.current
+    if (!root) return
+
+    const handleBlur = (event: globalThis.FocusEvent) => {
+      if (root.contains(event.relatedTarget as Node | null)) return
+      closeCombobox()
+    }
+
+    root.addEventListener('focusout', handleBlur)
+    return () => root.removeEventListener('focusout', handleBlur)
+  }, [closeCombobox])
 
   const handleInputChange = (event: ChangeEvent<HTMLInputElement>) => {
     const nextQuery = event.target.value
-    const nextGroups = buildFieldGroups(fields, value, nextQuery)
+    const nextGroups = buildFieldGroups({
+      fields,
+      currentValue: value,
+      query: nextQuery,
+    })
     const nextOptions = flattenGroups(nextGroups)
     setOpen(true)
     setQuery(nextQuery)
@@ -326,12 +378,7 @@ export function FilterFieldCombobox({ value, fields, onChange }: FilterFieldComb
   return (
     <Popover open={open}>
       <PopoverAnchor asChild>
-        <div
-          ref={rootRef}
-          className="relative flex-1 min-w-[160px]"
-          onBlur={handleBlur}
-          data-testid="filter-field-combobox"
-        >
+        <div ref={rootRef} className="relative flex-1 min-w-[160px]" data-testid="filter-field-combobox">
           <FilterFieldInput
             inputRef={inputRef}
             open={open}

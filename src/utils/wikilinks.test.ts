@@ -11,6 +11,22 @@ interface TestBlock {
   [key: string]: unknown
 }
 
+function tableBlockWithCellContent(content: TestBlock[]): TestBlock {
+  return {
+    children: [],
+    content: {
+      rows: [{ cells: [{ content, type: 'tableCell' }] }],
+      type: 'tableContent',
+    },
+    type: 'table',
+  }
+}
+
+function firstTableCellContent(block: TestBlock): TestBlock[] {
+  const tableContent = block.content as unknown as { rows: Array<{ cells: Array<{ content: TestBlock[] }> }> }
+  return tableContent.rows[0].cells[0].content
+}
+
 describe('preProcessWikilinks', () => {
   it('replaces [[target]] with placeholder tokens', () => {
     const result = preProcessWikilinks('See [[My Note]] for details')
@@ -23,6 +39,14 @@ describe('preProcessWikilinks', () => {
     expect(result).toContain('WIKILINK:project/my-project|My Project')
   })
 
+  it('encodes path-style targets with underscores before markdown parsing', () => {
+    const result = preProcessWikilinks('See [[project/02_notes/00_topic.md|00-00-topic]] now')
+
+    expect(result).toContain('WIKILINK:ENC:project%2F02_notes%2F00_topic.md%7C00-00-topic')
+    expect(result).not.toContain('project/02_notes/00_topic.md')
+    expect(result).not.toContain('[[project/02_notes/00_topic.md|00-00-topic]]')
+  })
+
   it('handles multiple wikilinks', () => {
     const result = preProcessWikilinks('See [[A]] and [[B]]')
     expect(result).toContain('WIKILINK:A')
@@ -32,6 +56,61 @@ describe('preProcessWikilinks', () => {
   it('returns unchanged text when no wikilinks', () => {
     const input = 'No links here'
     expect(preProcessWikilinks(input)).toBe(input)
+  })
+
+  it('replaces wikilinks inside markdown tables without introducing extra cell delimiters', () => {
+    const input = [
+      '| Topic | Reference |',
+      '| --- | --- |',
+      '| [[Project Alpha]] | **bold** and [[project/beta|Project Beta]] |',
+      '',
+      'Outside [[Project Gamma]]',
+    ].join('\n')
+
+    const result = preProcessWikilinks(input)
+    const row = result.split('\n')[2]
+
+    expect(row.match(/\|/g)).toHaveLength(3)
+    expect(row).toContain('WIKILINK:ENC:Project%20Alpha')
+    expect(row).toContain('WIKILINK:ENC:project%2Fbeta%7CProject%20Beta')
+    expect(result).toContain('WIKILINK:Project Gamma')
+    expect(result).not.toContain('[[Project Alpha]]')
+    expect(result).not.toContain('[[project/beta|Project Beta]]')
+  })
+
+  it.each([
+    { fence: '```', title: 'backtick' },
+    { fence: '~~~', title: 'tilde' },
+  ])('leaves wikilinks inside $title fenced code unchanged', ({ fence }) => {
+    const input = [
+      'Before [[Real Note]]',
+      '',
+      `${fence}ts`,
+      "const sample = '[[Not a note]]'",
+      fence,
+    ].join('\n')
+
+    const result = preProcessWikilinks(input)
+
+    expect(result).toContain('WIKILINK:Real Note')
+    expect(result).toContain('[[Not a note]]')
+  })
+
+  it('requires a closing fence to be at least as long as the opening fence', () => {
+    const input = [
+      '````ts',
+      '[[Not a note]]',
+      '```',
+      '[[Still not a note]]',
+      '````',
+      'After [[Real Note]]',
+    ].join('\n')
+
+    const result = preProcessWikilinks(input)
+
+    expect(result).toContain('[[Not a note]]')
+    expect(result).toContain('[[Still not a note]]')
+    expect(result).toContain('WIKILINK:Real Note')
   })
 
   it('handles empty string', () => {
@@ -109,29 +188,61 @@ describe('injectWikilinks', () => {
     expect(result).toEqual(blocks)
   })
 
-  it('handles text node that starts with wikilink', () => {
-    const blocks = [{
-      content: [
-        { type: 'text', text: `${WL_START}First${WL_END} text` },
+  it.each([
+    {
+      expected: [
+        { type: 'wikilink', props: { target: 'First' }, content: undefined },
+        { type: 'text', text: ' text' },
       ],
-    }]
+      source: `${WL_START}First${WL_END} text`,
+      title: 'starts with wikilink',
+    },
+    {
+      expected: [
+        { type: 'text', text: 'text ' },
+        { type: 'wikilink', props: { target: 'Last' }, content: undefined },
+      ],
+      source: `text ${WL_START}Last${WL_END}`,
+      title: 'ends with wikilink',
+    },
+  ])('handles text node that $title', ({ expected, source }) => {
+    const result = injectWikilinks([{ content: [{ type: 'text', text: source }] }]) as TestBlock[]
 
-    const result = injectWikilinks(blocks) as TestBlock[]
-    expect(result[0].content![0].type).toBe('wikilink')
-    expect(result[0].content![0].props!.target).toBe('First')
-    expect(result[0].content![1].text).toBe(' text')
+    expect(result[0].content).toEqual(expected)
   })
 
-  it('handles text node that ends with wikilink', () => {
+  it('converts encoded placeholder text inside table cells into wikilink nodes', () => {
+    const blocks = [
+      tableBlockWithCellContent([
+        { type: 'text', text: `${WL_START}ENC:project%2Fbeta%7CProject%20Beta${WL_END}` },
+      ]),
+    ]
+
+    const result = injectWikilinks(blocks) as TestBlock[]
+    expect(firstTableCellContent(result[0])).toEqual([{
+      type: 'wikilink',
+      props: { target: 'project/beta|Project Beta' },
+      content: undefined,
+    }])
+  })
+
+  it('restores encoded path-style targets with underscores as wikilink nodes', () => {
     const blocks = [{
       content: [
-        { type: 'text', text: `text ${WL_START}Last${WL_END}` },
+        { type: 'text', text: `before ${WL_START}ENC:project%2F02_notes%2F00_topic.md%7C00-00-topic${WL_END} after` },
       ],
     }]
 
     const result = injectWikilinks(blocks) as TestBlock[]
-    expect(result[0].content![0].text).toBe('text ')
-    expect(result[0].content![1].type).toBe('wikilink')
+    expect(result[0].content).toEqual([
+      { type: 'text', text: 'before ' },
+      {
+        type: 'wikilink',
+        props: { target: 'project/02_notes/00_topic.md|00-00-topic' },
+        content: undefined,
+      },
+      { type: 'text', text: ' after' },
+    ])
   })
 })
 
@@ -162,6 +273,13 @@ describe('splitFrontmatter', () => {
     const [fm, body] = splitFrontmatter(content)
     expect(fm).toBe('---\ntitle: Hello\n---\n')
     expect(body).toBe('Content')
+  })
+
+  it('preserves CRLF frontmatter delimiters and trailing line ending', () => {
+    const content = '---\r\ntitle: Hello\r\n---\r\n# Hello\r\n'
+    const [fm, body] = splitFrontmatter(content)
+    expect(fm).toBe('---\r\ntitle: Hello\r\n---\r\n')
+    expect(body).toBe('# Hello\r\n')
   })
 
   it('ignores dashes inside frontmatter values', () => {
@@ -355,6 +473,17 @@ describe('restoreWikilinksInBlocks', () => {
     expect(result[0].content![1]).toEqual({ type: 'link', text: 'a link', href: 'http://example.com' })
   })
 
+  it('converts wikilink nodes inside table cells back to markdown text', () => {
+    const blocks = [
+      tableBlockWithCellContent([
+        { type: 'wikilink', props: { target: 'Project Alpha' }, content: undefined },
+      ]),
+    ]
+
+    const result = restoreWikilinksInBlocks(blocks) as TestBlock[]
+    expect(firstTableCellContent(result[0])).toEqual([{ type: 'text', text: '[[Project Alpha]]' }])
+  })
+
   it('handles blocks without content', () => {
     const blocks = [{ type: 'heading', props: { level: 1 } }]
     const result = restoreWikilinksInBlocks(blocks as unknown[]) as TestBlock[]
@@ -414,6 +543,18 @@ describe('extractOutgoingLinks', () => {
   it('handles wikilinks in various positions', () => {
     const content = '[[First]] middle [[Second]] end [[Third]]'
     expect(extractOutgoingLinks(content)).toEqual(['First', 'Second', 'Third'])
+  })
+
+  it('ignores wikilinks inside fenced code blocks', () => {
+    const content = [
+      'See [[Real Note]].',
+      '',
+      '```ts',
+      "const sample = '[[Not a note]]'",
+      '```',
+    ].join('\n')
+
+    expect(extractOutgoingLinks(content)).toEqual(['Real Note'])
   })
 
   it('ignores empty wikilinks', () => {
@@ -477,6 +618,20 @@ describe('extractBacklinkContext', () => {
     const content = '---\ntitle: X\n---\n\n# X\n\nFirst [[My Note]] mention.\n\nSecond [[My Note]] mention.'
     const result = extractBacklinkContext(content, targets)
     expect(result).toBe('First [[My Note]] mention.')
+  })
+
+  it('ignores backlink matches inside fenced code blocks', () => {
+    const content = [
+      '# Test',
+      '',
+      '```ts',
+      "const sample = '[[My Note]]'",
+      '```',
+      '',
+      'No real backlink here.',
+    ].join('\n')
+
+    expect(extractBacklinkContext(content, targets)).toBeNull()
   })
 
   it('does not return paragraph when maxLength is respected', () => {

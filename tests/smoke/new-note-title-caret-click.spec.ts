@@ -12,9 +12,8 @@ async function createUntitledNote(page: Page): Promise<void> {
 }
 
 async function clearEditorSelection(page: Page): Promise<void> {
+  await page.getByTestId('breadcrumb-filename-trigger').focus()
   await page.evaluate(() => {
-    const active = document.activeElement as HTMLElement | null
-    active?.blur()
     window.getSelection()?.removeAllRanges()
   })
 }
@@ -38,8 +37,7 @@ async function clickTitleWrapperPadding(page: Page): Promise<void> {
 async function activeSelectionBlockType(page: Page): Promise<string | null> {
   return page.evaluate(() => {
     const selection = window.getSelection()
-    const anchorNode = selection?.anchorNode ?? null
-    const anchorElement = anchorNode instanceof Element ? anchorNode : anchorNode?.parentElement ?? null
+    const anchorElement = selection?.anchorNode?.parentElement
     return anchorElement?.closest('.bn-block-content')?.getAttribute('data-content-type') ?? null
   })
 }
@@ -48,6 +46,16 @@ async function editorHasContentEditableFocus(page: Page): Promise<boolean> {
   return page.evaluate(() => {
     const active = document.activeElement as HTMLElement | null
     return Boolean(active?.isContentEditable || active?.closest('[contenteditable="true"]'))
+  })
+}
+
+async function dropCaretBeforeNextClick(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    document.addEventListener('click', () => {
+      const active = document.activeElement as HTMLElement | null
+      active?.blur()
+      window.getSelection()?.removeAllRanges()
+    }, { capture: true, once: true })
   })
 }
 
@@ -73,4 +81,30 @@ test('@smoke clicking an untitled title wrapper restores the caret to the H1', a
 
   await expect.poll(() => editorHasContentEditableFocus(page), { timeout: 5_000 }).toBe(true)
   await expect.poll(() => activeSelectionBlockType(page), { timeout: 5_000 }).toBe('heading')
+})
+
+test('@smoke clicking editable text restores a dropped dark-mode caret after Enter', async ({ page }) => {
+  await createUntitledNote(page)
+  const title = page.locator('.bn-block-content[data-content-type="heading"]').first()
+  await title.click()
+  await page.keyboard.type('Focus recovery')
+  await page.keyboard.press('Enter')
+  await page.keyboard.type('Body before recovery')
+
+  const root = page.locator('html')
+  if (await root.getAttribute('data-theme') !== 'dark') {
+    await page.getByTestId('status-theme-mode').click()
+  }
+  await expect(root).toHaveAttribute('data-theme', 'dark')
+
+  const body = page.locator('.bn-block-content[data-content-type="paragraph"]')
+    .filter({ hasText: 'Body before recovery' })
+    .first()
+  await dropCaretBeforeNextClick(page)
+  await body.click()
+
+  await expect.poll(() => editorHasContentEditableFocus(page), { timeout: 5_000 }).toBe(true)
+  await expect.poll(() => activeSelectionBlockType(page), { timeout: 5_000 }).toBe('paragraph')
+  await page.keyboard.type(' restored')
+  await expect(body).toContainText('restored')
 })

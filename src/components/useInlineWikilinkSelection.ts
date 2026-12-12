@@ -66,7 +66,7 @@ export function useInlineWikilinkSelection({
   const focusSelectionRange = useCallback((nextSelectionRange: InlineSelectionRange) => {
     const editor = editorRef.current
     if (!editor) return
-    editor.focus()
+    editor.focus({ preventScroll: true })
     applySelectionRange(editor, nextSelectionRange)
   }, [])
 
@@ -84,6 +84,7 @@ export function useInlineWikilinkSelection({
   }, [onChange])
 
   useLayoutEffect(() => {
+    void value
     const editor = getActiveSelectionEditor(editorRef.current, isComposingRef)
     if (!editor) return
     applySelectionRange(editor, selectionRange)

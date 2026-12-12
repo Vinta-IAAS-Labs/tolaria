@@ -1,7 +1,22 @@
-import { useState, useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { VirtuosoHandle } from 'react-virtuoso'
 import type { VaultEntry } from '../types'
 import { logKeyboardNavigationTrace } from '../utils/noteOpenPerformance'
+import {
+  getItemIndex,
+  isEditableElement,
+  isInteractiveElement,
+  isListActive,
+  isNeighborhoodKey,
+  isNestedInteractiveTarget,
+  isPanelActive,
+  isToggleSearchShortcut,
+  moveHighlightIndex,
+  resolveCurrentIndex,
+  resolveHighlightedEntry,
+  resolveHighlightedPath,
+  shouldIgnoreListKeyboardEvent,
+} from './noteListKeyboardUtils'
 
 interface NoteListKeyboardOptions {
   items: VaultEntry[]
@@ -12,130 +27,6 @@ interface NoteListKeyboardOptions {
   searchVisible?: boolean
   toggleSearch?: () => void
   enabled: boolean
-}
-
-interface ItemIndex {
-  entryByPath: Map<string, VaultEntry>
-  indexByPath: Map<string, number>
-}
-
-const itemIndexCache = new WeakMap<VaultEntry[], ItemIndex>()
-
-function buildItemIndex(items: VaultEntry[]): ItemIndex {
-  const entryByPath = new Map<string, VaultEntry>()
-  const indexByPath = new Map<string, number>()
-
-  for (const [index, entry] of items.entries()) {
-    entryByPath.set(entry.path, entry)
-    indexByPath.set(entry.path, index)
-  }
-
-  return { entryByPath, indexByPath }
-}
-
-function getItemIndex(items: VaultEntry[]): ItemIndex {
-  const cached = itemIndexCache.get(items)
-  if (cached) return cached
-
-  const nextIndex = buildItemIndex(items)
-  itemIndexCache.set(items, nextIndex)
-  return nextIndex
-}
-
-function resolveHighlightedPath(items: VaultEntry[], selectedNotePath: string | null): string | null {
-  if (items.length === 0) return null
-  if (!selectedNotePath) return items[0].path
-
-  return getItemIndex(items).entryByPath.has(selectedNotePath)
-    ? selectedNotePath
-    : items[0].path
-}
-
-function isListActive(container: HTMLDivElement | null): boolean {
-  if (!container) return false
-  const activeElement = document.activeElement
-  return activeElement instanceof Node && container.contains(activeElement)
-}
-
-function isPanelActive(panel: HTMLDivElement | null): boolean {
-  if (!panel) return false
-  const activeElement = document.activeElement
-  return activeElement instanceof Node && panel.contains(activeElement)
-}
-
-function isEditableElement(element: Element | null): boolean {
-  if (!element) return false
-  if (
-    element instanceof HTMLInputElement
-    || element instanceof HTMLTextAreaElement
-    || element instanceof HTMLSelectElement
-  ) return true
-  if (!(element instanceof HTMLElement)) return false
-  return element.isContentEditable || !!element.closest('[contenteditable="true"]')
-}
-
-function isInteractiveElement(element: Element | null): boolean {
-  if (!element) return false
-  if (isEditableElement(element)) return true
-  if (!(element instanceof HTMLElement)) return false
-  return element instanceof HTMLButtonElement
-    || element instanceof HTMLAnchorElement
-    || element.getAttribute('role') === 'button'
-}
-
-function isNestedInteractiveTarget(
-  target: EventTarget | null,
-  currentTarget: EventTarget | null,
-): boolean {
-  return target instanceof Element
-    && currentTarget instanceof Element
-    && target !== currentTarget
-    && currentTarget.contains(target)
-    && isInteractiveElement(target)
-}
-
-function resolveCurrentIndex(
-  items: VaultEntry[],
-  highlightedPath: string | null,
-  selectedNotePath: string | null,
-): number {
-  const activePath = highlightedPath ?? selectedNotePath
-  if (!activePath) return -1
-  return getItemIndex(items).indexByPath.get(activePath) ?? -1
-}
-
-function moveHighlightIndex(
-  previousIndex: number,
-  direction: 1 | -1,
-  itemCount: number,
-): number {
-  if (itemCount === 0) return -1
-  if (previousIndex < 0) return direction === 1 ? 0 : itemCount - 1
-
-  const currentIndex = Math.min(previousIndex, itemCount - 1)
-  const nextIndex = currentIndex + direction
-  if (nextIndex < 0 || nextIndex >= itemCount) return previousIndex
-  return nextIndex
-}
-
-function resolveHighlightedEntry(items: VaultEntry[], highlightedPath: string | null): VaultEntry | undefined {
-  if (!highlightedPath) return undefined
-  return getItemIndex(items).entryByPath.get(highlightedPath)
-}
-
-function usesCommandModifier(event: Pick<KeyboardEvent, 'metaKey' | 'ctrlKey'>): boolean {
-  return event.metaKey || event.ctrlKey
-}
-
-function isToggleSearchShortcut(
-  event: Pick<KeyboardEvent, 'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>,
-): boolean {
-  if (!usesCommandModifier(event) || event.altKey || event.shiftKey) return false
-  return event.code === 'KeyF' || event.key.toLowerCase() === 'f'
-}
-
-function isNeighborhoodKey(event: Pick<KeyboardEvent, 'key' | 'metaKey' | 'ctrlKey' | 'altKey'>): boolean {
-  return event.key === 'Enter' && usesCommandModifier(event) && !event.altKey
 }
 
 function useKeyboardItemRefs(items: VaultEntry[], selectedNotePath: string | null) {
@@ -215,13 +106,19 @@ function scheduleOpenForNextFrame(
 function useScheduledOpen(onOpen: (entry: VaultEntry) => void, enabled: boolean) {
   const stateRef = useRef<ScheduledOpenState>({ entry: null, frameId: null })
 
-  const scheduleOpen = useCallback((entry: VaultEntry) => {
+  const scheduleOpen = useCallback(
+    (entry: VaultEntry) => {
     scheduleOpenForNextFrame(stateRef, onOpen, entry)
-  }, [onOpen])
+    },
+    [onOpen],
+  )
 
-  const flushOpen = useCallback((entry?: VaultEntry) => {
+  const flushOpen = useCallback(
+    (entry?: VaultEntry) => {
     flushScheduledOpen(stateRef, onOpen, entry)
-  }, [onOpen])
+    },
+    [onOpen],
+  )
 
   const cancelOpen = useCallback(() => {
     cancelScheduledOpen(stateRef)
@@ -254,20 +151,26 @@ function useMoveHighlight({
   onPrefetch?: (entry: VaultEntry) => void
   scheduleOpen: (entry: VaultEntry) => void
 }) {
-  return useCallback((direction: 1 | -1) => {
+  return useCallback(
+    (direction: 1 | -1) => {
     const startedAt = performance.now()
     const currentIndex = resolveCurrentIndex(items, highlightedPathRef.current, selectedNotePath)
     const nextIndex = moveHighlightIndex(currentIndex, direction, items.length)
     const currentPath = highlightedPathRef.current ?? selectedNotePath
-    const nextItem = items[nextIndex]
+    const nextItem = items.at(nextIndex)
     if (!nextItem || nextItem.path === currentPath) return
 
     syncHighlightedPath(nextItem.path)
-    virtuosoRef.current?.scrollIntoView({ index: nextIndex, behavior: 'auto' })
+      virtuosoRef.current?.scrollIntoView({
+        index: nextIndex,
+        behavior: 'auto',
+      })
     scheduleOpen(nextItem)
     onPrefetch?.(nextItem)
     logKeyboardNavigationTrace(direction === 1 ? 'down' : 'up', items.length, performance.now() - startedAt)
-  }, [highlightedPathRef, items, onPrefetch, scheduleOpen, selectedNotePath, syncHighlightedPath, virtuosoRef])
+    },
+    [highlightedPathRef, items, onPrefetch, scheduleOpen, selectedNotePath, syncHighlightedPath, virtuosoRef],
+  )
 }
 
 function resolveEntryForActivation(
@@ -284,13 +187,7 @@ function handleNeighborhoodActivation(options: {
   cancelOpen: () => void
   onEnterNeighborhood?: (entry: VaultEntry) => void | Promise<void>
 }): boolean {
-  const {
-    event,
-    items,
-    highlightedPathRef,
-    cancelOpen,
-    onEnterNeighborhood,
-  } = options
+  const { event, items, highlightedPathRef, cancelOpen, onEnterNeighborhood } = options
 
   const highlightedItem = resolveEntryForActivation(items, highlightedPathRef)
   if (!highlightedItem) return false
@@ -326,12 +223,7 @@ function handleHighlightedOpen(options: {
   highlightedPathRef: React.RefObject<string | null>
   flushOpen: (entry?: VaultEntry) => void
 }): boolean {
-  const {
-    event,
-    items,
-    highlightedPathRef,
-    flushOpen,
-  } = options
+  const { event, items, highlightedPathRef, flushOpen } = options
 
   const highlightedItem = resolveEntryForActivation(items, highlightedPathRef)
   if (!highlightedItem) return false
@@ -341,16 +233,7 @@ function handleHighlightedOpen(options: {
   return true
 }
 
-function useProcessKeyDown({
-  enabled,
-  items,
-  highlightedPathRef,
-  moveHighlight,
-  flushOpen,
-  cancelOpen,
-  onEnterNeighborhood,
-  onToggleSearchShortcut,
-}: {
+function useProcessKeyDown(options: {
   enabled: boolean
   items: VaultEntry[]
   highlightedPathRef: React.RefObject<string | null>
@@ -360,23 +243,39 @@ function useProcessKeyDown({
   onEnterNeighborhood?: (entry: VaultEntry) => void | Promise<void>
   onToggleSearchShortcut?: () => void
 }) {
-  return useCallback((event: Pick<KeyboardEvent, 'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'preventDefault'>) => {
+  const { enabled, items, highlightedPathRef, moveHighlight, flushOpen, cancelOpen, onEnterNeighborhood, onToggleSearchShortcut } = options
+  return useCallback(
+    (event: Pick<KeyboardEvent, 'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'preventDefault'>) => {
     if (!enabled) return
 
     if (handleSearchShortcutEvent(event, onToggleSearchShortcut)) return
     if (items.length === 0) return
-    if (handleNeighborhoodShortcutEvent({
+      if (
+        handleNeighborhoodShortcutEvent({
       event,
       items,
       highlightedPathRef,
       cancelOpen,
       onEnterNeighborhood,
-    })) return
+        })
+      )
+        return
     if (shouldIgnoreListKeyboardEvent(event)) return
     if (handleArrowNavigation(event, moveHighlight)) return
 
     handleEnterShortcutEvent(event, items, highlightedPathRef, flushOpen)
-  }, [cancelOpen, enabled, flushOpen, highlightedPathRef, items, moveHighlight, onEnterNeighborhood, onToggleSearchShortcut])
+    },
+    [
+      cancelOpen,
+      enabled,
+      flushOpen,
+      highlightedPathRef,
+      items,
+      moveHighlight,
+      onEnterNeighborhood,
+      onToggleSearchShortcut,
+    ],
+  )
 }
 
 function useFocusHandlers({
@@ -442,14 +341,17 @@ function useGlobalKeyboardHandling({
   containerRef: React.RefObject<HTMLDivElement | null>
   processKeyDown: (event: KeyboardEvent) => void
 }) {
-  const shouldSkipGlobalKeyDown = useCallback((activeElement: Element | null) => {
+  const shouldSkipGlobalKeyDown = useCallback(
+    (activeElement: Element | null) => {
     if (isEditableElement(activeElement)) return true
     return Boolean(
-      activeElement !== containerRef.current
-      && containerRef.current?.contains(activeElement)
-      && isInteractiveElement(activeElement)
+        activeElement !== containerRef.current &&
+          containerRef.current?.contains(activeElement) &&
+          isInteractiveElement(activeElement),
+      )
+    },
+    [containerRef],
     )
-  }, [containerRef])
 
   useEffect(() => {
     if (!enabled) return
@@ -481,19 +383,18 @@ function useSearchToggleShortcut({
   }, [focusList, searchVisible, toggleSearch])
 }
 
-function useDirectKeyDownHandler(
-  processKeyDown: (event: React.KeyboardEvent) => void,
-) {
-  return useCallback((event: React.KeyboardEvent) => {
+function useDirectKeyDownHandler(processKeyDown: (event: React.KeyboardEvent) => void) {
+  return useCallback(
+    (event: React.KeyboardEvent) => {
     if (isNestedInteractiveTarget(event.target, event.currentTarget)) return
     processKeyDown(event)
-  }, [processKeyDown])
+    },
+    [processKeyDown],
+  )
 }
 
 function resolveStableHighlightedPath(items: VaultEntry[], highlightedPathState: string | null): string | null {
-  return getItemIndex(items).entryByPath.has(highlightedPathState ?? '')
-    ? highlightedPathState
-    : null
+  return getItemIndex(items).entryByPath.has(highlightedPathState ?? '') ? highlightedPathState : null
 }
 
 function handleSearchShortcutEvent(
@@ -513,13 +414,7 @@ function handleNeighborhoodShortcutEvent(options: {
   cancelOpen: () => void
   onEnterNeighborhood?: (entry: VaultEntry) => void | Promise<void>
 }): boolean {
-  const {
-    event,
-    items,
-    highlightedPathRef,
-    cancelOpen,
-    onEnterNeighborhood,
-  } = options
+  const { event, items, highlightedPathRef, cancelOpen, onEnterNeighborhood } = options
 
   if (!isNeighborhoodKey(event)) return false
   handleNeighborhoodActivation({
@@ -530,12 +425,6 @@ function handleNeighborhoodShortcutEvent(options: {
     onEnterNeighborhood,
   })
   return true
-}
-
-function shouldIgnoreListKeyboardEvent(
-  event: Pick<KeyboardEvent, 'metaKey' | 'ctrlKey' | 'altKey'>,
-): boolean {
-  return usesCommandModifier(event) || event.altKey
 }
 
 function handleEnterShortcutEvent(
@@ -569,34 +458,35 @@ function createGlobalKeyDownHandler(
   }
 }
 
-export function useNoteListKeyboard({
-  items,
-  selectedNotePath,
-  onOpen,
-  onEnterNeighborhood,
-  onPrefetch,
-  searchVisible = false,
-  toggleSearch,
-  enabled,
-}: NoteListKeyboardOptions) {
-  const virtuosoRef = useRef<VirtuosoHandle>(null)
+function useKeyboardFocus(options: NoteListKeyboardOptions, syncHighlightedPath: (path: string | null) => void) {
+  const { items, selectedNotePath, searchVisible = false, toggleSearch } = options
   const panelRef = useRef<HTMLDivElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const { itemsRef, selectedNotePathRef } = useKeyboardItemRefs(items, selectedNotePath)
-  const { highlightedPathRef, highlightedPathState, syncHighlightedPath } = useHighlightedPath()
   const syncToCurrentSelection = useSelectionSync(itemsRef, selectedNotePathRef, syncHighlightedPath)
+  const handlers = useFocusHandlers({ containerRef, syncToCurrentSelection, syncHighlightedPath })
+  const panelFocus = usePanelFocusState(panelRef)
+  const toggleSearchShortcut = useSearchToggleShortcut({ focusList: handlers.focusList, searchVisible, toggleSearch })
+  return { panelRef, containerRef, syncToCurrentSelection, handlers, panelFocus, toggleSearchShortcut }
+}
+
+function useSyncKeyboardSelection(
+  selectedNotePath: string | null,
+  cancelOpen: () => void,
+  { containerRef, syncToCurrentSelection }: ReturnType<typeof useKeyboardFocus>,
+): void {
+  useEffect(() => {
+    cancelOpen()
+    if (selectedNotePath && isListActive(containerRef.current)) syncToCurrentSelection()
+  }, [cancelOpen, containerRef, selectedNotePath, syncToCurrentSelection])
+}
+
+export function useNoteListKeyboard(options: NoteListKeyboardOptions) {
+  const { items, selectedNotePath, onOpen, onEnterNeighborhood, onPrefetch, enabled } = options
+  const virtuosoRef = useRef<VirtuosoHandle>(null)
+  const { highlightedPathRef, highlightedPathState, syncHighlightedPath } = useHighlightedPath()
+  const focus = useKeyboardFocus(options, syncHighlightedPath)
   const { cancelOpen, flushOpen, scheduleOpen } = useScheduledOpen(onOpen, enabled)
-  const { focusList, handleBlur, handleFocus } = useFocusHandlers({
-    containerRef,
-    syncToCurrentSelection,
-    syncHighlightedPath,
-  })
-  const { handlePanelBlurCapture, handlePanelFocusCapture, isPanelActive: isPanelActiveState } = usePanelFocusState(panelRef)
-  const handleToggleSearchShortcut = useSearchToggleShortcut({
-    focusList,
-    searchVisible,
-    toggleSearch,
-  })
   const moveHighlight = useMoveHighlight({
     items,
     selectedNotePath,
@@ -614,28 +504,21 @@ export function useNoteListKeyboard({
     flushOpen,
     cancelOpen,
     onEnterNeighborhood,
-    onToggleSearchShortcut: handleToggleSearchShortcut,
+    onToggleSearchShortcut: focus.toggleSearchShortcut,
   })
   const handleKeyDown = useDirectKeyDownHandler(processKeyDown)
+  const { panelRef, containerRef, handlers, panelFocus, toggleSearchShortcut } = focus
   useGlobalKeyboardHandling({ enabled, panelRef, containerRef, processKeyDown })
-  useEffect(() => {
-    cancelOpen()
-  }, [cancelOpen, selectedNotePath])
-
-  const highlightedPath = resolveStableHighlightedPath(items, highlightedPathState)
+  useSyncKeyboardSelection(selectedNotePath, cancelOpen, focus)
 
   return {
+    ...handlers,
+    ...panelFocus,
     containerRef,
-    focusList,
-    handlePanelBlurCapture,
-    handlePanelFocusCapture,
-    highlightedPath,
-    handleBlur,
+    highlightedPath: resolveStableHighlightedPath(items, highlightedPathState),
     handleKeyDown,
-    handleFocus,
-    isPanelActive: isPanelActiveState,
     panelRef,
-    toggleSearchShortcut: handleToggleSearchShortcut,
+    toggleSearchShortcut,
     virtuosoRef,
   }
 }

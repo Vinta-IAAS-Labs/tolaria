@@ -4,6 +4,7 @@ import {
   PositionPopover,
   useBlockNoteEditor,
   useComponentsContext,
+  useDictionary,
   useEditorState,
   useExtension,
   useExtensionState,
@@ -25,8 +26,12 @@ import type {
   StyleSchema,
 } from '@blocknote/core'
 import { FormattingToolbarExtension } from '@blocknote/core/extensions'
+import { useEditorComposing } from './useEditorComposing'
+import { CodeBlockLanguageControls } from './codeBlockLanguageControls'
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -43,20 +48,32 @@ import {
   Menu as MantineMenu,
 } from '@mantine/core'
 import {
-  Bold,
-  ChevronDown,
-  Code2,
-  Italic,
-  Strikethrough,
-  type LucideIcon,
-} from 'lucide-react'
+  ArrowSquareOut as ExternalLink,
+  CaretDown as ChevronDown,
+  Code as Code2,
+  Highlighter,
+  TextB as Bold,
+  TextItalic as Italic,
+  TextStrikethrough as Strikethrough,
+  type Icon as PhosphorIcon,
+} from '@phosphor-icons/react'
+import { MARKDOWN_HIGHLIGHT_STYLE } from '../utils/markdownHighlightMarkdown'
 import {
   filterTolariaFormattingToolbarItems,
   getTolariaBlockTypeSelectItems,
 } from './tolariaEditorFormattingConfig'
+import { translate, type AppLocale } from '../lib/i18n'
 import { useBlockNoteFormattingToolbarHoverGuard } from './blockNoteFormattingToolbarHoverGuard'
+import { openEditorAttachmentOrUrl } from './editorAttachmentActions'
+import { turnBlocksIntoType } from './richEditorBlockTypeCommands'
+import { withViewportSafeMiddleware } from './tolariaEditorFormattingFloating'
 
-type TolariaBasicTextStyle = 'bold' | 'italic' | 'strike' | 'code'
+type TolariaBasicTextStyle =
+  | 'bold'
+  | 'italic'
+  | 'strike'
+  | 'code'
+  | typeof MARKDOWN_HIGHLIGHT_STYLE
 
 const FORMATTER_CLOSE_GRACE_MS = 160
 
@@ -108,6 +125,10 @@ function useFormattingToolbarCloseGrace({
   const clearCloseGrace = useCallback(() => {
     clearToolbarCloseGrace(closeGraceTimeoutRef, setCloseGraceActive)
   }, [])
+  const dismissImmediately = useCallback(() => {
+    previousShowRef.current = false
+    clearCloseGrace()
+  }, [clearCloseGrace])
 
   useEffect(() => {
     const toolbarInteractionActive = show || toolbarHasFocus || toolbarHovered
@@ -127,7 +148,60 @@ function useFormattingToolbarCloseGrace({
     }
   }, [])
 
-  return { closeGraceActive, clearCloseGrace }
+  return { closeGraceActive, clearCloseGrace, dismissImmediately }
+}
+
+type FormattingToolbarStore = {
+  setState(open: boolean): void
+}
+
+type BlockTypeMenuState = {
+  opened: boolean
+  setOpened(opened: boolean): void
+}
+
+const BlockTypeMenuContext = createContext<BlockTypeMenuState | null>(null)
+
+function useBlockTypeMenuState(): BlockTypeMenuState {
+  const sharedState = useContext(BlockTypeMenuContext)
+  const [localOpened, setLocalOpened] = useState(false)
+  return sharedState ?? { opened: localOpened, setOpened: setLocalOpened }
+}
+
+function useCloseBlockTypeMenuOnEditorInteraction(
+  editor: BlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>,
+  opened: boolean,
+  closeMenu: () => void,
+) {
+  useEffect(() => {
+    if (!opened || !editor.domElement) return
+    const editorElement = editor.domElement
+    editorElement.addEventListener('pointerdown', closeMenu, true)
+    editorElement.addEventListener('keydown', closeMenu, true)
+    editorElement.addEventListener('beforeinput', closeMenu, true)
+    return () => {
+      editorElement.removeEventListener('pointerdown', closeMenu, true)
+      editorElement.removeEventListener('keydown', closeMenu, true)
+      editorElement.removeEventListener('beforeinput', closeMenu, true)
+    }
+  }, [closeMenu, editor, opened])
+}
+
+function useDeduplicatedFormattingToolbarStore(
+  store: FormattingToolbarStore,
+  show: boolean,
+) {
+  const openRef = useRef(show)
+
+  useEffect(() => {
+    openRef.current = show
+  }, [show])
+
+  return useCallback((open: boolean) => {
+    if (openRef.current === open) return
+    openRef.current = open
+    store.setState(open)
+  }, [store])
 }
 
 const TOLARIA_BASIC_TEXT_STYLE_TOOLTIPS = {
@@ -152,7 +226,7 @@ const TOLARIA_BASIC_TEXT_STYLE_TOOLTIPS = {
     secondaryTooltip: '`code`',
   },
 } satisfies Record<
-  TolariaBasicTextStyle,
+  Exclude<TolariaBasicTextStyle, typeof MARKDOWN_HIGHLIGHT_STYLE>,
   { label: string; mainTooltip: string; secondaryTooltip: string }
 >
 
@@ -161,11 +235,32 @@ const TOLARIA_BASIC_TEXT_STYLE_ICONS = {
   italic: Italic,
   strike: Strikethrough,
   code: Code2,
-} satisfies Record<TolariaBasicTextStyle, LucideIcon>
+  [MARKDOWN_HIGHLIGHT_STYLE]: Highlighter,
+} satisfies Record<TolariaBasicTextStyle, PhosphorIcon>
 
 type TolariaSelectedBlock = ReturnType<
   BlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>['getTextCursorPosition']
 >['block']
+
+type TolariaSelectedFileBlock = {
+  type: string
+  url: string
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isTolariaSelectedBlock(value: unknown): value is TolariaSelectedBlock {
+  return isRecord(value)
+    && typeof value.id === 'string'
+    && typeof value.type === 'string'
+    && isRecord(value.props)
+}
+
+function tolariaSelectedBlocks(value: unknown): TolariaSelectedBlock[] {
+  return Array.isArray(value) ? value.filter(isTolariaSelectedBlock) : []
+}
 
 const FORMATTING_TOOLBAR_FILE_BLOCK_TYPES = new Set([
   'audio',
@@ -200,10 +295,14 @@ function editorSupportsTextStyle(
   style: TolariaBasicTextStyle,
   editor: BlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>,
 ) {
+  const styleSchema = Reflect.get(editor.schema.styleSchema, style) as {
+    type?: string
+    propSchema?: unknown
+  } | undefined
   return (
     style in editor.schema.styleSchema &&
-    editor.schema.styleSchema[style].type === style &&
-    editor.schema.styleSchema[style].propSchema === 'boolean'
+    styleSchema?.type === style &&
+    styleSchema.propSchema === 'boolean'
   )
 }
 
@@ -211,16 +310,15 @@ function getSelectedBlocksSafely(
   editor: BlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>,
 ): TolariaSelectedBlock[] {
   try {
-    const selectionBlocks = editor.getSelection()?.blocks
-    if (selectionBlocks?.length) {
-      return selectionBlocks as TolariaSelectedBlock[]
-    }
+    const selectionBlocks = tolariaSelectedBlocks(editor.getSelection()?.blocks)
+    if (selectionBlocks.length) return selectionBlocks
   } catch {
     // BlockNote can briefly expose an invalid selection while inline actions remount blocks.
   }
 
   try {
-    return [editor.getTextCursorPosition().block as TolariaSelectedBlock]
+    const block = editor.getTextCursorPosition().block
+    return isTolariaSelectedBlock(block) ? [block] : []
   } catch {
     return []
   }
@@ -230,7 +328,8 @@ function getCursorBlockSafely(
   editor: BlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>,
 ): TolariaSelectedBlock | null {
   try {
-    return editor.getTextCursorPosition().block as TolariaSelectedBlock
+    const block = editor.getTextCursorPosition().block
+    return isTolariaSelectedBlock(block) ? block : null
   } catch {
     return null
   }
@@ -270,7 +369,7 @@ function isSelectedBlockTypeItem(
 
   return Object.entries(item.props || {}).every(
     ([propName, propValue]) =>
-      propValue === firstSelectedBlock.props[propName],
+      propValue === Reflect.get(firstSelectedBlock.props, propName),
   )
 }
 
@@ -301,12 +400,51 @@ function getTolariaBlockTypeSelectOptions(
 function getFormattingToolbarBridgeBlockId(
   editor: BlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>,
 ) {
-  const selectedBlock = getSelectedBlocksSafely(editor)[0]
+  const selectedBlock = getSelectedBlocksSafely(editor).at(0)
   if (!selectedBlock) return null
 
   return FORMATTING_TOOLBAR_FILE_BLOCK_TYPES.has(selectedBlock.type)
     ? selectedBlock.id
     : null
+}
+
+function getSelectedFileBlockState(
+  editor: BlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>,
+): TolariaSelectedFileBlock | null {
+  const selectedBlocks = getSelectedBlocksSafely(editor)
+  if (selectedBlocks.length !== 1) return null
+
+  const block = selectedBlocks.at(0)
+  if (!block) return null
+  if (!FORMATTING_TOOLBAR_FILE_BLOCK_TYPES.has(block.type)) return null
+
+  const url = (block.props as Record<string, unknown>).url
+  return typeof url === 'string' && url.trim().length > 0
+    ? { type: block.type, url }
+    : null
+}
+
+type FormattingToolbarDictionary = {
+  formatting_toolbar?: {
+    file_download?: {
+      tooltip?: Record<string, string>
+    }
+  }
+}
+
+function fileDownloadTooltips(dict: unknown): Record<string, string> {
+  const toolbar = (dict as FormattingToolbarDictionary).formatting_toolbar
+  if (!toolbar) return {}
+  const fileDownload = toolbar.file_download
+  if (!fileDownload) return {}
+  return fileDownload.tooltip ?? {}
+}
+
+function fileDownloadTooltip(dict: unknown, blockType: string): string {
+  const tooltips = fileDownloadTooltips(dict)
+  const specificTooltip = Reflect.get(tooltips, blockType)
+  if (typeof specificTooltip === 'string') return specificTooltip
+  return tooltips.file ?? 'Download file'
 }
 
 function getFormattingToolbarAnchorElement(
@@ -316,28 +454,20 @@ function getFormattingToolbarAnchorElement(
   return anchor instanceof Element && anchor.isConnected ? anchor : null
 }
 
-function updateSelectedBlocksToType(
-  editor: BlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>,
-  selectedBlocks: TolariaSelectedBlock[],
-  item: ReturnType<typeof getTolariaBlockTypeSelectItems>[number],
-) {
-  editor.focus()
-  editor.transact(() => {
-    for (const block of selectedBlocks) {
-      editor.updateBlock(block, {
-        type: item.type as never,
-        props: item.props as never,
-      })
-    }
-  })
+function useRequiredComponentsContext() {
+  const components = useComponentsContext()
+  if (!components) throw new Error('BlockNote components context is unavailable')
+  return components
 }
 
 function TolariaBasicTextStyleButton({
   basicTextStyle,
+  locale = 'en',
 }: {
   basicTextStyle: TolariaBasicTextStyle
+  locale?: AppLocale
 }) {
-  const Components = useComponentsContext()!
+  const Components = useRequiredComponentsContext()
   const editor = useBlockNoteEditor<
     BlockSchema,
     InlineContentSchema,
@@ -355,8 +485,8 @@ function TolariaBasicTextStyleButton({
 
   if (buttonState === undefined) return null
 
-  const Icon = TOLARIA_BASIC_TEXT_STYLE_ICONS[basicTextStyle]
-  const copy = TOLARIA_BASIC_TEXT_STYLE_TOOLTIPS[basicTextStyle]
+  const Icon = Reflect.get(TOLARIA_BASIC_TEXT_STYLE_ICONS, basicTextStyle) as PhosphorIcon
+  const copy = basicTextStyleCopy(basicTextStyle, locale)
 
   return (
     <Components.FormattingToolbar.Button
@@ -370,6 +500,25 @@ function TolariaBasicTextStyleButton({
       icon={<Icon />}
     />
   )
+}
+
+function basicTextStyleCopy(
+  basicTextStyle: TolariaBasicTextStyle,
+  locale: AppLocale,
+) {
+  if (basicTextStyle === MARKDOWN_HIGHLIGHT_STYLE) {
+    return {
+      label: translate(locale, 'editor.formatting.highlight'),
+      mainTooltip: translate(locale, 'editor.formatting.highlightTooltip'),
+      secondaryTooltip: '==highlight==',
+    }
+  }
+
+  return Reflect.get(TOLARIA_BASIC_TEXT_STYLE_TOOLTIPS, basicTextStyle) as {
+    label: string
+    mainTooltip: string
+    secondaryTooltip: string
+  }
 }
 
 function TolariaBlockTypeSelect() {
@@ -394,11 +543,34 @@ function TolariaBlockTypeSelect() {
   const selectedItem = selectItems.find(
     (item): item is TolariaBlockTypeSelectOption => item.isSelected,
   )
+  const menuState = useBlockTypeMenuState()
+  const selectedBlockIdsRef = useRef<string[]>([])
+  const captureSelectedBlockIds = useCallback(() => {
+    selectedBlockIdsRef.current = selectedBlocks.map((block) => block.id)
+  }, [selectedBlocks])
+  const handleMenuChange = useCallback((opened: boolean) => {
+    if (opened) captureSelectedBlockIds()
+    menuState.setOpened(opened)
+  }, [captureSelectedBlockIds, menuState])
+  const handleBlockTypeChange = useCallback((item: TolariaBlockTypeSelectOption) => {
+    const blockIds = selectedBlockIdsRef.current.length
+      ? selectedBlockIdsRef.current
+      : selectedBlocks.map((block) => block.id)
+    turnBlocksIntoType({
+      blockIds,
+      editor,
+      source: 'block_menu',
+      target: item,
+    })
+    menuState.setOpened(false)
+  }, [editor, menuState, selectedBlocks])
 
   if (!selectedItem || !editor.isEditable) return null
 
   return (
     <MantineMenu
+      opened={menuState.opened}
+      onChange={handleMenuChange}
       withinPortal={false}
       transitionProps={{ exitDuration: 0 }}
       middlewares={{ flip: true, shift: true, inline: false, size: true }}
@@ -406,6 +578,7 @@ function TolariaBlockTypeSelect() {
       <MantineMenu.Target>
         <MantineButton
           onMouseDown={(event) => {
+            captureSelectedBlockIds()
             event.preventDefault()
             event.currentTarget.focus()
           }}
@@ -422,7 +595,7 @@ function TolariaBlockTypeSelect() {
           <MantineMenu.Item
             key={item.name}
             onClick={() => {
-              updateSelectedBlocksToType(editor, selectedBlocks, item)
+              handleBlockTypeChange(item)
             }}
             leftSection={item.iconElement}
             rightSection={item.isSelected
@@ -437,7 +610,46 @@ function TolariaBlockTypeSelect() {
   )
 }
 
-function replaceToolbarControls(items: ReactElement[]) {
+function TolariaFileDownloadButton({ vaultPath }: { vaultPath?: string }) {
+  const Components = useRequiredComponentsContext()
+  const dict = useDictionary()
+  const editor = useBlockNoteEditor<
+    BlockSchema,
+    InlineContentSchema,
+    StyleSchema
+  >()
+  const selectedFileBlock = useEditorState({
+    editor,
+    selector: ({ editor }) => getSelectedFileBlockState(editor),
+  })
+  const handleOpen = useCallback(() => {
+    if (!selectedFileBlock) return
+
+    editor.focus()
+    openEditorAttachmentOrUrl({
+      url: selectedFileBlock.url,
+      vaultPath,
+      source: 'file',
+    })
+  }, [editor, selectedFileBlock, vaultPath])
+
+  if (!selectedFileBlock || !editor.isEditable) return null
+
+  const label = fileDownloadTooltip(dict, selectedFileBlock.type)
+  return (
+    <Components.FormattingToolbar.Button
+      className="bn-button"
+      data-test="fileDownload"
+      onClick={handleOpen}
+      isSelected={false}
+      label={label}
+      mainTooltip={label}
+      icon={<ExternalLink />}
+    />
+  )
+}
+
+function replaceToolbarControls(items: ReactElement[], vaultPath?: string) {
   return items.flatMap((item) => {
     switch (String(item.key)) {
       case 'blockTypeSelect':
@@ -448,13 +660,15 @@ function replaceToolbarControls(items: ReactElement[]) {
         return [<TolariaBasicTextStyleButton basicTextStyle="italic" key={item.key} />]
       case 'strikeStyleButton':
         return [<TolariaBasicTextStyleButton basicTextStyle="strike" key={item.key} />]
+      case 'fileDownloadButton':
+        return [<TolariaFileDownloadButton key={item.key} vaultPath={vaultPath} />]
       default:
         return [item]
     }
   })
 }
 
-function insertInlineCodeButton(items: ReactElement[]) {
+function insertExtraTextStyleButtons(items: ReactElement[], locale: AppLocale) {
   const strikeButtonIndex = items.findIndex(
     (item) => String(item.key) === 'strikeStyleButton',
   )
@@ -463,69 +677,147 @@ function insertInlineCodeButton(items: ReactElement[]) {
   return [
     ...items.slice(0, strikeButtonIndex + 1),
     <TolariaBasicTextStyleButton basicTextStyle="code" key="codeStyleButton" />,
+    <TolariaBasicTextStyleButton
+      basicTextStyle={MARKDOWN_HIGHLIGHT_STYLE}
+      key="highlightStyleButton"
+      locale={locale}
+    />,
     ...items.slice(strikeButtonIndex + 1),
   ]
 }
 
-function getTolariaFormattingToolbarItems() {
-  return insertInlineCodeButton(
+function getTolariaFormattingToolbarItems(vaultPath: string | undefined, locale: AppLocale) {
+  return insertExtraTextStyleButtons(
     replaceToolbarControls(
       filterTolariaFormattingToolbarItems(
         getFormattingToolbarItems(),
       ),
+      vaultPath,
     ),
+    locale,
   )
 }
 
-export function TolariaFormattingToolbar() {
-  return <FormattingToolbar>{getTolariaFormattingToolbarItems()}</FormattingToolbar>
+export function TolariaFormattingToolbar({
+  locale = 'en',
+  vaultPath,
+}: {
+  locale?: AppLocale
+  vaultPath?: string
+} = {}) {
+  return <FormattingToolbar>{getTolariaFormattingToolbarItems(vaultPath, locale)}</FormattingToolbar>
 }
 
-export function TolariaFormattingToolbarController(props: {
+type TolariaFormattingToolbarControllerProps = {
   formattingToolbar?: FC<FormattingToolbarProps>;
   floatingUIOptions?: FloatingUIOptions;
+}
+
+function useFormattingToolbarInteractionState({
+  editor,
+  formattingToolbarStore,
+  isComposing,
+  show,
+}: {
+  editor: BlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>
+  formattingToolbarStore: FormattingToolbarStore
+  isComposing: boolean
+  show: boolean
 }) {
-  const editor = useBlockNoteEditor<
-    BlockSchema,
-    InlineContentSchema,
-    StyleSchema
-  >()
-  const formattingToolbar = useExtension(FormattingToolbarExtension, {
-    editor,
-  })
-  const show = useExtensionState(FormattingToolbarExtension, {
-    editor,
-  })
   const [toolbarHasFocus, setToolbarHasFocus] = useState(false)
   const [toolbarHovered, setToolbarHovered] = useState(false)
-  const { closeGraceActive, clearCloseGrace } = useFormattingToolbarCloseGrace({
+  const [blockTypeMenuOpened, setBlockTypeMenuOpened] = useState(false)
+  const blockTypeMenuState = useMemo<BlockTypeMenuState>(() => ({
+    opened: blockTypeMenuOpened,
+    setOpened: setBlockTypeMenuOpened,
+  }), [blockTypeMenuOpened])
+  const { closeGraceActive, clearCloseGrace, dismissImmediately } = useFormattingToolbarCloseGrace({
     show,
     toolbarHasFocus,
     toolbarHovered,
   })
+  const setFormattingToolbarOpen = useDeduplicatedFormattingToolbarStore(
+    formattingToolbarStore,
+    show,
+  )
+  const closeBlockTypeMenuFromEditor = useCallback(() => {
+    setBlockTypeMenuOpened(false)
+    setToolbarHasFocus(false)
+    setToolbarHovered(false)
+    dismissImmediately()
+    setFormattingToolbarOpen(false)
+  }, [dismissImmediately, setFormattingToolbarOpen])
+  useCloseBlockTypeMenuOnEditorInteraction(editor, blockTypeMenuOpened, closeBlockTypeMenuFromEditor)
 
-  const isOpen = show || toolbarHasFocus || toolbarHovered || closeGraceActive
-  const hasFloatingToolbarAnchor = getFormattingToolbarAnchorElement(editor) !== null
-  const shouldRenderFloatingToolbar = isOpen && hasFloatingToolbarAnchor
-  const currentBridgeBlockId = useEditorState({
-    editor,
-    selector: ({ editor }) => getFormattingToolbarBridgeBlockId(editor),
-  })
+  return {
+    blockTypeMenuState,
+    clearCloseGrace,
+    isOpen: !isComposing
+      && (show || toolbarHasFocus || toolbarHovered || blockTypeMenuOpened || closeGraceActive),
+    setBlockTypeMenuOpened,
+    setFormattingToolbarOpen,
+    setToolbarHasFocus,
+    setToolbarHovered,
+  }
+}
 
-  useBlockNoteFormattingToolbarHoverGuard({
-    editor,
-    container:
-      editor.domElement?.closest('.editor__blocknote-container') ??
-      editor.domElement ??
-      null,
-    selectedFileBlockId: currentBridgeBlockId,
-    isOpen,
-  })
+type FormattingToolbarSurfaceProps = {
+  Component?: FC<FormattingToolbarProps>
+  blockTypeMenuState: BlockTypeMenuState
+  floatingUIOptions: FloatingUIOptions
+  position: { from: number; to: number } | undefined
+  setBlockTypeMenuOpened: Dispatch<SetStateAction<boolean>>
+  setFormattingToolbarOpen: (open: boolean) => void
+  setToolbarHasFocus: Dispatch<SetStateAction<boolean>>
+  setToolbarHovered: Dispatch<SetStateAction<boolean>>
+  shouldRender: boolean
+}
 
-  const position = useEditorState({
+function FormattingToolbarSurface(props: FormattingToolbarSurfaceProps) {
+  const {
+    Component,
+    blockTypeMenuState,
+    floatingUIOptions,
+    position,
+    setBlockTypeMenuOpened,
+    setFormattingToolbarOpen,
+    setToolbarHasFocus,
+    setToolbarHovered,
+    shouldRender,
+  } = props
+  return (
+    <PositionPopover position={position} {...floatingUIOptions}>
+      {shouldRender && (
+        <div
+          onPointerEnter={() => setToolbarHovered(true)}
+          onPointerLeave={(event) => {
+            if (!isFocusStillWithinToolbar(event.currentTarget, event.relatedTarget)) setToolbarHovered(false)
+          }}
+          onFocusCapture={() => setToolbarHasFocus(true)}
+          onBlurCapture={(event) => {
+            if (isFocusStillWithinToolbar(event.currentTarget, event.relatedTarget)) return
+            setToolbarHasFocus(false)
+            setBlockTypeMenuOpened(false)
+            setFormattingToolbarOpen(false)
+          }}
+        >
+          <BlockTypeMenuContext.Provider value={blockTypeMenuState}>
+            {Component ? <Component /> : <TolariaFormattingToolbar />}
+          </BlockTypeMenuContext.Provider>
+        </div>
+      )}
+    </PositionPopover>
+  )
+}
+
+function useFormattingToolbarPosition(
+  editor: BlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>,
+  shouldRender: boolean,
+) {
+  return useEditorState({
     editor,
     selector: ({ editor }) => (
-      shouldRenderFloatingToolbar
+      shouldRender
         ? {
             from: editor.prosemirrorState.selection.from,
             to: editor.prosemirrorState.selection.to,
@@ -533,8 +825,12 @@ export function TolariaFormattingToolbarController(props: {
         : undefined
     ),
   })
+}
 
-  const placement = useEditorState({
+function useFormattingToolbarPlacement(
+  editor: BlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>,
+) {
+  return useEditorState({
     editor,
     selector: ({ editor }) => {
       const block = getCursorBlockSafely(editor)
@@ -549,6 +845,59 @@ export function TolariaFormattingToolbarController(props: {
       return textAlignmentToPlacement(block.props.textAlignment)
     },
   })
+}
+
+function useFormattingToolbarBridgeHoverGuard(
+  editor: BlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>,
+  isOpen: boolean,
+) {
+  const bridgeBlockId = useEditorState({
+    editor,
+    selector: ({ editor }) => getFormattingToolbarBridgeBlockId(editor),
+  })
+
+  useBlockNoteFormattingToolbarHoverGuard({
+    editor,
+    container:
+      editor.domElement?.closest('.editor__blocknote-container') ??
+      editor.domElement ??
+      null,
+    selectedFileBlockId: bridgeBlockId,
+    isOpen,
+  })
+}
+
+function useFormattingToolbarExtensionState(
+  editor: BlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>,
+) {
+  const formattingToolbar = useExtension(FormattingToolbarExtension, { editor })
+  const show = useExtensionState(FormattingToolbarExtension, { editor })
+  return { formattingToolbar, show }
+}
+
+export function TolariaFormattingToolbarController(props: TolariaFormattingToolbarControllerProps) {
+  const editor = useBlockNoteEditor<BlockSchema, InlineContentSchema, StyleSchema>()
+  const { formattingToolbar, show } = useFormattingToolbarExtensionState(editor)
+  const isComposing = useEditorComposing(editor)
+  const {
+    blockTypeMenuState,
+    clearCloseGrace,
+    isOpen,
+    setBlockTypeMenuOpened,
+    setFormattingToolbarOpen,
+    setToolbarHasFocus,
+    setToolbarHovered,
+  } = useFormattingToolbarInteractionState({
+    editor,
+    formattingToolbarStore: formattingToolbar.store,
+    isComposing,
+    show,
+  })
+  const shouldRenderFloatingToolbar = isOpen && getFormattingToolbarAnchorElement(editor) !== null
+  useFormattingToolbarBridgeHoverGuard(editor, isOpen)
+
+  const position = useFormattingToolbarPosition(editor, shouldRenderFloatingToolbar)
+  const placement = useFormattingToolbarPlacement(editor)
 
   const floatingUIOptions = useMemo<FloatingUIOptions>(
     () => ({
@@ -556,10 +905,11 @@ export function TolariaFormattingToolbarController(props: {
       useFloatingOptions: {
         open: shouldRenderFloatingToolbar,
         onOpenChange: (open, _event, reason) => {
-          formattingToolbar.store.setState(open)
+          setFormattingToolbarOpen(open)
           if (!open) {
             setToolbarHasFocus(false)
             setToolbarHovered(false)
+            setBlockTypeMenuOpened(false)
             clearCloseGrace()
           }
           if (reason === 'escape-key') {
@@ -567,7 +917,7 @@ export function TolariaFormattingToolbarController(props: {
           }
         },
         placement,
-        ...props.floatingUIOptions?.useFloatingOptions,
+        ...withViewportSafeMiddleware(props.floatingUIOptions?.useFloatingOptions),
       },
       elementProps: {
         style: {
@@ -579,44 +929,30 @@ export function TolariaFormattingToolbarController(props: {
     [
       clearCloseGrace,
       editor,
-      formattingToolbar.store,
       placement,
       props.floatingUIOptions,
+      setBlockTypeMenuOpened,
+      setFormattingToolbarOpen,
+      setToolbarHasFocus,
+      setToolbarHovered,
       shouldRenderFloatingToolbar,
     ],
   )
 
-  const Component = props.formattingToolbar || TolariaFormattingToolbar
-
   return (
-    <PositionPopover position={position} {...floatingUIOptions}>
-      {shouldRenderFloatingToolbar && (
-        <div
-          onPointerEnter={() => {
-            setToolbarHovered(true)
-          }}
-          onPointerLeave={(event) => {
-            if (isFocusStillWithinToolbar(event.currentTarget, event.relatedTarget)) {
-              return
-            }
-
-            setToolbarHovered(false)
-          }}
-          onFocusCapture={() => {
-            setToolbarHasFocus(true)
-          }}
-          onBlurCapture={(event) => {
-            if (isFocusStillWithinToolbar(event.currentTarget, event.relatedTarget)) {
-              return
-            }
-
-            setToolbarHasFocus(false)
-            formattingToolbar.store.setState(false)
-          }}
-        >
-          <Component />
-        </div>
-      )}
-    </PositionPopover>
+    <>
+      <CodeBlockLanguageControls editor={editor} />
+      <FormattingToolbarSurface
+        Component={props.formattingToolbar}
+        blockTypeMenuState={blockTypeMenuState}
+        floatingUIOptions={floatingUIOptions}
+        position={position}
+        setBlockTypeMenuOpened={setBlockTypeMenuOpened}
+        setFormattingToolbarOpen={setFormattingToolbarOpen}
+        setToolbarHasFocus={setToolbarHasFocus}
+        setToolbarHovered={setToolbarHovered}
+        shouldRender={shouldRenderFloatingToolbar}
+      />
+    </>
   )
 }

@@ -1,7 +1,10 @@
-import { render, screen, fireEvent } from '@testing-library/react'
+import { render, screen, fireEvent, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { NoteItem } from './NoteItem'
+import { AppPreferencesProvider } from '../hooks/useAppPreferences'
+import { translate } from '../lib/i18n'
 import { makeEntry } from '../test-utils/noteListTestUtils'
+import type { WorkspaceIdentity } from '../types'
 
 vi.mock('../utils/url', async () => {
   const actual = await vi.importActual('../utils/url') as typeof import('../utils/url')
@@ -13,6 +16,12 @@ const { openExternalUrl } = await import('../utils/url') as typeof import('../ut
 }
 
 const NOW_SECONDS = 1_744_286_400
+
+type WorkspaceFixture = Pick<WorkspaceIdentity, 'id' | 'label' | 'shortLabel' | 'color' | 'defaultForNewNotes'>
+
+function makeWorkspace(fixture: WorkspaceFixture): WorkspaceIdentity {
+  return { ...fixture, alias: fixture.id, path: `/${fixture.id}`, icon: null, mounted: true, available: true }
+}
 
 describe('NoteItem', () => {
   beforeEach(() => {
@@ -58,6 +67,57 @@ describe('NoteItem', () => {
     expect(screen.getByTestId('type-icon')).toHaveAttribute('data-file-preview-kind', 'image')
   })
 
+  it('renders PDF files as clickable rows with a PDF file indicator', () => {
+    const pdfEntry = makeEntry({
+      path: '/vault/reports/brief.pdf',
+      filename: 'brief.pdf',
+      title: 'brief.pdf',
+      fileKind: 'binary',
+    })
+    const onClickNote = vi.fn()
+
+    render(<NoteItem entry={pdfEntry} isSelected={false} typeEntryMap={{}} onClickNote={onClickNote} />)
+
+    const item = screen.getByTestId('pdf-file-item')
+    expect(item.className).not.toContain('opacity-50')
+    expect(item).toHaveAttribute('title', 'Open PDF preview')
+
+    fireEvent.click(item)
+    expect(onClickNote).toHaveBeenCalledWith(pdfEntry, expect.any(Object))
+    expect(screen.getByTestId('type-icon')).toHaveAttribute('data-file-preview-kind', 'pdf')
+  })
+
+  it('renders audio and video files as clickable media preview rows', () => {
+    const audioEntry = makeEntry({
+      path: '/vault/attachments/interview.mp3',
+      filename: 'interview.mp3',
+      title: 'interview.mp3',
+      fileKind: 'binary',
+    })
+    const videoEntry = makeEntry({
+      path: '/vault/attachments/demo.mp4',
+      filename: 'demo.mp4',
+      title: 'demo.mp4',
+      fileKind: 'binary',
+    })
+    const onClickNote = vi.fn()
+
+    render(
+      <>
+        <NoteItem entry={audioEntry} isSelected={false} typeEntryMap={{}} onClickNote={onClickNote} />
+        <NoteItem entry={videoEntry} isSelected={false} typeEntryMap={{}} onClickNote={onClickNote} />
+      </>,
+    )
+
+    expect(screen.getByTestId('audio-file-item')).toHaveAttribute('title', 'Open audio preview')
+    expect(screen.getByTestId('video-file-item')).toHaveAttribute('title', 'Open video preview')
+
+    fireEvent.click(screen.getByTestId('audio-file-item'))
+    fireEvent.click(screen.getByTestId('video-file-item'))
+    expect(onClickNote).toHaveBeenCalledWith(audioEntry, expect.any(Object))
+    expect(onClickNote).toHaveBeenCalledWith(videoEntry, expect.any(Object))
+  })
+
   it('renders text files as clickable rows', () => {
     const textEntry = makeEntry({
       path: '/vault/config.yml',
@@ -69,9 +129,57 @@ describe('NoteItem', () => {
 
     render(<NoteItem entry={textEntry} isSelected={false} typeEntryMap={{}} onClickNote={onClickNote} />)
 
-    const item = screen.getByText('config.yml').closest('div')!
-    fireEvent.click(item)
+    fireEvent.click(screen.getByText('config.yml'))
     expect(onClickNote).toHaveBeenCalled()
+  })
+
+  it('writes the note path into drag data for folder retargeting', () => {
+    const entry = makeEntry({
+      path: '/vault/projects/alpha.md',
+      filename: 'alpha.md',
+      title: 'Alpha',
+    })
+    const dataTransfer = {
+      effectAllowed: 'none',
+      setData: vi.fn(),
+    }
+
+    render(<NoteItem entry={entry} isSelected={false} typeEntryMap={{}} onClickNote={vi.fn()} />)
+
+    const item = screen.getByRole('option')
+    expect(item).toHaveAttribute('draggable', 'true')
+    fireEvent.dragStart(item, { dataTransfer })
+
+    expect(dataTransfer.effectAllowed).toBe('move')
+    expect(dataTransfer.setData).toHaveBeenCalledWith('application/x-tolaria-note-path', entry.path)
+    expect(dataTransfer.setData).toHaveBeenCalledWith('text/plain', entry.path)
+  })
+
+  it('uses CSS named colors from the Type document for note type indicators', () => {
+    const ideaType = makeEntry({
+      path: '/vault/type/idea.md',
+      filename: 'idea.md',
+      title: 'Idea',
+      isA: 'Type',
+      color: '#00ffff',
+    })
+    const ideaEntry = makeEntry({
+      path: '/vault/ideas/native-cyan-idea.md',
+      filename: 'native-cyan-idea.md',
+      title: 'Native Cyan Idea',
+      isA: 'Idea',
+    })
+
+    render(
+      <NoteItem
+        entry={ideaEntry}
+        isSelected={false}
+        typeEntryMap={{ Idea: ideaType }}
+        onClickNote={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByTestId('type-icon')).toHaveStyle({ color: 'var(--accent-teal)' })
   })
 
   it('shows the title with filename metadata when a change status is present', () => {
@@ -146,6 +254,24 @@ describe('NoteItem', () => {
     expect(screen.getByTestId('note-content-stack').className).toContain('space-y-2')
   })
 
+  it('gives tags their own chip treatment and keeps the status hue on the dot', () => {
+    const entry = makeEntry({ status: 'Active', properties: { Tags: ['Editorial'] } })
+    render(
+      <NoteItem
+        entry={entry}
+        isSelected={false}
+        typeEntryMap={{}}
+        displayPropsOverride={['Tags', 'Status']}
+        onClickNote={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByTestId('property-chip-tags-0')).toHaveAttribute('data-property-chip-tone', 'tag')
+    const status = screen.getByTestId('property-chip-status-0')
+    expect(status.style.color).toBe('')
+    expect(within(status).getByTestId('status-chip-dot').style.backgroundColor).toBe('var(--accent-green-text)')
+  })
+
   it('shows created date on the right side of the date row when available', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date(NOW_SECONDS * 1000))
@@ -159,8 +285,66 @@ describe('NoteItem', () => {
 
     const dateRow = screen.getByTestId('note-date-row')
     expect(dateRow.className).toContain('grid')
-    expect(dateRow).toHaveTextContent('2d ago')
-    expect(dateRow).toHaveTextContent('Created 5d ago')
+    expect(dateRow).toHaveTextContent('Apr 8, 2025')
+    expect(dateRow).toHaveTextContent('Created Apr 5, 2025')
+  })
+
+  it('labels the created date in the app language', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(NOW_SECONDS * 1000))
+    const entry = makeEntry({
+      title: 'Dated note',
+      createdAt: NOW_SECONDS - 86400 * 5,
+      modifiedAt: NOW_SECONDS - 86400 * 2,
+    })
+
+    render(
+      <AppPreferencesProvider appLocale="it-IT">
+        <NoteItem entry={entry} isSelected={false} typeEntryMap={{}} onClickNote={vi.fn()} />
+      </AppPreferencesProvider>,
+    )
+
+    const dateRow = screen.getByTestId('note-date-row')
+    expect(dateRow).toHaveTextContent(translate('it-IT', 'noteList.createdDate', { date: '5 apr 2025' }))
+    expect(dateRow).not.toHaveTextContent('Created')
+  })
+
+  it('shows the workspace badge after the creation date as an outlined badge', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(NOW_SECONDS * 1000))
+    const personalWorkspace = makeWorkspace({ id: 'personal', label: 'Personal', shortLabel: 'PE', color: 'blue', defaultForNewNotes: true })
+    const launchWorkspace = makeWorkspace({ id: 'launch', label: 'Launch', shortLabel: 'LA', color: 'red', defaultForNewNotes: false })
+    const entry = makeEntry({
+      title: 'Campaigns',
+      createdAt: NOW_SECONDS - 600,
+      modifiedAt: NOW_SECONDS - 600,
+      workspace: launchWorkspace,
+    })
+    const otherEntry = makeEntry({
+      path: '/personal/other.md',
+      filename: 'other.md',
+      title: 'Other',
+      workspace: personalWorkspace,
+    })
+
+    render(
+      <NoteItem
+        entry={entry}
+        isSelected={false}
+        typeEntryMap={{}}
+        allEntries={[entry, otherEntry]}
+        onClickNote={vi.fn()}
+      />,
+    )
+
+    const dateRow = screen.getByTestId('note-date-row')
+    const badge = within(dateRow).getByTestId('workspace-badge')
+    expect(screen.getByTestId('note-title-row')).not.toContainElement(badge)
+    expect(dateRow).toHaveTextContent('Created Apr 10, 2025')
+    expect(badge).toHaveTextContent('LA')
+    expect(badge).toHaveClass('-mr-1.5', 'border', 'bg-transparent', 'opacity-75')
+    expect(badge.getAttribute('style')).toContain('border-color: var(--accent-red)')
+    expect(badge.getAttribute('style')).toContain('color: var(--accent-red)')
   })
 
   it('leaves the right side empty when no creation date exists', () => {
@@ -174,23 +358,23 @@ describe('NoteItem', () => {
 
     render(<NoteItem entry={entry} isSelected={false} typeEntryMap={{}} onClickNote={vi.fn()} />)
 
-    expect(screen.getByTestId('note-date-row')).toHaveTextContent('1h ago')
+    expect(screen.getByTestId('note-date-row')).toHaveTextContent('Apr 10, 2025')
     expect(screen.queryByText(/Created /)).not.toBeInTheDocument()
   })
 
   it('colors relationship chips by target type and opens the related note on Cmd+click only', () => {
-    const linkedProject = makeEntry({
-      path: '/vault/project/build-app.md',
+    const linkedIdea = makeEntry({
+      path: '/vault/ideas/build-app.md',
       filename: 'build-app.md',
       title: 'Build App',
-      isA: 'Project',
+      isA: 'Idea',
     })
-    const projectType = makeEntry({
-      path: '/vault/type/project.md',
-      filename: 'project.md',
-      title: 'Project',
+    const ideaType = makeEntry({
+      path: '/vault/type/idea.md',
+      filename: 'idea.md',
+      title: 'Idea',
       isA: 'Type',
-      color: 'red',
+      color: '#00ffff',
       icon: 'wrench',
     })
     const sourceEntry = makeEntry({
@@ -198,7 +382,7 @@ describe('NoteItem', () => {
       filename: 'source.md',
       title: 'Source',
       isA: 'Note',
-      relationships: { 'Belongs to': ['[[project/build-app]]'] },
+      relationships: { 'Belongs to': ['[[ideas/build-app]]'] },
     })
     const onClickNote = vi.fn()
 
@@ -206,23 +390,26 @@ describe('NoteItem', () => {
       <NoteItem
         entry={sourceEntry}
         isSelected={false}
-        typeEntryMap={{ Project: projectType }}
-        allEntries={[sourceEntry, linkedProject, projectType]}
+        typeEntryMap={{ Idea: ideaType }}
+        allEntries={[sourceEntry, linkedIdea, ideaType]}
         displayPropsOverride={['Belongs to']}
         onClickNote={onClickNote}
       />,
     )
 
     const chip = screen.getByTestId('property-chip-belongs-to-0')
+    const row = chip.closest('[data-note-path]')
     expect(chip).toHaveTextContent('Build App')
     expect(chip.className).toContain('cursor-pointer')
-    expect(chip).toHaveStyle({ color: 'var(--accent-red)', backgroundColor: 'var(--accent-red-light)' })
+    expect(chip).toHaveStyle({ color: 'var(--accent-teal-text)', backgroundColor: 'var(--accent-teal-light)' })
+    expect(row?.tagName).toBe('DIV')
+    expect(row).toHaveAttribute('role', 'option')
 
     fireEvent.click(chip)
     expect(onClickNote).not.toHaveBeenCalled()
 
     fireEvent.click(chip, { metaKey: true })
-    expect(onClickNote).toHaveBeenCalledWith(linkedProject, expect.objectContaining({ metaKey: true }))
+    expect(onClickNote).toHaveBeenCalledWith(linkedIdea, expect.objectContaining({ metaKey: true }))
   })
 
   it('falls back to the built-in type icon for relationship chips when the Type has no custom icon', () => {
@@ -261,7 +448,7 @@ describe('NoteItem', () => {
 
     const chip = screen.getByTestId('property-chip-topics-0')
     expect(chip).toHaveTextContent('AI')
-    expect(chip).toHaveStyle({ color: 'var(--accent-green)', backgroundColor: 'var(--accent-green-light)' })
+    expect(chip).toHaveStyle({ color: 'var(--accent-green-text)', backgroundColor: 'var(--accent-green-light)' })
     expect(chip.querySelector('svg')).not.toBeNull()
   })
 
@@ -352,7 +539,7 @@ describe('NoteItem', () => {
     const chip = screen.getByTestId('property-chip-url-0')
     expect(chip).toHaveTextContent('example.com')
     expect(chip.className).toContain('cursor-pointer')
-    expect(chip).toHaveStyle({ color: 'var(--accent-blue)', backgroundColor: 'var(--accent-blue-light)' })
+    expect(chip).toHaveStyle({ color: 'var(--accent-blue-text)', backgroundColor: 'var(--accent-blue-light)' })
 
     fireEvent.click(chip)
     expect(openExternalUrl).not.toHaveBeenCalled()

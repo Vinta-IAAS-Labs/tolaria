@@ -1,9 +1,4 @@
-import {
-  AI_AGENT_DEFINITIONS,
-  isAiAgentInstalled,
-  type AiAgentId,
-  type AiAgentsStatus,
-} from '../../lib/aiAgents'
+import { AI_AGENT_DEFINITIONS, isAiAgentInstalled, type AiAgentId, type AiAgentsStatus } from '../../lib/aiAgents'
 import {
   isVaultAiGuidanceStatusChecking,
   vaultAiGuidanceNeedsRestore,
@@ -11,7 +6,22 @@ import {
 } from '../../lib/vaultAiGuidance'
 import type { CommandAction } from './types'
 
+const AI_AGENT_KEYWORDS = Array.from(
+  new Set(
+  AI_AGENT_DEFINITIONS.flatMap((definition) => [
+    definition.id,
+    definition.shortLabel.toLowerCase(),
+    definition.label.toLowerCase(),
+  ]),
+  ),
+)
+
+function aiAgentKeywords(...keywords: string[]): string[] {
+  return [...keywords, ...AI_AGENT_KEYWORDS]
+}
+
 interface AiAgentCommandsConfig {
+  aiFeaturesEnabled?: boolean
   aiAgentsStatus?: AiAgentsStatus
   vaultAiGuidanceStatus?: VaultAiGuidanceStatus
   selectedAiAgent?: AiAgentId
@@ -29,14 +39,13 @@ function explicitSwitchCommands({
 }: Pick<AiAgentCommandsConfig, 'aiAgentsStatus' | 'selectedAiAgent' | 'onSetDefaultAiAgent'>): CommandAction[] {
   if (!aiAgentsStatus || !selectedAiAgent || !onSetDefaultAiAgent) return []
 
-  return AI_AGENT_DEFINITIONS
-    .filter((definition) => definition.id !== selectedAiAgent)
+  return AI_AGENT_DEFINITIONS.filter((definition) => definition.id !== selectedAiAgent)
     .filter((definition) => isAiAgentInstalled(aiAgentsStatus, definition.id))
     .map((definition) => ({
       id: `switch-ai-agent-${definition.id}`,
       label: `Switch AI Agent to ${definition.label}`,
       group: 'Settings' as const,
-      keywords: ['ai', 'agent', 'default', 'switch', 'claude', 'codex', definition.shortLabel.toLowerCase()],
+      keywords: aiAgentKeywords('ai', 'agent', 'default', 'switch'),
       enabled: true,
       execute: () => onSetDefaultAiAgent(definition.id),
     }))
@@ -55,38 +64,44 @@ function restoreGuidanceCommands({
       id: 'restore-vault-ai-guidance',
       label: 'Restore Tolaria AI Guidance',
       group: 'Settings',
-      keywords: ['ai', 'agent', 'guidance', 'restore', 'repair', 'claude', 'codex', 'agents'],
+      keywords: aiAgentKeywords('ai', 'agent', 'guidance', 'restore', 'repair', 'agents', 'antigravity', 'gemini'),
       enabled: true,
       execute: () => onRestoreVaultAiGuidance(),
     },
   ]
 }
 
-export function buildAiAgentCommands({
-  aiAgentsStatus,
-  vaultAiGuidanceStatus,
-  selectedAiAgent,
-  selectedAiAgentLabel,
-  onOpenAiAgents,
-  onRestoreVaultAiGuidance,
-  onCycleDefaultAiAgent,
-  onSetDefaultAiAgent,
-}: AiAgentCommandsConfig): CommandAction[] {
+export function buildAiAgentCommands(options: AiAgentCommandsConfig): CommandAction[] {
+  const {
+    aiFeaturesEnabled = true,
+    aiAgentsStatus,
+    vaultAiGuidanceStatus,
+    selectedAiAgent,
+    selectedAiAgentLabel,
+    onOpenAiAgents,
+    onRestoreVaultAiGuidance,
+    onCycleDefaultAiAgent,
+    onSetDefaultAiAgent,
+  } = options
+  if (!aiFeaturesEnabled) return []
+
   const commands: CommandAction[] = [
     {
       id: 'open-ai-agents',
       label: 'Open AI Agents',
       group: 'Settings',
-      keywords: ['ai', 'agent', 'agents', 'assistant', 'claude', 'codex', 'settings'],
+      keywords: aiAgentKeywords('ai', 'agent', 'agents', 'assistant', 'settings'),
       enabled: !!onOpenAiAgents,
       execute: () => onOpenAiAgents?.(),
     },
   ]
 
-  commands.push(...restoreGuidanceCommands({
+  commands.push(
+    ...restoreGuidanceCommands({
     vaultAiGuidanceStatus,
     onRestoreVaultAiGuidance,
-  }))
+    }),
+  )
 
   const switchCommands = explicitSwitchCommands({
     aiAgentsStatus,
@@ -101,7 +116,7 @@ export function buildAiAgentCommands({
     id: 'switch-default-ai-agent',
     label: selectedAiAgentLabel ? `Switch Default AI Agent (${selectedAiAgentLabel})` : 'Switch Default AI Agent',
     group: 'Settings',
-    keywords: ['ai', 'agent', 'default', 'switch', 'claude', 'codex'],
+    keywords: aiAgentKeywords('ai', 'agent', 'default', 'switch'),
     enabled: !!onCycleDefaultAiAgent,
     execute: () => onCycleDefaultAiAgent?.(),
   })

@@ -1,6 +1,6 @@
 import type { ComponentProps } from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render as rtlRender, screen, fireEvent, act } from '@testing-library/react'
+import { render as rtlRender, screen, fireEvent, act, within } from '@testing-library/react'
 import { DynamicRelationshipsPanel, BacklinksPanel, ReferencedByPanel, GitHistoryPanel, InstancesPanel } from './InspectorPanels'
 import { TooltipProvider } from './ui/tooltip'
 import type { ReferencedByItem } from './InspectorPanels'
@@ -37,6 +37,23 @@ const makeEntry = (overrides: Partial<VaultEntry> = {}): VaultEntry => ({
   ...overrides,
 })
 
+const makeWorkspace = (
+  alias: string,
+  path: string,
+  label = alias,
+): NonNullable<VaultEntry['workspace']> => ({
+  id: alias,
+  label,
+  alias,
+  path,
+  shortLabel: label.slice(0, 2).toUpperCase(),
+  color: null,
+  icon: null,
+  mounted: true,
+  available: true,
+  defaultForNewNotes: false,
+})
+
 describe('DynamicRelationshipsPanel', () => {
   const onNavigate = vi.fn()
   const onAddProperty = vi.fn()
@@ -71,17 +88,17 @@ describe('DynamicRelationshipsPanel', () => {
     {
       name: 'applies type color via typeEntryMap',
       entry: { path: '/vault/people/luca.md', filename: 'luca.md', title: 'Luca', isA: 'Person' as const },
-      ref: '[[Luca]]', key: 'Owner', tMap: typeEntryMap, expectedColor: 'var(--accent-yellow)',
+      ref: '[[Luca]]', key: 'Owner', tMap: typeEntryMap, expectedColor: 'var(--accent-yellow-text)',
     },
     {
       name: 'resolves by title when filename differs',
       entry: { path: '/vault/people/john-doe.md', filename: 'john-doe.md', title: 'John Doe', isA: 'Person' as const },
-      ref: '[[John Doe]]', key: 'Owner', tMap: typeEntryMap, expectedColor: 'var(--accent-yellow)',
+      ref: '[[John Doe]]', key: 'Owner', tMap: typeEntryMap, expectedColor: 'var(--accent-yellow-text)',
     },
     {
       name: 'shows neutral color for notes with no type',
       entry: { path: '/vault/misc/random.md', filename: 'random.md', title: 'Random', isA: null },
-      ref: '[[Random]]', key: 'Related to', tMap: {} as Record<string, VaultEntry>, expectedColor: 'var(--muted-foreground)',
+      ref: '[[Random]]', key: 'Related to', tMap: {} as Record<string, VaultEntry>, expectedColor: 'var(--accent-gray-text)',
     },
   ])('$name', ({ entry: overrides, ref, key, tMap, expectedColor }) => {
     const { container } = render(
@@ -92,9 +109,9 @@ describe('DynamicRelationshipsPanel', () => {
         onNavigate={onNavigate}
       />
     )
-    const chip = container.querySelector('.group\\/link')
+    const chip = container.querySelector<HTMLElement>('.group\\/link')
     expect(chip).toBeTruthy()
-    expect(chip!.style.color).toBe(expectedColor)
+    expect(chip?.style.color).toBe(expectedColor)
   })
 
   it('hides empty state label when frontmatter has no relations', () => {
@@ -123,6 +140,57 @@ describe('DynamicRelationshipsPanel', () => {
     )
     expect(screen.getByText('Belongs to')).toBeInTheDocument()
     expect(screen.getByText('Related to')).toBeInTheDocument()
+  })
+
+  it('shows missing type-defined relationships as editable placeholders', () => {
+    const bookType = makeEntry({
+      path: '/vault/book.md',
+      filename: 'book.md',
+      title: 'Book',
+      isA: 'Type',
+      relationships: {
+        Mentor: ['[[person/alice]]'],
+      },
+    })
+
+    renderRelationshipsPanel({
+      entry: makeEntry({ title: 'Dune', isA: 'Book' }),
+      entries: [...entries, bookType],
+      frontmatter: {},
+      onAddProperty,
+    })
+
+    const placeholder = screen.getByTestId('type-derived-relationship')
+    expect(within(placeholder).getByText('Mentor')).toHaveClass('text-text-muted')
+    fireEvent.click(within(placeholder).getByTestId('add-relation-ref'))
+    fireEvent.change(within(placeholder).getByTestId('add-relation-ref-input'), {
+      target: { value: 'My Project' },
+    })
+    fireEvent.keyDown(within(placeholder).getByTestId('add-relation-ref-input'), { key: 'Enter' })
+
+    expect(onAddProperty).toHaveBeenCalledWith('Mentor', '[[project/my-project]]')
+  })
+
+  it('shows Type relationship schema properties as relationship placeholders', () => {
+    const bookType = makeEntry({
+      path: '/vault/book.md',
+      filename: 'book.md',
+      title: 'Book',
+      isA: 'Type',
+      properties: {
+        has: 'Chapter',
+      },
+    })
+
+    renderRelationshipsPanel({
+      entry: makeEntry({ title: 'Dune', isA: 'Book' }),
+      entries: [...entries, bookType],
+      frontmatter: {},
+      onAddProperty,
+    })
+
+    const placeholder = screen.getByTestId('type-derived-relationship')
+    expect(within(placeholder).getByText('Has')).toHaveClass('text-text-muted')
   })
 
   it('navigates when clicking a relationship link', () => {
@@ -172,6 +240,40 @@ describe('DynamicRelationshipsPanel', () => {
     fireEvent.change(screen.getByPlaceholderText('Note title'), { target: { value: 'AI' } })
     fireEvent.click(screen.getByTestId('submit-add-relationship'))
     expect(onAddProperty).toHaveBeenCalledWith('Related to', '[[topic/ai]]')
+  })
+
+  it('prefixes selected cross-workspace relationship targets from the add form', () => {
+    const personal = makeWorkspace('personal', '/personal', 'Personal')
+    const team = makeWorkspace('team', '/team', 'Team')
+    const source = makeEntry({
+      path: '/personal/source.md',
+      filename: 'source.md',
+      title: 'Source',
+      workspace: personal,
+    })
+    const remote = makeEntry({
+      path: '/team/topic/remote.md',
+      filename: 'remote.md',
+      title: 'Remote',
+      workspace: team,
+    })
+
+    renderRelationshipsPanel({
+      entry: source,
+      entries: [source, remote, ...entries],
+      vaultPath: '/personal',
+      onAddProperty,
+    })
+    fireEvent.click(screen.getByText('+ Add relationship'))
+    fireEvent.change(screen.getByPlaceholderText('Relationship name'), { target: { value: 'Mentions' } })
+    const noteInput = screen.getByPlaceholderText('Note title')
+    fireEvent.focus(noteInput)
+    fireEvent.change(noteInput, { target: { value: 'Remote' } })
+    expect(screen.getByTestId('note-search-workspace-badge')).toHaveTextContent('TE')
+    fireEvent.click(screen.getByText('Remote'))
+    fireEvent.click(screen.getByTestId('submit-add-relationship'))
+
+    expect(onAddProperty).toHaveBeenCalledWith('Mentions', '[[team/topic/remote]]')
   })
 
   it('cancels add relationship form', () => {
@@ -352,6 +454,33 @@ describe('DynamicRelationshipsPanel', () => {
       expect(screen.queryByTestId('add-relation-ref-input')).not.toBeInTheDocument()
     })
 
+    it('prefixes inline cross-workspace relationship targets with the target workspace alias', () => {
+      const personal = makeWorkspace('personal', '/personal', 'Personal')
+      const team = makeWorkspace('team', '/team', 'Team')
+      const source = makeEntry({
+        path: '/personal/source.md',
+        filename: 'source.md',
+        title: 'Source',
+        workspace: personal,
+      })
+      const remote = makeEntry({
+        path: '/team/topic/remote.md',
+        filename: 'remote.md',
+        title: 'Remote',
+        workspace: team,
+      })
+
+      renderEditableRelationships({
+        entry: source,
+        entries: [source, remote, ...entries],
+        vaultPath: '/personal',
+      })
+      const input = openInlineAdd('Remote')
+      fireEvent.keyDown(input, { key: 'Enter' })
+
+      expect(onUpdateProperty).toHaveBeenCalledWith('Belongs to', ['[[project/my-project]]', '[[team/topic/remote]]'])
+    })
+
     it('does not add duplicate refs', () => {
       renderEditableRelationships({ frontmatter: { 'Belongs to': ['[[topic/ai]]'] } })
       const input = openInlineAdd('AI')
@@ -424,6 +553,18 @@ describe('DynamicRelationshipsPanel', () => {
       await vi.waitFor(() => {
         expect(onUpdateProperty).toHaveBeenCalledWith('Belongs to', ['[[project/my-project]]', '[[brand-new-note]]'])
       })
+    })
+
+    it('uses the post-create updater when the created note opens before the relationship is written', async () => {
+      const onUpdatePropertyAfterCreate = vi.fn()
+      renderInlineCreatePanel({ onUpdatePropertyAfterCreate })
+      openInlineCreate('Brand New Note')
+      fireEvent.click(screen.getByTestId('create-and-open-option'))
+
+      await vi.waitFor(() => {
+        expect(onUpdatePropertyAfterCreate).toHaveBeenCalledWith('Belongs to', ['[[project/my-project]]', '[[brand-new-note]]'])
+      })
+      expect(onUpdateProperty).not.toHaveBeenCalled()
     })
 
     it('does not add wikilink when note creation fails', async () => {
@@ -519,6 +660,22 @@ describe('DynamicRelationshipsPanel', () => {
       await vi.waitFor(() => {
         expect(onAddProperty).toHaveBeenCalledWith('Mentions', '[[new-person]]')
       })
+    })
+
+    it('uses the post-create add action for a newly created relationship target', async () => {
+      const onAddPropertyAfterCreate = vi.fn()
+      renderRelationshipsPanel({ onAddProperty, onAddPropertyAfterCreate, onCreateAndOpenNote })
+      fireEvent.click(screen.getByText('+ Add relationship'))
+      fireEvent.change(screen.getByPlaceholderText('Relationship name'), { target: { value: 'Mentions' } })
+      const noteInput = screen.getByPlaceholderText('Note title')
+      fireEvent.focus(noteInput)
+      fireEvent.change(noteInput, { target: { value: 'New Person' } })
+      fireEvent.click(screen.getByTestId('create-and-open-option'))
+
+      await vi.waitFor(() => {
+        expect(onAddPropertyAfterCreate).toHaveBeenCalledWith('Mentions', '[[new-person]]')
+      })
+      expect(onAddProperty).not.toHaveBeenCalled()
     })
   })
 })

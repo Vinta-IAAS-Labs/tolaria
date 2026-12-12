@@ -21,11 +21,9 @@
  */
 import { createServer } from 'node:http'
 import { WebSocketServer } from 'ws'
-import {
-  getNote, searchNotes, vaultContext,
-} from './vault.js'
+import { createMcpToolService } from './tool-service.js'
+import { attachVault, cloneVault } from './vault-lifecycle.js'
 
-const VAULT_PATH = process.env.VAULT_PATH || process.env.HOME + '/Laputa'
 const WS_PORT = parseInt(process.env.WS_PORT || '9710', 10)
 const WS_UI_PORT = parseInt(process.env.WS_UI_PORT || '9711', 10)
 const LOOPBACK_HOST = 'localhost'
@@ -37,6 +35,7 @@ const TRUSTED_UI_ORIGINS = new Set([
 
 /** @type {WebSocketServer | null} */
 let uiBridge = null
+const UNKNOWN_TOOL = Symbol('unknown tool')
 
 function broadcastUiAction(action, payload) {
   if (!uiBridge) return
@@ -46,31 +45,103 @@ function broadcastUiAction(action, payload) {
   }
 }
 
+const toolService = createMcpToolService({ emitUiAction: broadcastUiAction, attachVault, cloneVault })
 
-const TOOL_HANDLERS = {
-  open_note: (args) => getNote(VAULT_PATH, args.path).then(note => ({ content: note.content, frontmatter: note.frontmatter })),
-  read_note: (args) => getNote(VAULT_PATH, args.path).then(note => ({ content: note.content, frontmatter: note.frontmatter })),
-  search_notes: (args) => searchNotes(VAULT_PATH, args.query, args.limit),
-  vault_context: () => vaultContext(VAULT_PATH),
-  ui_open_note: (args) => { broadcastUiAction('vault_changed', { path: args.path }); broadcastUiAction('open_note', { path: args.path }); return { ok: true } },
-  ui_open_tab: (args) => { broadcastUiAction('vault_changed', { path: args.path }); broadcastUiAction('open_tab', { path: args.path }); return { ok: true } },
-  ui_highlight: (args) => { broadcastUiAction('highlight', { element: args.element, path: args.path }); return { ok: true } },
-  ui_set_filter: (args) => { broadcastUiAction('set_filter', { filterType: args.type }); return { ok: true } },
-  highlight_editor: (args) => { broadcastUiAction('highlight', { element: args.element, path: args.path }); return { ok: true } },
-  refresh_vault: (args) => { broadcastUiAction('vault_changed', { path: args?.path }); return { ok: true } },
+async function readNoteTool(args) {
+  return toolService.readNote(args)
+}
+
+function uiOpenNoteTool(args) {
+  toolService.openNoteInEditor(args)
+  return { ok: true }
+}
+
+function uiOpenTabTool(args) {
+  toolService.openNoteAsTab(args)
+  return { ok: true }
+}
+
+async function createNoteTool(args = {}) {
+  return { ok: true, ...(await toolService.createNote(args)) }
+}
+
+async function updateNoteTool(args = {}) {
+  return { ok: true, ...(await toolService.updateNote(args)) }
+}
+
+async function appendToNoteTool(args = {}) {
+  return { ok: true, ...(await toolService.appendToNote(args)) }
+}
+
+function highlightTool(args) {
+  toolService.highlightEditor(args)
+  return { ok: true }
+}
+
+function uiSetFilterTool(args) {
+  toolService.setFilter(args)
+  return { ok: true }
+}
+
+function refreshVaultTool(args) {
+  toolService.refreshVault(args)
+  return { ok: true }
+}
+
+function searchNotesTool(args) {
+  return toolService.searchNotes(args)
+}
+
+function vaultContextTool(args) {
+  return toolService.vaultContext(args)
+}
+
+function listVaultsTool() {
+  return toolService.listVaults()
+}
+
+function attachVaultTool(args) {
+  return toolService.attachVault(args)
+}
+
+function cloneVaultTool(args) {
+  return toolService.cloneVault(args)
+}
+
+const TOOL_EXECUTORS = [
+  ['open_note', readNoteTool],
+  ['read_note', readNoteTool],
+  ['create_note', createNoteTool],
+  ['update_note', updateNoteTool],
+  ['append_to_note', appendToNoteTool],
+  ['search_notes', searchNotesTool],
+  ['vault_context', vaultContextTool],
+  ['list_vaults', listVaultsTool],
+  ['attach_vault', attachVaultTool],
+  ['clone_vault', cloneVaultTool],
+  ['ui_open_note', uiOpenNoteTool],
+  ['ui_open_tab', uiOpenTabTool],
+  ['ui_highlight', highlightTool],
+  ['highlight_editor', highlightTool],
+  ['ui_set_filter', uiSetFilterTool],
+  ['refresh_vault', refreshVaultTool],
+]
+
+function callToolHandler(tool, args) {
+  const match = TOOL_EXECUTORS.find(([name]) => name === tool)
+  if (!match) return UNKNOWN_TOOL
+  return match[1](args)
 }
 
 async function handleMessage(data) {
   const msg = JSON.parse(data)
   const { id, tool, args } = msg
 
-  const handler = TOOL_HANDLERS[tool]
-  if (!handler) {
-    return { id, error: `Unknown tool: ${tool}` }
-  }
-
   try {
-    const result = await handler(args || {})
+    const result = await callToolHandler(tool, args || {})
+    if (result === UNKNOWN_TOOL) {
+      return { id, error: `Unknown tool: ${tool}` }
+    }
     return { id, result }
   } catch (err) {
     return { id, error: err.message }
@@ -164,6 +235,7 @@ export function startUiBridge(port = WS_UI_PORT) {
 }
 
 export function startBridge(port = WS_PORT) {
+  const currentVaultPaths = toolService.activeVaultPaths()
   const wss = new WebSocketServer({
     port,
     host: LOOPBACK_HOST,
@@ -171,7 +243,7 @@ export function startBridge(port = WS_PORT) {
   })
 
   wss.on('connection', (ws) => {
-    console.error(`[ws-bridge] Client connected (vault: ${VAULT_PATH})`)
+    console.error(`[ws-bridge] Client connected (vaults: ${currentVaultPaths.join(', ')})`)
 
     ws.on('message', async (raw) => {
       try {
@@ -192,5 +264,11 @@ export function startBridge(port = WS_PORT) {
 // Run directly if invoked as main module
 const isMain = process.argv[1]?.endsWith('ws-bridge.js')
 if (isMain) {
-  startUiBridge().then(() => startBridge())
+  try {
+    toolService.activeVaultPaths()
+    startUiBridge().then(() => startBridge())
+  } catch (err) {
+    console.error(`[ws-bridge] ${err.message}`)
+    process.exit(1)
+  }
 }

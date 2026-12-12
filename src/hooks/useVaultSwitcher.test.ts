@@ -15,6 +15,7 @@ const mockInvokeFn = vi.fn((cmd: string, args?: Record<string, unknown>): Promis
     return Promise.resolve(null)
   }
   if (cmd === 'get_default_vault_path') return Promise.resolve(mockDefaultVaultPath)
+  if (cmd === 'sync_mcp_bridge_vault') return Promise.resolve(args?.vaultPath ? 'started' : 'stopped')
   if (cmd === 'check_vault_exists') return Promise.resolve(true)
   return Promise.resolve(null)
 })
@@ -36,7 +37,7 @@ vi.mock('../utils/vault-dialog', async (importOriginal) => {
   }
 })
 
-import { NativeFolderPickerBlockedError } from '../utils/vault-dialog'
+import { NativeFolderPickerBlockedError, pickFolder } from '../utils/vault-dialog'
 
 type MockInvokeOverrides = {
   checkVaultExists?: boolean | ((args: { path?: string }) => boolean)
@@ -44,32 +45,49 @@ type MockInvokeOverrides = {
   createGettingStartedVault?: (args: { targetPath: string }) => Promise<unknown> | unknown
 }
 
+function handleVaultListCommand(cmd: string, args?: Record<string, unknown>): Promise<unknown> | undefined {
+  if (cmd === 'load_vault_list') return Promise.resolve({ ...mockVaultListStore })
+  if (cmd !== 'save_vault_list') return undefined
+  mockVaultListStore = { ...(args as { list: PersistedVaultList }).list }
+  return Promise.resolve(null)
+}
+
+function handleVaultStateCommand(
+  cmd: string,
+  args: Record<string, unknown> | undefined,
+  overrides: MockInvokeOverrides,
+): Promise<unknown> | undefined {
+  if (cmd === 'get_default_vault_path') return Promise.resolve(mockDefaultVaultPath)
+  if (cmd === 'sync_mcp_bridge_vault') return Promise.resolve(args?.vaultPath ? 'started' : 'stopped')
+  if (cmd === 'check_vault_exists') {
+    const checkVaultExists = overrides.checkVaultExists
+    return Promise.resolve(typeof checkVaultExists === 'function'
+      ? checkVaultExists(args as { path?: string })
+      : checkVaultExists ?? true)
+  }
+  return undefined
+}
+
+function handleVaultCreationCommand(
+  cmd: string,
+  args: Record<string, unknown> | undefined,
+  overrides: MockInvokeOverrides,
+): Promise<unknown> | undefined {
+  if (cmd === 'create_empty_vault' && overrides.createEmptyVault) return Promise.resolve().then(() => overrides.createEmptyVault?.(args as { targetPath: string }))
+  if (cmd === 'create_getting_started_vault' && overrides.createGettingStartedVault) return Promise.resolve().then(() => overrides.createGettingStartedVault?.(args as { targetPath: string }))
+  return undefined
+}
+
 describe('useVaultSwitcher', () => {
   const onSwitch = vi.fn()
   const onToast = vi.fn()
 
   const setMockInvokeBehavior = (overrides: MockInvokeOverrides = {}) => {
-    mockInvokeFn.mockImplementation((cmd: string, args?: Record<string, unknown>): Promise<unknown> => {
-      if (cmd === 'load_vault_list') return Promise.resolve({ ...mockVaultListStore })
-      if (cmd === 'save_vault_list') {
-        mockVaultListStore = { ...(args as { list: PersistedVaultList }).list }
-        return Promise.resolve(null)
-      }
-      if (cmd === 'get_default_vault_path') return Promise.resolve(mockDefaultVaultPath)
-      if (cmd === 'check_vault_exists') {
-        const checkVaultExists = overrides.checkVaultExists
-        return Promise.resolve(typeof checkVaultExists === 'function'
-          ? checkVaultExists(args as { path?: string })
-          : checkVaultExists ?? true)
-      }
-      if (cmd === 'create_empty_vault' && overrides.createEmptyVault) {
-        return Promise.resolve().then(() => overrides.createEmptyVault?.(args as { targetPath: string }))
-      }
-      if (cmd === 'create_getting_started_vault' && overrides.createGettingStartedVault) {
-        return Promise.resolve().then(() => overrides.createGettingStartedVault?.(args as { targetPath: string }))
-      }
-      return Promise.resolve(null)
-    })
+    mockInvokeFn.mockImplementation((cmd, args) =>
+      handleVaultListCommand(cmd, args)
+      ?? handleVaultStateCommand(cmd, args, overrides)
+      ?? handleVaultCreationCommand(cmd, args, overrides)
+      ?? Promise.resolve(null))
   }
 
   const renderLoadedVaultSwitcher = async () => {
@@ -97,8 +115,36 @@ describe('useVaultSwitcher', () => {
   it('loads the default vault when the resolved path exists', async () => {
     const { result } = await renderLoadedVaultSwitcher()
 
-    expect(result.current.allVaults).toEqual([{ label: 'Getting Started', path: expectedDefaultVaultPath }])
+    expect(result.current.allVaults).toEqual([{ label: 'Getting Started', path: expectedDefaultVaultPath, managedDefault: true }])
     expect(result.current.vaultPath).toBe(expectedDefaultVaultPath)
+  })
+
+  it('persists workspace identity changes for the implicit default vault', async () => {
+    const { result } = await renderLoadedVaultSwitcher()
+
+    act(() => {
+      result.current.updateWorkspaceIdentity(expectedDefaultVaultPath, { mounted: false, shortLabel: 'GS' })
+    })
+
+    await waitFor(() => {
+      expect(result.current.allVaults).toEqual([
+        expect.objectContaining({
+          path: expectedDefaultVaultPath,
+          managedDefault: true,
+          mounted: false,
+          shortLabel: 'GS',
+        }),
+      ])
+    })
+    await waitFor(() => {
+      expect(mockVaultListStore.vaults).toEqual([
+        expect.objectContaining({
+          path: expectedDefaultVaultPath,
+          mounted: false,
+          shortLabel: 'GS',
+        }),
+      ])
+    })
   })
 
   it('loads persisted vaults on mount', async () => {
@@ -157,6 +203,24 @@ describe('useVaultSwitcher', () => {
     })
   })
 
+  it.each([
+    ['Windows', 'C:\\Users\\me\\Documents\\My Vault', 'My Vault'],
+    ['POSIX', '/Users/me/Documents/My Vault', 'My Vault'],
+  ])('saves the folder name for a new %s vault', async (_platform, path, label) => {
+    vi.mocked(pickFolder).mockResolvedValueOnce(path)
+    const { result } = await renderLoadedVaultSwitcher()
+
+    await act(async () => {
+      await result.current.handleOpenLocalFolder()
+    })
+
+    await waitFor(() => {
+      expect(mockVaultListStore.vaults).toEqual(expect.arrayContaining([
+        expect.objectContaining({ path, label }),
+      ]))
+    })
+  })
+
   it('registers an onboarding vault selection before switching to it', async () => {
     const { result } = await renderLoadedVaultSwitcher()
 
@@ -167,8 +231,16 @@ describe('useVaultSwitcher', () => {
     expect(result.current.vaultPath).toBe('/selected/vault')
     expect(result.current.selectedVaultPath).toBe('/selected/vault')
     expect(mockVaultListStore).toEqual({
-      vaults: [{ label: 'Selected Vault', path: '/selected/vault' }],
+      vaults: [{
+        label: 'Selected Vault',
+        path: '/selected/vault',
+        alias: null,
+        color: null,
+        icon: null,
+        mounted: true,
+      }],
       active_vault: '/selected/vault',
+      default_workspace_path: '/selected/vault',
       hidden_defaults: [],
     })
   })
@@ -186,10 +258,11 @@ describe('useVaultSwitcher', () => {
 
     expect(result.current.vaultPath).toBe(expectedDefaultVaultPath)
     expect(result.current.selectedVaultPath).toBe(expectedDefaultVaultPath)
-    expect(result.current.allVaults).toEqual([{ label: 'Getting Started', path: expectedDefaultVaultPath }])
+    expect(result.current.allVaults).toEqual([{ label: 'Getting Started', path: expectedDefaultVaultPath, managedDefault: true }])
     expect(mockVaultListStore).toEqual({
       vaults: [],
       active_vault: expectedDefaultVaultPath,
+      default_workspace_path: expectedDefaultVaultPath,
       hidden_defaults: [],
     })
   })
@@ -228,6 +301,46 @@ describe('useVaultSwitcher', () => {
     expect(mockVaultListStore.active_vault).toBeNull()
   })
 
+  it('stops the MCP bridge when there is no selected active vault', async () => {
+    await renderLoadedVaultSwitcher()
+
+    await waitFor(() => {
+      expect(mockInvokeFn).toHaveBeenCalledWith('sync_mcp_bridge_vault', { vaultPath: null })
+    })
+  })
+
+  it('syncs the MCP bridge to a persisted active vault', async () => {
+    mockVaultListStore = {
+      vaults: [{ label: 'Work', path: '/work/vault' }],
+      active_vault: '/work/vault',
+      hidden_defaults: [],
+    }
+
+    await renderLoadedVaultSwitcher()
+
+    await waitFor(() => {
+      expect(mockInvokeFn).toHaveBeenCalledWith('sync_mcp_bridge_vault', { vaultPath: '/work/vault' })
+    })
+  })
+
+  it('syncs the MCP bridge after switching vaults', async () => {
+    mockVaultListStore = {
+      vaults: [{ label: 'Work', path: '/work/vault' }],
+      active_vault: null,
+      hidden_defaults: [],
+    }
+
+    const { result } = await renderLoadedVaultSwitcher()
+
+    act(() => {
+      result.current.switchVault('/work/vault')
+    })
+
+    await waitFor(() => {
+      expect(mockInvokeFn).toHaveBeenCalledWith('sync_mcp_bridge_vault', { vaultPath: '/work/vault' })
+    })
+  })
+
   it('keeps the implicit default vault out of the list when its path is missing', async () => {
     setMockInvokeBehavior({ checkVaultExists: false })
 
@@ -253,13 +366,29 @@ describe('useVaultSwitcher', () => {
 
     const { result } = await renderLoadedVaultSwitcher()
 
-    expect(result.current.allVaults).toEqual([{ label: 'Work', path: '/work/vault', available: true }])
+    expect(result.current.allVaults).toEqual([{
+      label: 'Work',
+      path: '/work/vault',
+      alias: undefined,
+      color: null,
+      icon: null,
+      mounted: true,
+      available: true,
+    }])
     expect(result.current.vaultPath).toBe('/work/vault')
 
     await waitFor(() => {
       expect(mockVaultListStore).toEqual({
-        vaults: [{ label: 'Work', path: '/work/vault' }],
+        vaults: [{
+          label: 'Work',
+          path: '/work/vault',
+          alias: null,
+          color: null,
+          icon: null,
+          mounted: true,
+        }],
         active_vault: '/work/vault',
+        default_workspace_path: '/work/vault',
         hidden_defaults: [],
       })
     })
@@ -282,6 +411,7 @@ describe('useVaultSwitcher', () => {
       expect(mockVaultListStore).toEqual({
         vaults: [],
         active_vault: null,
+        default_workspace_path: null,
         hidden_defaults: [],
       })
     })
@@ -444,9 +574,12 @@ describe('useVaultSwitcher', () => {
       expect(result.current.vaultPath).toBe(DEFAULT_VAULTS[0].path)
     })
 
-    it('shows toast when vault is removed', async () => {
+    it.each([
+      ['/docs/vault', 'Docs', 'Docs'],
+      ['C:\\Users\\me\\Documents\\My Vault', 'C:\\Users\\me\\Documents\\My Vault', 'My Vault'],
+    ])('shows the folder name in the removal toast', async (path, label, expectedLabel) => {
       mockVaultListStore = {
-        vaults: [{ label: 'Docs', path: '/docs/vault' }],
+        vaults: [{ label, path }],
         active_vault: null,
         hidden_defaults: [],
       }
@@ -455,10 +588,21 @@ describe('useVaultSwitcher', () => {
       await waitFor(() => { expect(result.current.loaded).toBe(true) })
 
       act(() => {
-        result.current.removeVault('/docs/vault')
+        result.current.removeVault(path)
       })
 
-      expect(onToast).toHaveBeenCalledWith('Vault "Docs" removed from list')
+      expect(onToast).toHaveBeenCalledWith(`Vault "${expectedLabel}" removed from list`)
+    })
+
+    it.each(['', '///', '\\\\'])('uses the workspace fallback for malformed removed path %j', async (path) => {
+      const { result } = renderHook(() => useVaultSwitcher({ onSwitch, onToast }))
+      await waitFor(() => { expect(result.current.loaded).toBe(true) })
+
+      act(() => {
+        result.current.removeVault(path)
+      })
+
+      expect(onToast).toHaveBeenCalledWith('Vault "Workspace" removed from list')
     })
 
     it('persists hidden_defaults when removing a default vault', async () => {

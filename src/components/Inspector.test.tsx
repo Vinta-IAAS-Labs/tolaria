@@ -2,7 +2,7 @@ import type { ComponentProps, ReactElement } from 'react'
 import { render as rtlRender, screen, fireEvent } from '@testing-library/react'
 import { describe, it, expect, vi } from 'vitest'
 import { Inspector } from './Inspector'
-import type { VaultEntry, GitCommit } from '../types'
+import type { VaultEntry, GitCommit, WorkspaceIdentity } from '../types'
 import { TooltipProvider } from '@/components/ui/tooltip'
 
 function render(ui: ReactElement) {
@@ -25,7 +25,7 @@ const mockEntry: VaultEntry = {
   createdAt: null,
   fileSize: 1024,
   snippet: '',
-  wordCount: 0,
+  wordCount: 10,
   relationships: {},
   icon: null,
   color: null,
@@ -108,11 +108,136 @@ function renderSelectedInspector(overrides: Partial<InspectorProps> = {}) {
   })
 }
 
+function makeWorkspace(path: string, label: string, alias = label.toLowerCase()): WorkspaceIdentity {
+  return {
+    id: alias,
+    label,
+    alias,
+    path,
+    shortLabel: label.slice(0, 2).toUpperCase(),
+    color: null,
+    icon: null,
+    mounted: true,
+    available: true,
+    defaultForNewNotes: false,
+  }
+}
+
+const referencedByTargetEntry: VaultEntry = {
+  path: '/Users/luca/Laputa/responsibility/grow-newsletter.md',
+  filename: 'grow-newsletter.md',
+  title: 'Grow Newsletter',
+  isA: 'Responsibility',
+  aliases: [],
+  belongsTo: [],
+  relatedTo: [],
+  status: 'Active',
+  owner: null,
+  cadence: null,
+  archived: false,
+  modifiedAt: 1707900000,
+  createdAt: null,
+  fileSize: 500,
+  snippet: '',
+  wordCount: 0,
+  relationships: { 'Type': ['[[responsibility]]'] },
+  icon: null,
+  color: null,
+  order: null,
+  template: null, sort: null,
+  outgoingLinks: [],
+}
+
+const referencedByEssayEntry: VaultEntry = {
+  path: '/Users/luca/Laputa/essay/on-writing.md',
+  filename: 'on-writing.md',
+  title: 'On Writing Well',
+  isA: 'Essay',
+  aliases: [],
+  belongsTo: ['[[responsibility/grow-newsletter]]'],
+  relatedTo: [],
+  status: null,
+  owner: null,
+  cadence: null,
+  archived: false,
+  modifiedAt: 1707900000,
+  createdAt: null,
+  fileSize: 300,
+  snippet: '',
+  wordCount: 0,
+  relationships: { 'Belongs to': ['[[responsibility/grow-newsletter]]'], 'Type': ['[[essay]]'] },
+  icon: null,
+  color: null,
+  order: null,
+  template: null, sort: null,
+  outgoingLinks: [],
+}
+
+const referencedByProcedureEntry: VaultEntry = {
+  path: '/Users/luca/Laputa/procedure/write-essays.md',
+  filename: 'write-essays.md',
+  title: 'Write Weekly Essays',
+  isA: 'Procedure',
+  aliases: [],
+  belongsTo: ['[[responsibility/grow-newsletter]]'],
+  relatedTo: [],
+  status: null,
+  owner: null,
+  cadence: null,
+  archived: false,
+  modifiedAt: 1707900000,
+  createdAt: null,
+  fileSize: 400,
+  snippet: '',
+  wordCount: 0,
+  relationships: { 'Belongs to': ['[[responsibility/grow-newsletter]]'], 'Type': ['[[procedure]]'] },
+  icon: null,
+  color: null,
+  order: null,
+  template: null, sort: null,
+  outgoingLinks: [],
+}
+
+const referencedByExperimentEntry: VaultEntry = {
+  path: '/Users/luca/Laputa/experiment/seo.md',
+  filename: 'seo.md',
+  title: 'SEO Experiment',
+  isA: 'Experiment',
+  aliases: [],
+  belongsTo: [],
+  relatedTo: ['[[responsibility/grow-newsletter]]'],
+  status: null,
+  owner: null,
+  cadence: null,
+  archived: false,
+  modifiedAt: 1707900000,
+  createdAt: null,
+  fileSize: 200,
+  snippet: '',
+  wordCount: 0,
+  relationships: { 'Related to': ['[[responsibility/grow-newsletter]]'], 'Type': ['[[experiment]]'] },
+  icon: null,
+  color: null,
+  order: null,
+  template: null, sort: null,
+  outgoingLinks: [],
+}
+
+const referencedByTargetContent = `---
+title: Grow Newsletter
+is_a: Responsibility
+Status: Active
+---
+
+# Grow Newsletter
+`
+
 describe('Inspector', () => {
   it('renders expanded state with "no note selected"', () => {
     render(<Inspector {...defaultProps} />)
     // Header now says "Properties" (not "Inspector")
     expect(screen.getAllByText('Properties').length).toBeGreaterThan(0)
+    expect(screen.getByTestId('properties-panel-icon')).toBeInTheDocument()
     expect(screen.getByText('No note selected')).toBeInTheDocument()
   })
 
@@ -122,11 +247,38 @@ describe('Inspector', () => {
     expect(screen.queryByText('No note selected')).not.toBeInTheDocument()
   })
 
-  it('calls onToggle when toggle button clicked', () => {
+  it('calls onToggle when the close button is clicked', () => {
     const onToggle = vi.fn()
     render(<Inspector {...defaultProps} onToggle={onToggle} />)
-    fireEvent.click(screen.getByRole('button'))
+    fireEvent.click(screen.getByRole('button', { name: 'Close Properties (⌘⇧I)' }))
     expect(onToggle).toHaveBeenCalledOnce()
+  })
+
+  it('uses only the right-side close button while expanded', () => {
+    const onToggle = vi.fn()
+    render(<Inspector {...defaultProps} onToggle={onToggle} />)
+
+    expect(screen.getAllByRole('button', { name: 'Close Properties (⌘⇧I)' })).toHaveLength(1)
+  })
+
+  it('shows a colliding-properties warning that opens the raw editor', async () => {
+    const onToggleRawEditor = vi.fn()
+    const content = `---
+type: Note
+status: Active
+Status: Evergreened
+---
+# Test Project
+`
+
+    renderSelectedInspector({ content, onToggleRawEditor })
+
+    const warning = screen.getByRole('button', { name: 'Colliding properties. Open raw editor.' })
+    fireEvent.focus(warning)
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Colliding properties')
+
+    fireEvent.click(warning)
+    expect(onToggleRawEditor).toHaveBeenCalledOnce()
   })
 
   it('shows properties when a note is selected', () => {
@@ -143,6 +295,7 @@ describe('Inspector', () => {
     const badge = screen.getByTestId('status-badge')
     expect(badge).toHaveTextContent('Active')
     expect(badge.style.borderRadius).toBe('6px')
+    expect(badge.querySelector('span')).toHaveClass('size-[7px]')
   })
 
   it('computes word count from content minus frontmatter and title', () => {
@@ -155,6 +308,44 @@ describe('Inspector', () => {
     render(<Inspector {...defaultProps} entry={mockEntry} content={mockContent} />)
     const btn = screen.getByRole('button', { name: 'Add property' })
     expect(btn).toBeDisabled()
+  })
+
+  it('guards delete property callbacks against stale active notes', () => {
+    const onDeleteProperty = vi.fn().mockResolvedValue(undefined)
+    renderSelectedInspector({ onDeleteProperty })
+
+    fireEvent.click(screen.getAllByTitle('Delete property')[0])
+
+    expect(onDeleteProperty).toHaveBeenCalledWith(
+      mockEntry.path,
+      'Status',
+      { requireActivePath: mockEntry.path },
+    )
+  })
+
+  it('infers the current workspace for untagged default-vault notes before moving them', () => {
+    const laputaWorkspace = makeWorkspace('/Users/luca/Laputa', 'Laputa')
+    const refactoringWorkspace = makeWorkspace('/Users/luca/Refactoring', 'Refactoring')
+    const entry = {
+      ...mockEntry,
+      path: '/Users/luca/Laputa/project/test.md',
+      workspace: undefined,
+    }
+    const onChangeWorkspace = vi.fn()
+
+    renderSelectedInspector({
+      entry,
+      workspaces: [laputaWorkspace, refactoringWorkspace],
+      onChangeWorkspace,
+    })
+
+    fireEvent.click(screen.getByRole('combobox', { name: 'Laputa' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Refactoring' }))
+
+    expect(onChangeWorkspace).toHaveBeenCalledWith(
+      expect.objectContaining({ path: entry.path, workspace: laputaWorkspace }),
+      refactoringWorkspace,
+    )
   })
 
   it('shows cadence when present', () => {
@@ -200,7 +391,7 @@ This is a test note with some words to count.
     expect(screen.queryByText('No relationships')).not.toBeInTheDocument()
   })
 
-  it('shows backlinks from notes that reference the current note via outgoingLinks', () => {
+  it('shows backlinks from notes that reference the current note via outgoingLinks', async () => {
     render(
       <Inspector
         {...defaultProps}
@@ -209,11 +400,13 @@ This is a test note with some words to count.
         entries={[mockEntry, referrerEntry]}
       />
     )
-    expect(screen.getByText('Backlinks')).toBeInTheDocument()
-    expect(screen.getByText('Referrer Note')).toBeInTheDocument()
+    expect(screen.getByText('Type')).toBeInTheDocument()
+    expect(screen.queryByText('Backlinks')).not.toBeInTheDocument()
+    expect(await screen.findByText('Backlinks')).toBeInTheDocument()
+    expect(await screen.findByText('Referrer Note')).toBeInTheDocument()
   })
 
-  it('updates backlinks reactively when outgoingLinks changes', () => {
+  it('updates backlinks reactively when outgoingLinks changes', async () => {
     const { rerender } = render(
       <Inspector
         {...defaultProps}
@@ -232,8 +425,30 @@ This is a test note with some words to count.
         entries={[mockEntry, { ...referrerEntry, outgoingLinks: ['Test Project'] }]}
       />
     )
-    expect(screen.getByText('Backlinks')).toBeInTheDocument()
+    expect(await screen.findByText('Backlinks')).toBeInTheDocument()
+    expect(await screen.findByText('Referrer Note')).toBeInTheDocument()
+  })
+
+  it('keeps reference panels mounted while refreshing the same note', async () => {
+    const { rerender } = renderSelectedInspector({
+      entries: [mockEntry, referrerEntry],
+    })
+    expect(await screen.findByText('Referrer Note')).toBeInTheDocument()
+
+    const refreshedEntry = { ...mockEntry, wordCount: 1 }
+    const refreshedReferrer = { ...referrerEntry, title: 'Refreshed Referrer' }
+    rerender(
+      <Inspector
+        {...defaultProps}
+        entry={refreshedEntry}
+        content={mockContent}
+        entries={[refreshedEntry, refreshedReferrer]}
+      />
+    )
+
     expect(screen.getByText('Referrer Note')).toBeInTheDocument()
+    expect(screen.queryByText('Refreshed Referrer')).not.toBeInTheDocument()
+    expect(await screen.findByText('Refreshed Referrer')).toBeInTheDocument()
   })
 
   it('hides backlinks section when no notes reference the current note', () => {
@@ -241,13 +456,13 @@ This is a test note with some words to count.
     expect(screen.queryByText('Backlinks')).not.toBeInTheDocument()
   })
 
-  it('navigates when a backlink is clicked', () => {
+  it('navigates when a backlink is clicked', async () => {
     const onNavigate = vi.fn()
     renderSelectedInspector({
       entries: [mockEntry, referrerEntry],
       onNavigate,
     })
-    fireEvent.click(screen.getByText('Referrer Note'))
+    fireEvent.click(await screen.findByText('Referrer Note'))
     expect(onNavigate).toHaveBeenCalledWith('Referrer Note')
   })
 
@@ -269,7 +484,10 @@ This is a test note with some words to count.
     const button = hashBtn.closest('button')!
     expect(button.tagName).toBe('BUTTON')
     button.click()
-    expect(onViewCommitDiff).toHaveBeenCalledWith('a1b2c3d4e5f6a7b8')
+    expect(onViewCommitDiff).toHaveBeenCalledWith(
+      'a1b2c3d4e5f6a7b8',
+      mockEntry.path,
+    )
   })
 
   it('hides history section when no commits', () => {
@@ -317,182 +535,73 @@ This is a test note with some words to count.
   })
 
   describe('Referenced By (bidirectional relationships)', () => {
-    const targetEntry: VaultEntry = {
-      path: '/Users/luca/Laputa/responsibility/grow-newsletter.md',
-      filename: 'grow-newsletter.md',
-      title: 'Grow Newsletter',
-      isA: 'Responsibility',
-      aliases: [],
-      belongsTo: [],
-      relatedTo: [],
-      status: 'Active',
-      owner: null,
-      cadence: null,
-      archived: false,
-      modifiedAt: 1707900000,
-      createdAt: null,
-      fileSize: 500,
-      snippet: '',
-      wordCount: 0,
-      relationships: { 'Type': ['[[responsibility]]'] },
-      icon: null,
-      color: null,
-      order: null,
-      template: null, sort: null,
-      outgoingLinks: [],
-    }
-
-    const essayEntry: VaultEntry = {
-      path: '/Users/luca/Laputa/essay/on-writing.md',
-      filename: 'on-writing.md',
-      title: 'On Writing Well',
-      isA: 'Essay',
-      aliases: [],
-      belongsTo: ['[[responsibility/grow-newsletter]]'],
-      relatedTo: [],
-      status: null,
-      owner: null,
-      cadence: null,
-      archived: false,
-      modifiedAt: 1707900000,
-      createdAt: null,
-      fileSize: 300,
-      snippet: '',
-      wordCount: 0,
-      relationships: { 'Belongs to': ['[[responsibility/grow-newsletter]]'], 'Type': ['[[essay]]'] },
-      icon: null,
-      color: null,
-      order: null,
-      template: null, sort: null,
-      outgoingLinks: [],
-    }
-
-    const procedureEntry: VaultEntry = {
-      path: '/Users/luca/Laputa/procedure/write-essays.md',
-      filename: 'write-essays.md',
-      title: 'Write Weekly Essays',
-      isA: 'Procedure',
-      aliases: [],
-      belongsTo: ['[[responsibility/grow-newsletter]]'],
-      relatedTo: [],
-      status: null,
-      owner: null,
-      cadence: null,
-      archived: false,
-      modifiedAt: 1707900000,
-      createdAt: null,
-      fileSize: 400,
-      snippet: '',
-      wordCount: 0,
-      relationships: { 'Belongs to': ['[[responsibility/grow-newsletter]]'], 'Type': ['[[procedure]]'] },
-      icon: null,
-      color: null,
-      order: null,
-      template: null, sort: null,
-      outgoingLinks: [],
-    }
-
-    const experimentEntry: VaultEntry = {
-      path: '/Users/luca/Laputa/experiment/seo.md',
-      filename: 'seo.md',
-      title: 'SEO Experiment',
-      isA: 'Experiment',
-      aliases: [],
-      belongsTo: [],
-      relatedTo: ['[[responsibility/grow-newsletter]]'],
-      status: null,
-      owner: null,
-      cadence: null,
-      archived: false,
-      modifiedAt: 1707900000,
-      createdAt: null,
-      fileSize: 200,
-      snippet: '',
-      wordCount: 0,
-      relationships: { 'Related to': ['[[responsibility/grow-newsletter]]'], 'Type': ['[[experiment]]'] },
-      icon: null,
-      color: null,
-      order: null,
-      template: null, sort: null,
-      outgoingLinks: [],
-    }
-
-    const targetContent = `---
-title: Grow Newsletter
-is_a: Responsibility
-Status: Active
----
-
-# Grow Newsletter
-`
-
-    it('shows entries that reference the current note via frontmatter relationships', () => {
+    it('shows entries that reference the current note via frontmatter relationships', async () => {
       render(
         <Inspector
           {...defaultProps}
-          entry={targetEntry}
-          content={targetContent}
-          entries={[targetEntry, essayEntry, procedureEntry, experimentEntry]}
+          entry={referencedByTargetEntry}
+          content={referencedByTargetContent}
+          entries={[referencedByTargetEntry, referencedByEssayEntry, referencedByProcedureEntry, referencedByExperimentEntry]}
 
         />
       )
-      expect(screen.getByText('On Writing Well')).toBeInTheDocument()
-      expect(screen.getByText('Write Weekly Essays')).toBeInTheDocument()
-      expect(screen.getByText('SEO Experiment')).toBeInTheDocument()
+      expect(await screen.findByText('On Writing Well')).toBeInTheDocument()
+      expect(await screen.findByText('Write Weekly Essays')).toBeInTheDocument()
+      expect(await screen.findByText('SEO Experiment')).toBeInTheDocument()
     })
 
-    it('groups referenced-by entries by relationship key', () => {
+    it('groups referenced-by entries by relationship key', async () => {
       render(
         <Inspector
           {...defaultProps}
-          entry={targetEntry}
-          content={targetContent}
-          entries={[targetEntry, essayEntry, experimentEntry]}
+          entry={referencedByTargetEntry}
+          content={referencedByTargetContent}
+          entries={[referencedByTargetEntry, referencedByEssayEntry, referencedByExperimentEntry]}
 
         />
       )
-      expect(screen.getByText('Children')).toBeInTheDocument()
-      expect(screen.getByText('Referenced by')).toBeInTheDocument()
+      expect(await screen.findByText('Children')).toBeInTheDocument()
+      expect(await screen.findByText('Referenced by')).toBeInTheDocument()
     })
 
     it('hides referenced-by section when no entries reference the current note', () => {
       renderInspector({
-        entry: targetEntry,
-        content: targetContent,
-        entries: [targetEntry],
+        entry: referencedByTargetEntry,
+        content: referencedByTargetContent,
+        entries: [referencedByTargetEntry],
       })
       expect(screen.queryByText('No references')).not.toBeInTheDocument()
       expect(screen.queryByText('Referenced by')).not.toBeInTheDocument()
     })
 
-    it('navigates when clicking a referenced-by entry', () => {
+    it('navigates when clicking a referenced-by entry', async () => {
       const onNavigate = vi.fn()
       renderInspector({
-        entry: targetEntry,
-        content: targetContent,
-        entries: [targetEntry, essayEntry],
+        entry: referencedByTargetEntry,
+        content: referencedByTargetContent,
+        entries: [referencedByTargetEntry, referencedByEssayEntry],
         onNavigate,
       })
-      fireEvent.click(screen.getByText('On Writing Well'))
+      fireEvent.click(await screen.findByText('On Writing Well'))
       expect(onNavigate).toHaveBeenCalledWith('On Writing Well')
     })
 
     it('skips Type relationships in referenced-by computation', () => {
       const typeEntry: VaultEntry = {
-        ...targetEntry,
+        ...referencedByTargetEntry,
         path: '/Users/luca/Laputa/responsibility.md',
         filename: 'responsibility.md',
         title: 'Responsibility',
         isA: 'Type',
         relationships: {},
       }
-      // essayEntry has Type: [[responsibility]] — should NOT show as referenced-by
+      // The essay entry has Type: [[responsibility]] — should NOT show as referenced-by
       render(
         <Inspector
           {...defaultProps}
           entry={typeEntry}
           content="---\ntype: Type\n---\n# Responsibility\n"
-          entries={[typeEntry, essayEntry]}
+          entries={[typeEntry, referencedByEssayEntry]}
 
         />
       )
@@ -502,29 +611,29 @@ Status: Active
       expect(screen.queryByText('Referenced by')).not.toBeInTheDocument()
     })
 
-    it('resolves references via aliased wikilinks', () => {
+    it('resolves references via aliased wikilinks', async () => {
       const aliasedTarget: VaultEntry = {
-        ...targetEntry,
+        ...referencedByTargetEntry,
         aliases: ['Newsletter'],
       }
       const referrer: VaultEntry = {
-        ...essayEntry,
+        ...referencedByEssayEntry,
         relationships: { 'Topics': ['[[Newsletter]]'], 'Type': ['[[essay]]'] },
       }
       render(
         <Inspector
           {...defaultProps}
           entry={aliasedTarget}
-          content={targetContent}
+          content={referencedByTargetContent}
           entries={[aliasedTarget, referrer]}
 
         />
       )
-      expect(screen.getByText('On Writing Well')).toBeInTheDocument()
-      expect(screen.getByText(/← Topics/i)).toBeInTheDocument()
+      expect(await screen.findByText('On Writing Well')).toBeInTheDocument()
+      expect(await screen.findByText(/← Topics/i)).toBeInTheDocument()
     })
 
-    it('excludes entries from backlinks when already shown in referenced-by', () => {
+    it('excludes entries from backlinks when already shown in referenced-by', async () => {
       const noteA: VaultEntry = {
         path: '/Users/luca/Laputa/essay/on-writing.md',
         filename: 'on-writing.md',
@@ -553,23 +662,23 @@ Status: Active
       render(
         <Inspector
           {...defaultProps}
-          entry={targetEntry}
-          content={targetContent}
-          entries={[targetEntry, noteA]}
+          entry={referencedByTargetEntry}
+          content={referencedByTargetContent}
+          entries={[referencedByTargetEntry, noteA]}
         />
       )
       // noteA shows in Referenced By (via Belongs to)
-      expect(screen.getByText('Children')).toBeInTheDocument()
-      expect(screen.getByText('On Writing Well')).toBeInTheDocument()
+      expect(await screen.findByText('Children')).toBeInTheDocument()
+      expect(await screen.findByText('On Writing Well')).toBeInTheDocument()
       // But NOT in Backlinks (even though outgoingLinks matches) — section hidden
       expect(screen.queryByTestId('backlinks-toggle')).not.toBeInTheDocument()
     })
 
     it('does not show self-references', () => {
       const selfRef: VaultEntry = {
-        ...targetEntry,
+        ...referencedByTargetEntry,
         relationships: {
-          ...targetEntry.relationships,
+          ...referencedByTargetEntry.relationships,
           'Notes': ['[[responsibility/grow-newsletter]]'],
         },
       }
@@ -577,7 +686,7 @@ Status: Active
         <Inspector
           {...defaultProps}
           entry={selfRef}
-          content={targetContent}
+          content={referencedByTargetContent}
           entries={[selfRef]}
 
         />
@@ -620,6 +729,28 @@ Status: Active
       expect(screen.getByText('Initialize properties')).toBeInTheDocument()
     })
 
+    it('shows properties for notes containing only system metadata', () => {
+      const organizedOnlyContent = `---
+_organized: true
+---
+# Organized note`
+
+      render(
+        <Inspector
+          {...defaultProps}
+          entry={{ ...noFrontmatterEntry, fileKind: 'markdown', organized: true }}
+          content={organizedOnlyContent}
+          onInitializeProperties={vi.fn()}
+          onToggleRawEditor={vi.fn()}
+        />
+      )
+
+      expect(screen.getByText('Display as')).toBeInTheDocument()
+      expect(screen.queryByText('Invalid properties')).not.toBeInTheDocument()
+      expect(screen.queryByText('Initialize properties')).not.toBeInTheDocument()
+      expect(screen.queryByText('Organized')).not.toBeInTheDocument()
+    })
+
     it('calls onInitializeProperties when button is clicked', () => {
       const onInit = vi.fn()
       render(
@@ -632,6 +763,29 @@ Status: Active
       )
       fireEvent.click(screen.getByText('Initialize properties'))
       expect(onInit).toHaveBeenCalledWith('/vault/plain-note.md')
+    })
+
+    it('does not offer frontmatter initialization for binary attachments', () => {
+      const onInit = vi.fn()
+      const attachmentEntry: VaultEntry = {
+        ...noFrontmatterEntry,
+        path: '/vault/attachments/screenshot.png',
+        filename: 'screenshot.png',
+        title: 'screenshot.png',
+        fileKind: 'binary',
+      }
+
+      render(
+        <Inspector
+          {...defaultProps}
+          entry={attachmentEntry}
+          content=""
+          onInitializeProperties={onInit}
+        />
+      )
+
+      expect(screen.queryByText('Initialize properties')).not.toBeInTheDocument()
+      expect(onInit).not.toHaveBeenCalled()
     })
 
     it('shows invalid frontmatter notice with fix button', () => {
@@ -661,7 +815,7 @@ Status: Active
       expect(onToggle).toHaveBeenCalledOnce()
     })
 
-    it('still shows backlinks and history for notes without frontmatter', () => {
+    it('still shows backlinks and history for notes without frontmatter', async () => {
       render(
         <Inspector
           {...defaultProps}
@@ -673,7 +827,7 @@ Status: Active
         />
       )
       expect(screen.getByText('Initialize properties')).toBeInTheDocument()
-      expect(screen.getByText('Backlinks')).toBeInTheDocument()
+      expect(await screen.findByText('Backlinks')).toBeInTheDocument()
       expect(screen.getByText('History')).toBeInTheDocument()
     })
   })

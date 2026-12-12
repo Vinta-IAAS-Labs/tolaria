@@ -1,5 +1,7 @@
 import { isTauri } from '../mock-tauri'
 
+export const MACOS_TRAFFIC_LIGHT_SAFE_PADDING = 90
+
 function getUserAgent(): string {
   if (typeof navigator === 'undefined') return ''
   return navigator.userAgent
@@ -15,6 +17,10 @@ export function isMac(): boolean {
   return userAgent.includes('Mac OS X') || userAgent.includes('Macintosh')
 }
 
-export function shouldUseLinuxWindowChrome(): boolean {
-  return isTauri() && isLinux()
+export function isWindows(): boolean {
+  return getUserAgent().includes('Windows')
+}
+
+export function shouldUseCustomWindowChrome(): boolean {
+  return isTauri() && (isLinux() || isWindows())
 }

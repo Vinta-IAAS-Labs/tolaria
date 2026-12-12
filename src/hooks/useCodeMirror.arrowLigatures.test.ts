@@ -31,16 +31,36 @@ function applyTypedInput(view: EditorView, text: string) {
 
 function typeSequence(view: EditorView, inputs: readonly string[]) {
   act(() => {
-    inputs.forEach((input) => applyTypedInput(view, input))
+    for (const input of inputs) {
+      applyTypedInput(view, input)
+    }
   })
 }
 
-function createView(container: HTMLDivElement) {
+function createView(container: HTMLDivElement, content = '') {
   const ref = { current: container }
   const { result } = renderHook(() =>
-    useCodeMirror(ref, '', noopCallbacks),
+    useCodeMirror(ref, content, noopCallbacks),
   )
   return result.current.current!
+}
+
+function typeAtCursor(view: EditorView, cursor: number, inputs: readonly string[]) {
+  act(() => {
+    view.dispatch({ selection: { anchor: cursor } })
+  })
+  typeSequence(view, inputs)
+}
+
+function docAfterTyping(
+  container: HTMLDivElement,
+  content: string,
+  cursor: number,
+  inputs: readonly string[],
+): string {
+  const view = createView(container, content)
+  typeAtCursor(view, cursor, inputs)
+  return view.state.doc.toString()
 }
 
 describe('useCodeMirror arrow ligatures', () => {
@@ -89,5 +109,61 @@ describe('useCodeMirror arrow ligatures', () => {
       redo(view)
     })
     expect(view.state.doc.toString()).toBe('→')
+  })
+
+  it.each([
+    {
+      content: [
+        '```mermaid',
+        'flowchart TD',
+        'A --',
+        '```',
+      ].join('\n'),
+      expected: 'A -->',
+      marker: 'A --',
+      title: 'backtick',
+    },
+    {
+      content: [
+        '~~~mermaid',
+        'flowchart TD',
+        'A -',
+        '~~~',
+      ].join('\n'),
+      expected: 'A ->',
+      marker: 'A -',
+      title: 'tilde',
+    },
+  ])('keeps arrows literal inside $title fenced code', ({ content, expected, marker }) => {
+    expect(docAfterTyping(
+      container,
+      content,
+      content.indexOf(marker) + marker.length,
+      ['>'],
+    )).toContain(expected)
+  })
+
+  it.each([
+    {
+      content: [
+        '````',
+        '```',
+        '',
+      ].join('\n'),
+      expected: '->',
+      title: 'requires a closing fence to be at least as long as the opening fence',
+    },
+    {
+      content: [
+        '````',
+        'inside',
+        '````',
+        '',
+      ].join('\n'),
+      expected: '→',
+      title: 'resumes arrow ligatures after a matching-length closing fence',
+    },
+  ])('$title', ({ content, expected }) => {
+    expect(docAfterTyping(container, content, content.length, ['-', '>'])).toBe(`${content}${expected}`)
   })
 })

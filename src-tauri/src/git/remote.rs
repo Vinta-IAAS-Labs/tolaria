@@ -1,8 +1,14 @@
-use super::git_command;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+use super::command::{git_output, stderr_text, stdout_text};
 use super::conflict::get_conflict_files;
+use super::remote_config::has_configured_remote;
+use super::upstream::{missing_upstream_message, sync_target};
+use super::GitWorkspace;
+
+const NO_REMOTE_STATUS: &str = "no_remote";
+const NO_REMOTE_MESSAGE: &str = "No remote configured";
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct GitPullResult {
@@ -14,82 +20,109 @@ pub struct GitPullResult {
     pub conflict_files: Vec<String>,
 }
 
-/// Check whether the vault repo has at least one remote configured.
-pub fn has_remote(vault_path: &str) -> Result<bool, String> {
-    let vault = Path::new(vault_path);
-    let output = git_command()
-        .args(["remote"])
-        .current_dir(vault)
-        .output()
-        .map_err(|e| format!("Failed to run git remote: {}", e))?;
+struct PullCommandOutput<'a> {
+    succeeded: bool,
+    stdout: &'a str,
+    stderr: &'a str,
+}
 
-    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+/// Check whether the vault repo has at least one remote configured.
+pub fn has_remote(vault_path: impl AsRef<Path>) -> Result<bool, String> {
+    let vault = vault_path.as_ref();
+    let Some(workspace) = GitWorkspace::resolve(vault)? else {
+        return Ok(false);
+    };
+    has_configured_remote(workspace.git_root())
 }
 
 /// Pull latest changes from remote. Uses --no-rebase to merge.
 /// Returns a structured result with status and affected files.
-pub fn git_pull(vault_path: &str) -> Result<GitPullResult, String> {
-    let vault = Path::new(vault_path);
+pub fn git_pull(vault_path: impl AsRef<Path>) -> Result<GitPullResult, String> {
+    let vault = vault_path.as_ref();
+    let workspace = GitWorkspace::resolve(vault)?
+        .ok_or_else(|| "Vault is not inside a Git work tree".to_string())?;
+    let git_root = workspace.git_root();
 
-    if !has_remote(vault_path)? {
-        return Ok(GitPullResult {
-            status: "no_remote".to_string(),
-            message: "No remote configured".to_string(),
-            updated_files: vec![],
-            conflict_files: vec![],
-        });
+    if !has_configured_remote(git_root)? {
+        return Ok(pull_result(NO_REMOTE_STATUS, NO_REMOTE_MESSAGE));
     }
 
-    let output = git_command()
-        .args(["pull", "--no-rebase"])
-        .current_dir(vault)
-        .output()
-        .map_err(|e| format!("Failed to run git pull: {}", e))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-    if output.status.success() {
-        if stdout.contains("Already up to date") || stdout.contains("Already up-to-date") {
-            return Ok(GitPullResult {
-                status: "up_to_date".to_string(),
-                message: "Already up to date".to_string(),
-                updated_files: vec![],
-                conflict_files: vec![],
-            });
+    let target = match sync_target(git_root)? {
+        Some(target) => target,
+        None => {
+            return Ok(pull_result("error", &missing_upstream_message(git_root)?));
         }
-        let updated = parse_updated_files(&stdout);
-        return Ok(GitPullResult {
+    };
+
+    let output = git_output(
+        git_root,
+        &["pull", "--no-rebase", &target.remote, &target.branch],
+    )
+    .map_err(|e| format!("Failed to run git pull: {}", e))?;
+
+    Ok(pull_output_result(
+        vault,
+        &workspace,
+        PullCommandOutput {
+            succeeded: output.status.success(),
+            stdout: &stdout_text(&output),
+            stderr: &stderr_text(&output),
+        },
+    ))
+}
+
+fn pull_output_result(
+    vault: &Path,
+    workspace: &GitWorkspace,
+    output: PullCommandOutput<'_>,
+) -> GitPullResult {
+    if output.succeeded {
+        if output.stdout.contains("Already up to date")
+            || output.stdout.contains("Already up-to-date")
+        {
+            return pull_result(
+                "up_to_date",
+                &repository_scope_message(workspace, "Already up to date"),
+            );
+        }
+        let updated = scope_updated_files(parse_updated_files(output.stdout), workspace);
+        return GitPullResult {
             status: "updated".to_string(),
-            message: format!("{} file(s) updated", updated.len()),
+            message: repository_scope_message(
+                workspace,
+                &format!("{} vault file(s) updated", updated.len()),
+            ),
             updated_files: updated,
             conflict_files: vec![],
-        });
+        };
     }
 
-    // Check for merge conflicts
-    let conflicts = get_conflict_files(vault_path).unwrap_or_default();
+    let vault_text = vault.to_string_lossy();
+    let conflicts = get_conflict_files(vault_text.as_ref()).unwrap_or_default();
     if !conflicts.is_empty() {
-        return Ok(GitPullResult {
+        return GitPullResult {
             status: "conflict".to_string(),
             message: format!("Merge conflict in {} file(s)", conflicts.len()),
             updated_files: vec![],
             conflict_files: conflicts,
-        });
+        };
     }
 
-    // Network error or other failure — report as error
-    let detail = if stderr.trim().is_empty() {
-        stdout.trim().to_string()
+    let detail = if output.stderr.trim().is_empty() {
+        output.stdout.trim().to_string()
     } else {
-        stderr.trim().to_string()
+        output.stderr.trim().to_string()
     };
-    Ok(GitPullResult {
-        status: "error".to_string(),
-        message: detail,
+    pull_result("error", &detail)
+}
+
+fn pull_result(status: &str, message: &str) -> GitPullResult {
+    GitPullResult {
+        status: status.to_string(),
+        message: message.to_string(),
         updated_files: vec![],
         conflict_files: vec![],
-    })
+    }
 }
 
 /// Parse `git pull` output to extract updated file paths.
@@ -110,115 +143,86 @@ fn parse_updated_files(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-pub struct GitRemoteStatus {
-    pub branch: String,
-    pub ahead: u32,
-    pub behind: u32,
-    #[serde(rename = "hasRemote")]
-    pub has_remote: bool,
+fn scope_updated_files(files: Vec<String>, workspace: &GitWorkspace) -> Vec<String> {
+    files
+        .into_iter()
+        .filter_map(|path| workspace.vault_relative_path(&path))
+        .collect()
 }
 
-/// Get the current branch name, and how many commits ahead/behind the upstream.
-pub fn git_remote_status(vault_path: &str) -> Result<GitRemoteStatus, String> {
-    let vault = Path::new(vault_path);
-
-    if !has_remote(vault_path)? {
-        let branch = current_branch(vault)?;
-        return Ok(GitRemoteStatus {
-            branch,
-            ahead: 0,
-            behind: 0,
-            has_remote: false,
-        });
+fn repository_scope_message(workspace: &GitWorkspace, message: &str) -> String {
+    if workspace.uses_parent_repository() {
+        return format!("Parent repository: {message}");
     }
-
-    // Fetch latest remote refs (silent, best-effort)
-    let _ = git_command()
-        .args(["fetch", "--quiet"])
-        .current_dir(vault)
-        .output();
-
-    let branch = current_branch(vault)?;
-
-    let output = git_command()
-        .args(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
-        .current_dir(vault)
-        .output()
-        .map_err(|e| format!("Failed to run git rev-list: {}", e))?;
-
-    if !output.status.success() {
-        // No upstream set — report 0/0
-        return Ok(GitRemoteStatus {
-            branch,
-            ahead: 0,
-            behind: 0,
-            has_remote: true,
-        });
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let parts: Vec<&str> = stdout.trim().split('\t').collect();
-    let ahead = parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let behind = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-
-    Ok(GitRemoteStatus {
-        branch,
-        ahead,
-        behind,
-        has_remote: true,
-    })
-}
-
-fn current_branch(vault: &Path) -> Result<String, String> {
-    let output = git_command()
-        .args(["branch", "--show-current"])
-        .current_dir(vault)
-        .output()
-        .map_err(|e| format!("Failed to get branch: {}", e))?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    message.to_string()
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct GitPushResult {
-    pub status: String, // "ok" | "rejected" | "auth_error" | "network_error" | "error"
+    pub status: String, // "ok" | "rejected" | "auth_error" | "network_error" | "no_remote" | "error"
     pub message: String,
 }
 
+#[derive(Clone, Copy)]
+enum PushStatus {
+    Rejected,
+    AuthError,
+    NetworkError,
+    NoRemote,
+    Error,
+}
+
+impl PushStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Rejected => "rejected",
+            Self::AuthError => "auth_error",
+            Self::NetworkError => "network_error",
+            Self::NoRemote => "no_remote",
+            Self::Error => "error",
+        }
+    }
+}
+
 /// Classify a git push stderr message into a user-friendly status and message.
-pub fn classify_push_error(stderr: &str) -> GitPushResult {
+pub fn classify_push_error(stderr: impl AsRef<str>) -> GitPushResult {
+    let stderr = stderr.as_ref();
     let lower = stderr.to_lowercase();
 
     if is_rejected_push_error(&lower) {
         return push_error(
-            "rejected",
+            PushStatus::Rejected,
             "Push rejected: remote has new commits. Pull first, then push.",
         );
     }
 
     if is_auth_push_error(&lower) {
         return push_error(
-            "auth_error",
+            PushStatus::AuthError,
             "Push failed: authentication error. Check your credentials.",
         );
     }
 
     if is_network_push_error(&lower) {
         return push_error(
-            "network_error",
+            PushStatus::NetworkError,
             "Push failed: network error. Check your connection and try again.",
         );
     }
 
+    if is_no_remote_push_error(&lower) {
+        return push_error(PushStatus::NoRemote, "No remote configured");
+    }
+
     push_error(
-        "error",
+        PushStatus::Error,
         format!("Push failed: {}", push_error_detail(stderr)),
     )
 }
 
-fn push_error(status: &str, message: impl Into<String>) -> GitPushResult {
+fn push_error(status: PushStatus, message: impl Into<String>) -> GitPushResult {
     GitPushResult {
-        status: status.to_string(),
+        status: status.as_str().to_string(),
         message: message.into(),
     }
 }
@@ -227,15 +231,20 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
 }
 
-fn is_rejected_push_error(lower: &str) -> bool {
-    contains_any(lower, &["non-fast-forward", "[rejected]", "fetch first"])
-        || (lower.contains("failed to push some refs")
-            && contains_any(lower, &["updates were rejected", "non-fast-forward"]))
+fn is_rejected_push_error(lower: impl AsRef<str>) -> bool {
+    let lower = lower.as_ref();
+    if contains_any(lower, &["non-fast-forward", "[rejected]", "fetch first"]) {
+        return true;
+    }
+    if !lower.contains("failed to push some refs") {
+        return false;
+    }
+    contains_any(lower, &["updates were rejected", "non-fast-forward"])
 }
 
-fn is_auth_push_error(lower: &str) -> bool {
+fn is_auth_push_error(lower: impl AsRef<str>) -> bool {
     contains_any(
-        lower,
+        lower.as_ref(),
         &[
             "authentication failed",
             "could not read username",
@@ -246,15 +255,27 @@ fn is_auth_push_error(lower: &str) -> bool {
     )
 }
 
-fn is_network_push_error(lower: &str) -> bool {
+fn is_network_push_error(lower: impl AsRef<str>) -> bool {
     contains_any(
-        lower,
+        lower.as_ref(),
         &[
             "could not resolve host",
             "unable to access",
             "connection refused",
             "network is unreachable",
             "timed out",
+        ],
+    )
+}
+
+fn is_no_remote_push_error(lower: impl AsRef<str>) -> bool {
+    contains_any(
+        lower.as_ref(),
+        &[
+            "no configured push destination",
+            "does not appear to be a git repository",
+            "no such remote",
+            "no upstream branch",
         ],
     )
 }
@@ -280,38 +301,119 @@ fn push_error_detail(stderr: &str) -> String {
 }
 
 /// Push to remote.
-pub fn git_push(vault_path: &str) -> Result<GitPushResult, String> {
-    let vault = Path::new(vault_path);
+pub fn git_push(vault_path: impl AsRef<Path>) -> Result<GitPushResult, String> {
+    let vault = vault_path.as_ref();
+    let workspace = GitWorkspace::resolve(vault)?
+        .ok_or_else(|| "Vault is not inside a Git work tree".to_string())?;
+    let git_root = workspace.git_root();
 
-    let output = git_command()
-        .args(["push"])
-        .current_dir(vault)
-        .output()
+    if !has_configured_remote(git_root)? {
+        return Ok(GitPushResult {
+            status: NO_REMOTE_STATUS.to_string(),
+            message: NO_REMOTE_MESSAGE.to_string(),
+        });
+    }
+
+    let target = match sync_target(git_root)? {
+        Some(target) => target,
+        None => {
+            return Ok(GitPushResult {
+                status: "error".to_string(),
+                message: missing_upstream_message(git_root)?,
+            });
+        }
+    };
+
+    let push_refspec = format!("HEAD:refs/heads/{}", target.branch);
+    let output = git_output(git_root, &["push", &target.remote, &push_refspec])
         .map_err(|e| format!("Failed to run git push: {}", e))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr_text(&output);
         return Ok(classify_push_error(&stderr));
     }
 
     Ok(GitPushResult {
         status: "ok".to_string(),
-        message: "Pushed to remote".to_string(),
+        message: repository_scope_message(&workspace, "Pushed to remote"),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::git_command;
     use crate::git::git_commit;
     use crate::git::tests::{setup_git_repo, setup_remote_pair};
     use std::fs;
+    use tempfile::TempDir;
+
+    struct RemotePair {
+        _bare: TempDir,
+        clone_a: TempDir,
+        clone_b: TempDir,
+    }
+
+    impl RemotePair {
+        fn new() -> Self {
+            let (_bare, clone_a, clone_b) = setup_remote_pair();
+
+            Self {
+                _bare,
+                clone_a,
+                clone_b,
+            }
+        }
+
+        fn seeded() -> Self {
+            let pair = Self::new();
+            commit_default_note(pair.clone_a.path());
+            git_push(pair.vault_a()).unwrap();
+            pair
+        }
+
+        fn vault_a(&self) -> &str {
+            path_text(self.clone_a.path())
+        }
+
+        fn vault_b(&self) -> &str {
+            path_text(self.clone_b.path())
+        }
+
+        fn sync_b(&self) {
+            git_pull(self.vault_b()).unwrap();
+        }
+
+        fn update_a_note(&self) {
+            fs::write(self.clone_a.path().join("note.md"), "# Updated\n").unwrap();
+            git_commit(self.vault_a(), "update").unwrap();
+        }
+
+        fn push_a(&self) {
+            git_push(self.vault_a()).unwrap();
+        }
+    }
+
+    fn path_text(path: &Path) -> &str {
+        path.to_str().unwrap()
+    }
+
+    fn local_repo_with_note() -> TempDir {
+        let dir = setup_git_repo();
+        commit_default_note(dir.path());
+        dir
+    }
+
+    fn commit_default_note(vault_path: &Path) {
+        fs::write(vault_path.join("note.md"), "# Note\n").unwrap();
+        git_commit(vault_path.to_str().unwrap(), "initial").unwrap();
+    }
 
     #[test]
     fn test_has_remote_returns_false_for_local_repo() {
         let dir = setup_git_repo();
         let vault = dir.path();
-        let vp = vault.to_str().unwrap();
+        let vp = path_text(vault);
 
         assert!(!has_remote(vp).unwrap());
     }
@@ -320,7 +422,7 @@ mod tests {
     fn test_has_remote_returns_true_when_remote_exists() {
         let dir = setup_git_repo();
         let vault = dir.path();
-        let vp = vault.to_str().unwrap();
+        let vp = path_text(vault);
 
         git_command()
             .args(["remote", "add", "origin", "https://example.com/repo.git"])
@@ -332,13 +434,30 @@ mod tests {
     }
 
     #[test]
-    fn test_git_pull_no_remote_returns_no_remote() {
+    fn test_has_remote_ignores_name_only_remote_without_url() {
         let dir = setup_git_repo();
         let vault = dir.path();
-        let vp = vault.to_str().unwrap();
+        let vp = path_text(vault);
 
-        fs::write(vault.join("note.md"), "# Note\n").unwrap();
-        git_commit(vp, "initial").unwrap();
+        git_command()
+            .args(["config", "remote.origin.prune", "true"])
+            .current_dir(vault)
+            .output()
+            .unwrap();
+
+        let remote_names = git_command()
+            .args(["remote"])
+            .current_dir(vault)
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&remote_names.stdout).contains("origin"));
+        assert!(!has_remote(vp).unwrap());
+    }
+
+    #[test]
+    fn test_git_pull_no_remote_returns_no_remote() {
+        let dir = local_repo_with_note();
+        let vp = path_text(dir.path());
 
         let result = git_pull(vp).unwrap();
         assert_eq!(result.status, "no_remote");
@@ -348,34 +467,20 @@ mod tests {
 
     #[test]
     fn test_git_pull_up_to_date() {
-        let (_bare, clone_a, _clone_b) = setup_remote_pair();
-        let vp_a = clone_a.path().to_str().unwrap();
+        let pair = RemotePair::seeded();
 
-        fs::write(clone_a.path().join("note.md"), "# Note\n").unwrap();
-        git_commit(vp_a, "initial").unwrap();
-        git_push(vp_a).unwrap();
-
-        let result = git_pull(vp_a).unwrap();
+        let result = git_pull(pair.vault_a()).unwrap();
         assert_eq!(result.status, "up_to_date");
     }
 
     #[test]
     fn test_git_pull_updated_files() {
-        let (_bare, clone_a, clone_b) = setup_remote_pair();
-        let vp_a = clone_a.path().to_str().unwrap();
-        let vp_b = clone_b.path().to_str().unwrap();
+        let pair = RemotePair::seeded();
+        pair.sync_b();
+        pair.update_a_note();
+        pair.push_a();
 
-        fs::write(clone_a.path().join("note.md"), "# Note\n").unwrap();
-        git_commit(vp_a, "initial").unwrap();
-        git_push(vp_a).unwrap();
-
-        git_pull(vp_b).unwrap();
-
-        fs::write(clone_a.path().join("note.md"), "# Updated Note\n").unwrap();
-        git_commit(vp_a, "update note").unwrap();
-        git_push(vp_a).unwrap();
-
-        let result = git_pull(vp_b).unwrap();
+        let result = git_pull(pair.vault_b()).unwrap();
         assert_eq!(result.status, "updated");
         assert!(result.conflict_files.is_empty());
     }
@@ -431,6 +536,14 @@ hint: have locally."#;
     }
 
     #[test]
+    fn test_classify_push_error_no_remote() {
+        let stderr = "fatal: No configured push destination.";
+        let result = classify_push_error(stderr);
+        assert_eq!(result.status, "no_remote");
+        assert!(result.message.contains("No remote"));
+    }
+
+    #[test]
     fn test_classify_push_error_unknown() {
         let stderr = "error: something unexpected happened\nhint: Try again later";
         let result = classify_push_error(stderr);
@@ -460,121 +573,44 @@ hint: have locally."#;
 
     #[test]
     fn test_git_push_success_returns_ok() {
-        let (_bare, clone_a, _clone_b) = setup_remote_pair();
-        let vp_a = clone_a.path().to_str().unwrap();
+        let pair = RemotePair::new();
 
-        fs::write(clone_a.path().join("note.md"), "# Note\n").unwrap();
-        git_commit(vp_a, "initial").unwrap();
-        let result = git_push(vp_a).unwrap();
+        commit_default_note(pair.clone_a.path());
+        let result = git_push(pair.vault_a()).unwrap();
         assert_eq!(result.status, "ok");
     }
 
     #[test]
+    fn test_git_push_no_remote_returns_no_remote() {
+        let dir = local_repo_with_note();
+        let vp = path_text(dir.path());
+
+        let result = git_push(vp).unwrap();
+        assert_eq!(result.status, "no_remote");
+    }
+
+    #[test]
     fn test_git_push_rejected_returns_rejected() {
-        let (_bare, clone_a, clone_b) = setup_remote_pair();
-        let vp_a = clone_a.path().to_str().unwrap();
-        let vp_b = clone_b.path().to_str().unwrap();
+        let pair = RemotePair::new();
+        let vp_a = pair.vault_a();
+        let vp_b = pair.vault_b();
 
         // Both clones commit and push — second push should be rejected
-        fs::write(clone_a.path().join("note.md"), "# A\n").unwrap();
+        fs::write(pair.clone_a.path().join("note.md"), "# A\n").unwrap();
         git_commit(vp_a, "from A").unwrap();
         git_push(vp_a).unwrap();
 
         git_pull(vp_b).unwrap();
-        fs::write(clone_b.path().join("note.md"), "# B\n").unwrap();
+        fs::write(pair.clone_b.path().join("note.md"), "# B\n").unwrap();
         git_commit(vp_b, "from B").unwrap();
         git_push(vp_b).unwrap();
 
         // Now A has a new commit but hasn't pulled B's changes
-        fs::write(clone_a.path().join("other.md"), "# Other\n").unwrap();
+        fs::write(pair.clone_a.path().join("other.md"), "# Other\n").unwrap();
         git_commit(vp_a, "from A again").unwrap();
         let result = git_push(vp_a).unwrap();
         assert_eq!(result.status, "rejected");
         assert!(result.message.contains("Pull first"));
-    }
-
-    #[test]
-    fn test_git_remote_status_no_remote() {
-        let dir = setup_git_repo();
-        let vault = dir.path();
-        let vp = vault.to_str().unwrap();
-
-        fs::write(vault.join("note.md"), "# Note\n").unwrap();
-        git_commit(vp, "initial").unwrap();
-
-        let status = git_remote_status(vp).unwrap();
-        assert!(!status.has_remote);
-        assert_eq!(status.ahead, 0);
-        assert_eq!(status.behind, 0);
-    }
-
-    #[test]
-    fn test_git_remote_status_up_to_date() {
-        let (_bare, clone_a, _clone_b) = setup_remote_pair();
-        let vp_a = clone_a.path().to_str().unwrap();
-
-        fs::write(clone_a.path().join("note.md"), "# Note\n").unwrap();
-        git_commit(vp_a, "initial").unwrap();
-        git_push(vp_a).unwrap();
-
-        let status = git_remote_status(vp_a).unwrap();
-        assert!(status.has_remote);
-        assert_eq!(status.ahead, 0);
-        assert_eq!(status.behind, 0);
-    }
-
-    #[test]
-    fn test_git_remote_status_ahead() {
-        let (_bare, clone_a, _clone_b) = setup_remote_pair();
-        let vp_a = clone_a.path().to_str().unwrap();
-
-        fs::write(clone_a.path().join("note.md"), "# Note\n").unwrap();
-        git_commit(vp_a, "initial").unwrap();
-        git_push(vp_a).unwrap();
-
-        // Make a new commit without pushing
-        fs::write(clone_a.path().join("note.md"), "# Updated\n").unwrap();
-        git_commit(vp_a, "update").unwrap();
-
-        let status = git_remote_status(vp_a).unwrap();
-        assert_eq!(status.ahead, 1);
-        assert_eq!(status.behind, 0);
-    }
-
-    #[test]
-    fn test_git_remote_status_behind() {
-        let (_bare, clone_a, clone_b) = setup_remote_pair();
-        let vp_a = clone_a.path().to_str().unwrap();
-        let vp_b = clone_b.path().to_str().unwrap();
-
-        fs::write(clone_a.path().join("note.md"), "# Note\n").unwrap();
-        git_commit(vp_a, "initial").unwrap();
-        git_push(vp_a).unwrap();
-
-        git_pull(vp_b).unwrap();
-        fs::write(clone_b.path().join("note.md"), "# B update\n").unwrap();
-        git_commit(vp_b, "from B").unwrap();
-        git_push(vp_b).unwrap();
-
-        // A is now behind by 1
-        let status = git_remote_status(vp_a).unwrap();
-        assert_eq!(status.behind, 1);
-        assert_eq!(status.ahead, 0);
-    }
-
-    #[test]
-    fn test_git_remote_status_serialization() {
-        let status = GitRemoteStatus {
-            branch: "main".to_string(),
-            ahead: 2,
-            behind: 1,
-            has_remote: true,
-        };
-        let json = serde_json::to_string(&status).unwrap();
-        assert!(json.contains("\"hasRemote\""));
-        let parsed: GitRemoteStatus = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.branch, "main");
-        assert_eq!(parsed.ahead, 2);
     }
 
     #[test]

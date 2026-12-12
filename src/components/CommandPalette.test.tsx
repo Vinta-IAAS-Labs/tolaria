@@ -114,7 +114,7 @@ function updateAiInput(text: string) {
   editor.textContent = text
   setSelection(editor, text.length)
   fireEvent.input(editor)
-  return editor
+  return screen.queryByTestId('command-palette-ai-input') ?? editor
 }
 
 function resetNativeDropState() {
@@ -183,14 +183,14 @@ describe('CommandPalette', () => {
     expect(screen.getByPlaceholderText('Type a command...')).toBeInTheDocument()
   })
 
-  it('opts the command input out of spellcheck and text correction', () => {
+  it('opts the command input out of spellcheck without disabling IME autocorrection', () => {
     render(<CommandPalette open={true} commands={commands} onClose={onClose} />)
     const input = screen.getByPlaceholderText('Type a command...')
 
     expect(input).toHaveAttribute('spellcheck', 'false')
-    expect(input).toHaveAttribute('autocorrect', 'off')
-    expect(input).toHaveAttribute('autocapitalize', 'off')
     expect(input).toHaveAttribute('autocomplete', 'off')
+    expect(input).not.toHaveAttribute('autocorrect')
+    expect(input).not.toHaveAttribute('autocapitalize')
   })
 
   it('shows all enabled commands grouped by category', () => {
@@ -244,7 +244,7 @@ describe('CommandPalette', () => {
   })
 
   it('localizes command palette chrome', () => {
-    render(<CommandPalette open={true} commands={commands} locale="zh-Hans" onClose={onClose} />)
+    render(<CommandPalette open={true} commands={commands} locale="zh-CN" onClose={onClose} />)
     const input = screen.getByPlaceholderText('输入命令...')
     fireEvent.change(input, { target: { value: 'zzzzzzz' } })
 
@@ -276,6 +276,73 @@ describe('CommandPalette', () => {
     // Second enabled command (New Note) should execute
     expect(commands[1].execute).toHaveBeenCalled()
     expect(onClose).toHaveBeenCalled()
+  })
+
+  it('keeps keyboard selection stable when the mouse is already over a row', () => {
+    render(<CommandPalette open={true} commands={commands} onClose={onClose} />)
+
+    fireEvent.mouseMove(screen.getByText('Commit & Push'), {
+      clientX: 10,
+      clientY: 10,
+      screenX: 10,
+      screenY: 10,
+    })
+    fireEvent.keyDown(window, { key: 'ArrowDown' })
+    fireEvent.keyDown(window, { key: 'Enter' })
+
+    expect(commands[1].execute).toHaveBeenCalledOnce()
+    expect(commands[2].execute).not.toHaveBeenCalled()
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('lets real mouse movement take over command selection', () => {
+    render(<CommandPalette open={true} commands={commands} onClose={onClose} />)
+
+    fireEvent.mouseMove(screen.getByText('Commit & Push'), {
+      clientX: 10,
+      clientY: 10,
+      screenX: 10,
+      screenY: 10,
+    })
+    fireEvent.mouseMove(screen.getByText('Commit & Push'), {
+      clientX: 10,
+      clientY: 11,
+      screenX: 10,
+      screenY: 11,
+    })
+    fireEvent.keyDown(window, { key: 'Enter' })
+
+    expect(commands[2].execute).toHaveBeenCalledOnce()
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('ignores stationary mouse hover again after keyboard navigation changes selection', () => {
+    render(<CommandPalette open={true} commands={commands} onClose={onClose} />)
+
+    fireEvent.mouseMove(screen.getByText('Commit & Push'), {
+      clientX: 10,
+      clientY: 10,
+      screenX: 10,
+      screenY: 10,
+    })
+    fireEvent.mouseMove(screen.getByText('Commit & Push'), {
+      clientX: 10,
+      clientY: 11,
+      screenX: 10,
+      screenY: 11,
+    })
+    fireEvent.keyDown(window, { key: 'ArrowUp' })
+    fireEvent.mouseMove(screen.getByText('Commit & Push'), {
+      clientX: 10,
+      clientY: 11,
+      screenX: 10,
+      screenY: 11,
+    })
+    fireEvent.keyDown(window, { key: 'Enter' })
+
+    expect(commands[1].execute).toHaveBeenCalledOnce()
+    expect(commands[2].execute).not.toHaveBeenCalled()
+    expect(onClose).toHaveBeenCalledOnce()
   })
 
   it('keeps a short query keyboard-selectable after ArrowDown and Enter', () => {
@@ -362,6 +429,25 @@ describe('CommandPalette', () => {
     expect(screen.queryByText('Search Notes')).not.toBeInTheDocument()
   })
 
+  it('keeps leading-space input in command search when AI mode is disabled', () => {
+    render(
+      <CommandPalette
+        open={true}
+        commands={commands}
+        aiModeEnabled={false}
+        onClose={onClose}
+      />,
+    )
+
+    const input = screen.getByPlaceholderText('Type a command...')
+    fireEvent.change(input, { target: { value: ' search' } })
+
+    expect(screen.queryByTestId('command-palette-ai-input')).not.toBeInTheDocument()
+    expect(input).toHaveValue(' search')
+    expect(queueAiPrompt).not.toHaveBeenCalled()
+    expect(requestOpenAiChat).not.toHaveBeenCalled()
+  })
+
   it('inserts Tauri native folder drops into the command query input', async () => {
     nativeDropState.tauriMode = true
     render(<CommandPalette open={true} commands={commands} onClose={onClose} />)
@@ -428,6 +514,43 @@ describe('CommandPalette', () => {
     expect(queueAiPrompt).toHaveBeenCalledWith('hello world', [])
     expect(requestOpenAiChat).toHaveBeenCalledOnce()
     expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('submits the latest AI editor DOM text when Enter arrives before state catches up', () => {
+    render(
+      <CommandPalette open={true} commands={commands} entries={entries} onClose={onClose} />,
+    )
+
+    fireEvent.change(screen.getByPlaceholderText('Type a command...'), { target: { value: ' ' } })
+    const editor = screen.getByTestId('command-palette-ai-input')
+    editor.textContent = ' fast prompt'
+    setSelection(editor, ' fast prompt'.length)
+    fireEvent.keyDown(editor, { key: 'Enter' })
+
+    expect(queueAiPrompt).toHaveBeenCalledWith('fast prompt', [])
+    expect(requestOpenAiChat).toHaveBeenCalledOnce()
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('queues AI prompts with the selected workspace target id', () => {
+    render(
+      <CommandPalette
+        open={true}
+        commands={commands}
+        entries={entries}
+        aiAgentLabel="Codex"
+        aiPromptTargetId="agent:codex"
+        onClose={onClose}
+      />,
+    )
+
+    fireEvent.change(screen.getByPlaceholderText('Type a command...'), { target: { value: ' ' } })
+    const editor = updateAiInput(' ask the selected agent')
+    fireEvent.keyDown(editor, { key: 'Enter' })
+
+    expect(screen.getAllByText('Ask Codex').length).toBeGreaterThan(0)
+    expect(queueAiPrompt).toHaveBeenCalledWith('ask the selected agent', [], 'agent:codex')
+    expect(requestOpenAiChat).toHaveBeenCalledOnce()
   })
 
   it('closes without queueing when AI mode only contains the trigger space', () => {
